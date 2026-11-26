@@ -37,6 +37,8 @@ PMレビュー指摘事項を解消し、実機検証(ウォーキングスケ�
 
 **設計上の制約**: DB・ベクトルインデックス・モデルキャッシュは全て外付けSSD側に置く。HuggingFace Hub / torchのモデルキャッシュ先(デフォルトC:ドライブ)は環境変数(`HF_HOME`, `TORCH_HOME`)でSSD側に変更する。
 
+**GPUが必須なコマンド**: GPU(CUDA)を実際に使うのは`scan`と`search text/image/similar`(CLIP推論を伴うもの)のみ。`drives`/`maintenance`/`backup`/`index status`/`search dup`/`search meta`/`status`はCLIPを使わないため、GPU非搭載機でも動作する(モデルロード直前の遅延チェック方式。詳細設計書8.1章・9章)。
+
 ## 3. 採用ツール・ライブラリ(フィージビリティ確認済み)
 
 | 役割 | ツール | 判定・備考 |
@@ -65,8 +67,8 @@ flowchart LR
 
 - **Reader**: HDDアクセスは単一スレッドで逐次実行(並行ランダムアクセスはHDDスループットを劣化させるため)。ファイルを読むのはここのみ(シングルパスの要)
 - **FeatureWorker**: デコード〜CLIP前処理まで1回のデコード結果に対して実施。まずThreadPoolExecutor、CPU律速時はProcessPoolExecutorに切替可能
-- **EmbeddingWorker**: open_clipモデルを起動時に1回ロードし、バッチ(128件 or 200ms待ちの早い方)でGPU推論。初回呼び出しはコールドスタートで遅い(実測約150ms/batch)ため、起動時に数バッチのウォームアップを行う(18章の実測より判明)
-- **Writer**: SQLite・faissへの書込を一元化する単一スレッド(競合・所有権の単純化)
+- **EmbeddingWorker**: open_clipモデルを起動時に1回ロードし、バッチ(128件 or 200ms待ちの早い方)でGPU推論。初回呼び出しはコールドスタートで遅い(実測約150ms/batch)ため、起動時に数バッチのウォームアップを行う(18章の実測より判明)。モデルロード直前に`device: "cuda"`設定でGPUが利用できない場合はその場でエラーにする(遅延チェック方式。詳細設計書8.1章・9章)
+- **Writer**: SQLite・faissへの書込を一元化する単一スレッド(競合・所有権の単純化)。処理件数の進捗カウンタ(scan_sessions)もここで更新する
 
 全キューにmaxsizeを設定しバックプレッシャーでメモリ膨張を防止する。
 
@@ -340,7 +342,7 @@ imgdb status
 ```yaml
 paths: { ssd_root: "E:\\ImageDB" }
 model:
-  clip: { name: "ViT-B-32", pretrained: "laion2b_s34b_b79k", device: "cuda",
+  clip: { name: "ViT-B-32", pretrained: "laion2b_s34b_b79k", device: "cuda",  # "cpu"も可(低速)
           batch_size: 128, max_wait_ms: 200, warmup_batches: 3 }
 thumbnail: { long_edge: 256, format: "jpeg", quality: 85 }
 hashing: { content_hash_algo: "blake3", phash_hash_size: 8 }

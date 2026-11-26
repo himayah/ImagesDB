@@ -22,7 +22,8 @@
 |---|---|
 | [ImageDB_Architecture_Proposal.md](./ImageDB_Architecture_Proposal.md) | 最初の構成案。要件整理、基本アーキテクチャ、既存OSS(rclip/immich/digiKam/Hydrus)との比較検討、大規模化に向けた見直し、規模・DB構築時間の見積もり |
 | [ImageDB_BasicDesign.md](./ImageDB_BasicDesign.md)(Rev.2) | 基本設計書。実機でのGPU/CUDA・ライブラリ検証結果、DBスキーマ、パイプライン構成、ベクトルインデックス運用方針(3段階構成)、バックアップ方針、受け入れ基準、段階的デリバリー計画、工数見積もり |
-| [ImageDB_DetailedDesign.md](./ImageDB_DetailedDesign.md)(Rev.3) | 詳細設計書。確定DDL、状態遷移、重複ファイル処理、モジュール別インターフェース定義、CLI仕様確定版、テスト計画、Phase1実装順序 |
+| [ImageDB_DetailedDesign.md](./ImageDB_DetailedDesign.md)(Rev.4) | 詳細設計書。確定DDL、状態遷移、重複ファイル処理、モジュール別インターフェース定義、CLI仕様確定版(config探索順序・GPU利用不可時の挙動・進捗表示を含む)、テスト計画、Phase1実装順序 |
+| [ImageDB_CLI_Manual.md](./ImageDB_CLI_Manual.md)(Rev.2) | CLI取扱説明書。前提ハードウェア、導入手順、起動前設定、操作手順、エラー対処、環境への影響(Phase1実装完了後を想定) |
 
 いずれもMermaidによる図(ER図・状態遷移図・パイプライン図・ガントチャート等)を含みます。GitHub上やMermaid対応のMarkdownビューアでそのまま図として表示されます。
 
@@ -55,6 +56,8 @@
 - [x] 構成案の作成・既存OSSとの比較検討
 - [x] 基本設計(アーキテクチャ・DBスキーマ・規模見積もり確定、PMレビュー対応)
 - [x] 詳細設計(モジュールインターフェース・CLI仕様確定、技術者レビュー対応)
+- [x] CLI取扱説明書の作成(導入手順・操作手順・エラー対処。執筆過程で見つかった仕様の抜けは詳細設計書に反映済み)
+- [ ] GUIラッパーアプリの設計(次の検討ステップ)
 - [ ] **Phase1実装(未着手)** — config/db基盤 → scan → pipeline → ベクトルインデックス/embedding統合 → search/CLI → 結合・受け入れテスト
 - [ ] Phase2以降(複数ドライブ対応、HNSW/IVF-PQ移行、バックアップ運用)
 

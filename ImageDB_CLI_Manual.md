@@ -1,0 +1,394 @@
+# imgdb CLI 取扱説明書(Rev.2)
+
+外付けHDD画像管理・類似検索システム「imgdb」の、CLI(コマンドラインツール)としての取扱説明書です。
+
+> [!NOTE]
+> 本書は[基本設計書](./ImageDB_BasicDesign.md)(Rev.2)・[詳細設計書](./ImageDB_DetailedDesign.md)(Rev.4)で確定した仕様に基づいて作成した**Phase1実装完了後を想定した**マニュアルです。本リポジトリは現時点では設計段階で、imgdb本体の実装コードはまだありません。実装後、実際の挙動(エラーメッセージの文言、出力フォーマットの細部など)に差異が生じた場合は本書を実機に合わせて更新してください。
+>
+> **Rev.2での変更**: Rev.1執筆時に見つかった3つの未決事項(config.yamlの探索順序、GPU/CUDA利用不可時の挙動、長時間実行コマンドの進捗表示形式)は、詳細設計書Rev.4で仕様として確定しました。本書もそれに合わせて該当箇所(3.3章・4.1章・5.2章・7章)を更新しています。
+
+---
+
+## 目次
+
+1. [前提ハードウェア構成](#1-前提ハードウェア構成)
+2. [真っ新なWindowsへの導入手順](#2-真っ新なwindowsへの導入手順)
+3. [起動前に行う設定・準備作業](#3-起動前に行う設定準備作業)
+4. [起動方法](#4-起動方法)
+5. [操作手順](#5-操作手順)
+6. [終了手順](#6-終了手順)
+7. [想定されるエラーと対処](#7-想定されるエラーと対処)
+8. [導入・実行による環境への影響](#8-導入実行による環境への影響)
+
+---
+
+## 1. 前提ハードウェア構成
+
+| 項目 | 要件 | 備考 |
+|---|---|---|
+| OS | Windows 11(64bit) | 開発・実機検証はWindows 11 Pro(10.0.26300)。Windows 10での動作は未検証 |
+| CPU | 特に指定なし | 画像デコード・ハッシュ計算に使われる。コア数が多いほどスキャンが速くなる |
+| GPU | NVIDIA製、CUDA対応 | 類似検索の特徴量抽出(CLIP推論)に使用。VRAM 8GB以上を推奨。実機検証はRTX4080(VRAM16GB)で実施 |
+| RAM | 16GB以上(32GB推奨) | 画像枚数が増えるとベクトル検索用インデックスがメモリを使う(100万件規模で数GB、500万件規模で約12GB)。32GBあれば基本設計書13章の設計上限(500万件)まで安全に運用できる |
+| ディスク(システム) | 空き10GB以上 | Python本体とライブラリ一式(torch等)で約4.4GB使用 |
+| 外付けHDD | 画像を保存している既存のHDD(USB3.0接続) | **imgdbはこのHDDに一切書き込みを行わない(読み取り専用)** |
+| 外付けSSD | DB・サムネイル・検索用インデックスの保存先(USB3.0接続) | 容量目安: 現状データ(約160万枚)で数十GB、将来1000万枚規模で数百GB(基本設計書11章) |
+
+> GPUが無い、またはCUDAが利用できない環境でも起動自体は可能な設計ですが、特徴量抽出がCPU実行になり著しく遅くなります(未検証)。本書はGPUが利用できる環境を前提に説明します。
+
+---
+
+## 2. 真っ新なWindowsへの導入手順
+
+### 2.1 Pythonのインストール
+
+1. [python.org](https://www.python.org/downloads/)からPython 3.12系のインストーラをダウンロードし実行する
+2. インストーラの最初の画面で**「Add python.exe to PATH」に必ずチェックを入れる**(これを忘れると以降のコマンドが動かない)
+3. インストール完了後、ターミナル(PowerShell)で確認:
+   ```powershell
+   python --version
+   pip --version
+   ```
+
+### 2.2 GPUドライバの確認
+
+NVIDIA製GPUを使う場合、最新のGame Ready/Studioドライバを[NVIDIA公式サイト](https://www.nvidia.com/Download/index.aspx)からインストールしておく。**CUDA Toolkitを別途フルインストールする必要はない**(後述のtorchのCUDA版パッケージにランタイムが同梱されるため)。ドライバ導入後、以下で認識を確認する:
+
+```powershell
+nvidia-smi
+```
+
+GPU名・VRAM容量が表示されればOK。
+
+### 2.3 リポジトリの取得
+
+```powershell
+git clone https://github.com/himayah/ImagesDB.git
+cd ImagesDB
+```
+
+(gitを使わない場合は、GitHubの「Code → Download ZIP」で取得して展開してもよい)
+
+### 2.4 Python仮想環境の作成
+
+他のPythonプロジェクトと依存関係が衝突しないよう、専用の仮想環境を作る。
+
+```powershell
+python -m venv .venv
+.venv\Scripts\Activate.ps1
+```
+
+(以降のコマンドは、この仮想環境を有効化した状態のターミナルで実行する。ターミナルを閉じたら次回は`.venv\Scripts\Activate.ps1`を再実行する)
+
+### 2.5 torch/torchvision(CUDA版)のインストール
+
+> [!WARNING]
+> **ここが最大の注意点です。** `pip install torchvision`のように素のPyPIからインストールすると、CPU専用版が入り、しかも**エラーも警告も出ないままGPUが使われなくなります**(実機検証で再現済み、基本設計書18章)。必ず以下の手順通り、CUDA版の配布元を指定してインストールしてください。
+
+```powershell
+pip install torch==2.5.1 torchvision==0.20.1 --index-url https://download.pytorch.org/whl/cu121
+```
+
+インストール後、必ず確認する:
+
+```powershell
+python -c "import torch; print(torch.__version__, torch.cuda.is_available())"
+```
+
+`2.5.1+cu121 True` のように`True`が表示されればGPUが使える状態。`False`や`+cpu`と表示された場合は、この手順を`--force-reinstall --no-deps`付きでやり直す。
+
+### 2.6 残りの依存パッケージのインストール
+
+以降の作業でtorch/torchvisionが意図せず上書きされないよう、リポジトリ同梱の`scripts/constraints.txt`を使って固定しながらインストールする。
+
+```powershell
+pip install -c scripts\constraints.txt open_clip_torch faiss-cpu imagehash blake3 pillow pyyaml
+```
+
+インストール後、再度`python -c "import torch; print(torch.cuda.is_available())"`でCUDAが`True`のままであることを確認する(他パッケージの依存関係で巻き込まれて上書きされることがあるため)。
+
+### 2.7 imgdb本体のインストール
+
+Phase1実装完了後、リポジトリルートに`pyproject.toml`が追加されている想定(詳細設計書10.0章)。
+
+```powershell
+pip install -e .
+```
+
+インストール後、コマンドとして使えることを確認する:
+
+```powershell
+imgdb --help
+```
+
+---
+
+## 3. 起動前に行う設定・準備作業
+
+### 3.1 外付けSSD・HDDの接続
+
+画像が入った外付けHDDと、DB保存用の外付けSSDをPCに接続する(いずれもUSB3.0ポート推奨)。接続後、Windowsのエクスプローラーでドライブレター(例: `D:`が画像HDD、`E:`がSSD)を確認する。
+
+### 3.2 config.yamlの作成
+
+SSD上に作業用フォルダを作り、設定ファイルを配置する(基本設計書7章のディレクトリ構成)。
+
+```powershell
+mkdir E:\ImageDB\config
+notepad E:\ImageDB\config\config.yaml
+```
+
+以下を参考に記入する(基本設計書10章の設定例がベース):
+
+```yaml
+paths: { ssd_root: "E:\\ImageDB" }
+model:
+  clip: { name: "ViT-B-32", pretrained: "laion2b_s34b_b79k", device: "cuda",
+          batch_size: 128, max_wait_ms: 200, warmup_batches: 3 }
+thumbnail: { long_edge: 256, format: "jpeg", quality: 85 }
+hashing: { content_hash_algo: "blake3", phash_hash_size: 8 }
+vector_index:
+  backend: "faiss"
+  thresholds: { flat_max_vectors: 1000000, hnsw_max_vectors: 5000000 }
+  migrate_chunk_size: 100000
+lifecycle:
+  missing_retention_days: 90
+backup:
+  dest: "F:\\ImageDB_Backup"   # 別ドライブを用意できる場合のみ(4章参照)
+pipeline:
+  reader_threads: 1
+  feature_backend: "thread"
+  feature_workers: 6
+  queue_sizes: { raw_bytes: 50, feature: 256, embedding: 1000 }
+drives: []   # ここは空のままでよい。3.3節のdrives registerで自動的に追記される
+```
+
+`ssd_root`は実際に用意したSSDのドライブレターに合わせて書き換える。
+
+### 3.3 imgdbに設定ファイルの場所を伝える
+
+`imgdb`は起動のたびに設定ファイルの場所を知る必要がある。探索順序は次の通り確定している(詳細設計書10.0.1章)。
+
+1. `--config <path>`オプション(コマンドごとに明示指定、4.1節)
+2. 環境変数`IMGDB_CONFIG`
+3. カレントディレクトリの`.\config.yaml`
+4. いずれも無ければエラー(終了コード2)で即終了する
+
+最も簡単なのは環境変数を設定しておく方法(PowerShellを開くたびに自動で読まれるようにするには、PowerShellプロファイルに追記する)。
+
+```powershell
+$env:IMGDB_CONFIG = "E:\ImageDB\config\config.yaml"
+```
+
+### 3.4 ドライブの登録
+
+画像が入っている外付けHDDを、ラベル名を付けてimgdbに登録する(初回のみ)。
+
+```powershell
+imgdb drives register --path D:\ --label "HDD-01"
+```
+
+登録状況の確認:
+
+```powershell
+imgdb drives list
+```
+
+### 3.5 初回のみ必要なネットワーク接続
+
+類似検索に使うCLIPモデルの重み(約580MB)は、初回の`scan`または`search`実行時にHugging Face Hubから自動ダウンロードされる。**このときだけインターネット接続が必要**で、以後はSSD上にキャッシュされるため完全にオフラインで動作する。社内NW等でインターネットに出られない環境では、事前に一度だけネットワークにつながる環境で実行しておくこと。
+
+> Windowsで開発者モードを有効にしていない場合、このキャッシュはシンボリックリンクではなくファイルの実コピーとして保存され、ディスク使用量がやや増える(基本設計書18章)。動作に問題はないため、気にする必要がなければそのままで構わない。
+
+---
+
+## 4. 起動方法
+
+imgdbは常駐するアプリケーションではない。**コマンドを実行するたびにそのコマンドの処理を行い、終わればプロセスは終了する**(いわゆる「起動した状態が続く」ものではない)。基本の呼び出し方は次の形。
+
+```text
+imgdb [--config <path>] [--verbose] <サブコマンド> [サブコマンド固有のオプション]
+```
+
+### 4.1 グローバルオプション
+
+| オプション | 説明 |
+|---|---|
+| `--config <path>` | 使用するconfig.yamlの場所を明示する。省略時は環境変数`IMGDB_CONFIG`、さらに省略時はカレントディレクトリの`.\config.yaml`を探す |
+| `--verbose` | ログ出力をDEBUGレベルにする(通常は何も付けなくてよい。詳細設計書9章) |
+| `--quiet` | `scan`等の進捗1行表示を抑制する(ログファイルへの記録は抑制されない。5.2章・詳細設計書10.2章) |
+| `--version` | imgdbのバージョンを表示して終了する |
+| `--help` | コマンド一覧・使い方を表示して終了する |
+
+### 4.2 最初の起動例
+
+```powershell
+imgdb --help
+```
+
+これでエラーなくサブコマンド一覧が表示されれば、導入は成功している。
+
+---
+
+## 5. 操作手順
+
+典型的な利用の流れ:
+
+```mermaid
+flowchart LR
+    A["drives register<br/>(初回のみ)"] --> B["scan<br/>(初回=フル、以後=増分)"]
+    B --> C["search<br/>(テキスト/画像/類似/重複/メタデータ)"]
+    C --> D["export<br/>(検索結果をHTML出力)"]
+    B -.定期的に.-> E["backup run"]
+    B -.必要に応じて.-> F["maintenance *<br/>(整合性確認・missing整理)"]
+```
+
+### 5.1 ドライブ管理
+
+```powershell
+# 新しいドライブを登録する
+imgdb drives register --path D:\ --label "HDD-01"
+
+# 登録済みドライブの一覧を見る
+imgdb drives list
+```
+
+### 5.2 スキャン(画像の取り込み)
+
+```powershell
+# 登録済みラベルを指定してスキャン
+imgdb scan --drive HDD-01
+```
+
+- 初回はフルスキャン、2回目以降は自動的に差分(増分)スキャンになる(基本設計書8章)
+- 明示的にフルスキャンし直したい場合は `--full` を付ける
+- 実行中は標準エラー出力に、200件ごと or 2秒ごと(いずれか早い方)で以下のような進捗が1行で更新表示される(詳細設計書10.2章):
+  ```text
+  [scan] HDD-01: 12,345 processed (added 1,200 / skipped 11,000 / errors 145) | elapsed 00:42:10 | ETA 02:15:33
+  ```
+  `--quiet`を付けるとこの表示を抑制できる(ログファイル`E:\ImageDB\logs\scan_YYYYMMDD_HHMMSS.log`への記録は`--quiet`の有無に関わらず行われる)
+- スキャンの進捗は、別のターミナルで`imgdb status`を実行しても確認できる(scan_sessionsの実行中セッションをそのまま表示するだけなので、スキャンを止めずに安全に確認できる)
+- 1.6TB規模のデータで初回フルスキャンは**数時間(目安3.7〜7.4時間)**かかる(基本設計書12章)。PCをスリープさせずに実行すること
+
+### 5.3 検索
+
+```powershell
+# テキストで類似画像を検索(「〜に似た画像」ではなく「〜の内容の画像」を探す)
+imgdb search text "海辺で遊ぶ子供" --top-k 30 --after 2018-01-01
+
+# 手元の画像ファイルに似た画像を検索
+imgdb search image .\query.jpg --top-k 30
+
+# 登録済みのファイルIDに似た画像を検索
+imgdb search similar --file-id 12345 --top-k 20
+
+# ほぼ同一の重複画像を探す
+imgdb search dup --phash-threshold 6
+```
+
+### 5.4 検索結果の閲覧(HTML出力)
+
+```powershell
+imgdb export --query-id <直前の検索で表示されたID> --out .\result.html
+```
+
+生成された`result.html`をダブルクリックしてブラウザで開くと、サムネイル付きの一覧が見られる。**このHTMLを見る操作自体はCLIの範囲外で、人間がブラウザで行う**(詳細設計書10章)。
+
+### 5.5 メンテナンス
+
+```powershell
+# metadata.dbとthumbnails.dbの整合性をチェック(読み取り専用)
+imgdb maintenance check-consistency
+
+# 90日以上見つからないファイルの一覧を見る(読み取り専用、何も変更しない)
+imgdb maintenance review-missing
+
+# 一覧を確認した上で、実際にdeleted状態にする(--yesを付けない限り何も変更されない)
+imgdb maintenance confirm-delete --all-reviewed --yes
+
+# 孤立したサムネイルを削除する
+imgdb maintenance gc-thumbnails
+```
+
+`confirm-delete`は対話的な確認(y/nの入力待ち)を行わない設計。`--yes`を付け忘れた場合は「これを消します」という一覧が表示されるだけで、実際には何も変更されない(dry-run)。
+
+### 5.6 バックアップ
+
+```powershell
+imgdb backup run --dest F:\ImageDB_Backup --tier 1
+```
+
+- `--tier 1`(既定): metadata.dbとベクトルインデックスのみ(必須、週1回目安)
+- `--tier 2`または`--tier all`: サムネイルDBも含める(任意)
+- スキャン実行中でもバックアップを実行してよい(SQLiteの`VACUUM INTO`機構により安全、詳細設計書8.7章)
+- Windowsのタスクスケジューラに同じコマンドを登録すれば自動化できる(対話確認が無いため無人実行可能)
+
+### 5.7 ベクトルインデックスの状態確認・移行
+
+```powershell
+# 現在のインデックス方式・件数を確認
+imgdb index status
+
+# 件数が閾値に近づいたら移行する(基本設計書13章)
+imgdb index migrate --to hnsw
+imgdb index migrate --to ivf_pq
+```
+
+### 5.8 全体状況の確認
+
+```powershell
+imgdb status
+```
+
+登録ドライブ数、総ファイル数、最終スキャン日時、インデックスの種類・件数などをまとめて表示する。
+
+---
+
+## 6. 終了手順
+
+- 各コマンドは処理が終わると**自動的に終了する**。明示的な「終了コマンド」は無い
+- `scan`など時間のかかる処理を途中で止めたい場合は、ターミナルで`Ctrl+C`を押す。処理中のファイルがロスする可能性はあるが、次回`scan`を実行すれば差分スキャンにより自動的に続きから再開される(基本設計書8.3章の再開性保証)。**データが壊れることはない**
+- 外付けHDD/SSDを取り外す前に、`imgdb`のコマンドが実行中でないことを確認すること(エクスプローラーで「ハードウェアの安全な取り外し」を行うのが望ましい)
+
+---
+
+## 7. 想定されるエラーと対処
+
+| 状況 | 例外/終了コード | 対処 |
+|---|---|---|
+| config.yamlの内容に不備がある(パスが存在しない、モデル名が無効、しきい値の大小関係が逆、等) | `ConfigError` / 終了コード2 | エラーメッセージに示された項目をconfig.yamlで修正し再実行する |
+| 登録したドライブが接続されていない(volume_guidが解決できない) | `DriveNotFoundError` / 終了コード4(scan時) | 対象の外付けHDDが接続されているか確認する。別のPCで初期化し直した等でvolume_guidが変わった場合は`drives register`を再実行する |
+| 一部のファイルが壊れている/読み込めない | `CorruptImageError`(1ファイル単位、全体は継続) / scan全体としては終了コード3 | ログファイルでどのファイルがスキップされたか確認する。処理自体は止まらない |
+| インデックス移行(`index migrate`)が検証に失敗した | `IndexMigrationError` / 終了コード1 | **古いインデックスは移行前のまま保持されるためデータは失われない**。ログを確認し、再度`index migrate`を実行する |
+| `maintenance check-consistency`で孤立レコードが見つかった | `ConsistencyError` / 終了コード3 | 自動修復はされない。内容を確認し、不要なら`maintenance gc-thumbnails`で削除する |
+| SSD/HDDの空き容量が不足している | (OSのI/Oエラー、終了コード1) | 空き容量を確保してから再実行する。スキャンは途中から再開可能 |
+| GPUが認識されない/CUDAが使えない状態で`scan`や`search text/image/similar`を実行した | `GpuNotAvailableError` / 終了コード5(詳細設計書9章) | `python -c "import torch; print(torch.cuda.is_available())"`で`False`なら2.5節の手順をやり直す。GPUを使わずそのまま(低速で)動かしたい場合は、config.yamlの`model.clip.device`を`"cuda"`から`"cpu"`に変更する(その場合はエラーにならず、警告ログのみで続行される) |
+| `confirm-delete`で`--file-id`も`--all-reviewed`も指定しなかった | 終了コード2 | いずれか一方を指定して再実行する |
+
+---
+
+## 8. 導入・実行による環境への影響
+
+### 8.1 ディスクへの影響
+
+| 項目 | 影響 |
+|---|---|
+| Pythonパッケージ(仮想環境内) | 約4.4GB(torch本体が大半、実機検証済み。基本設計書18章) |
+| CLIPモデルキャッシュ | 約580MB(`E:\ImageDB\models\huggingface\`。SSD上に置くよう設定するため、Cドライブは消費しない) |
+| メタデータ・サムネイルDB | 画像枚数に応じて増加(160万枚規模で数十GB、1000万枚規模で数百GB。基本設計書11章) |
+| 元画像ファイル(HDD上) | **変更・移動・削除は一切行わない**(読み取り専用でアクセスする) |
+
+### 8.2 システムへの影響
+
+- Windowsのレジストリやシステム環境変数は変更しない。インストール作業は仮想環境(`.venv`フォルダ)内に閉じる
+- `HF_HOME`/`TORCH_HOME`環境変数は、imgdbの各コマンド実行中(プロセス内)だけ一時的に設定され、OS全体の環境変数には影響しない(基本設計書7章)
+- ドライブのボリュームGUID取得(Windows APIの呼び出し)は読み取り専用の問い合わせであり、管理者権限は不要(実機検証済み)
+
+### 8.3 ネットワークへの影響
+
+- 通常の操作(スキャン・検索・バックアップ等)はすべてローカルで完結し、外部に通信しない
+- CLIPモデルの初回ダウンロード時のみ、Hugging Face Hub(`huggingface.co`)への通信が発生する(3.5節)
+
+### 8.4 GPUへの影響
+
+- 特徴量抽出(CLIP推論)実行中、VRAMを数百MB〜1GB程度使用する。他のGPUを使うアプリケーション(ゲーム、別のAIツール等)と同時に重い処理を行うと速度が低下する可能性がある

@@ -1,6 +1,6 @@
-# 外付けHDD画像管理・類似検索システム 詳細設計書(Rev.3)
+# 外付けHDD画像管理・類似検索システム 詳細設計書(Rev.4)
 
-基本設計書(Rev.2)承認を受けて確定した詳細設計に対し、技術者レビューで指摘された実装阻害要因・リソース浪費要因を解消。Rev.3では「外部ツールを含めて一貫してCLIとして動作するか」という観点での点検結果を反映。
+基本設計書(Rev.2)承認を受けて確定した詳細設計に対し、技術者レビューで指摘された実装阻害要因・リソース浪費要因を解消。Rev.3では「外部ツールを含めて一貫してCLIとして動作するか」という観点での点検結果を反映。Rev.4では、CLI取扱説明書(ImageDB_CLI_Manual.md)の執筆過程で見つかった3つの未決事項を確定。
 
 ---
 
@@ -22,6 +22,12 @@ Rev.2はこれらすべてに対応した。続いて「一貫してCLIとして
 - **ドライブのvolume_guid解決方法**: 実機でctypes(Win32 API)による解決を検証済み、追加パッケージ・管理者権限は不要と確認(→8.7章)
 - **missing→deleted確認フローが対話前提になりうる**: スクリプト実行(無人実行)に対応できる形へ分離(→7章・10章)
 - **バックアップ方針がCLIサブコマンド化されていない**: `imgdb backup run`として確定(→10章・基本設計書14章)
+
+Rev.3はこれらに対応した。続いて、CLI取扱説明書([ImageDB_CLI_Manual.md](./ImageDB_CLI_Manual.md))を実際に書いてみたところ、以下の3点が未確定であることが判明し、Rev.4で解決した。
+
+- **config.yamlの探索順序が未定義**: `--config` / 環境変数 / カレントディレクトリの優先順位を確定(→8.1章・10.0.1章)
+- **GPU/CUDAが利用できない場合の挙動が未定義**: `device: "cuda"`指定時に利用不可なら即エラーにする遅延チェック方式を確定(→8.1章・9章)
+- **長時間実行コマンドの進捗表示形式が未定義**: 人間向けの1行進捗表示と、機械向けには既存の`scan_sessions`テーブルを正データとしてそのまま使う方式を確定(→10章)
 
 **本書は設計書であり、imgdbパッケージの実装コードはまだ書かない。**
 
@@ -265,10 +271,28 @@ filesの行自体は削除しない(ソフトデリートのまま保持)。理�
 ### 8.1 config.py
 
 ```python
+def resolve_config_path(explicit: Path | None) -> Path:
+    """[Rev.4 追加] config.yamlの場所を次の優先順位で決定する(10.0.1章):
+    1. explicit(--configで明示された場合)
+    2. 環境変数 IMGDB_CONFIG
+    3. カレントディレクトリの .\\config.yaml
+    いずれにも該当しなければ ConfigError(終了コード2)を発生させる。"""
+
 def load_config(path: Path) -> AppConfig:
     """config.yamlを読み込み、HF_HOME/TORCH_HOMEを設定する。
     torch/open_clipをimportする前に呼ぶこと(基本設計7章)。
     検証エラー時は ConfigError を発生させる。"""
+
+def load_clip_model(cfg: ClipConfig):
+    """[Rev.4 追加] CLIPモデルを実際にロードする直前に呼ぶ共通ヘルパー。
+    cfg.device == "cuda" かつ torch.cuda.is_available() が False の場合は
+    GpuNotAvailableError を発生させ、モデルロードを試みずに即座に失敗させる
+    (9章)。cfg.device == "cpu" を明示している場合は、速度低下の警告ログを
+    出すのみで続行する(オプトイン)。
+    pipeline/embedding.py の embedding_worker と search/vector_search.py の
+    クエリembedding生成の両方からこの関数を呼び、チェックを一元化する。
+    drives/maintenance/backup/index status/statusなど、CLIPを使わない
+    コマンドではこの関数は呼ばれないため、GPU有無を問われない。"""
 
 @dataclass
 class LifecycleConfig:            # [Rev.2 追加]
@@ -368,15 +392,21 @@ def feature_worker(q_in: Queue[bytes], q_out: Queue[FeatureItem]) -> None: ...
 
 def embedding_worker(q_in: Queue[FeatureItem],
                       q_out: Queue[EmbeddedItem], cfg: ClipConfig) -> None:
-    """起動時にモデルをロードし、cfg.warmup_batches回のダミー推論でウォームアップする
-    (基本設計18章: コールドスタートが約150ms/batchと判明したため)。
+    """起動時に config.load_clip_model(cfg) でモデルをロードする
+    ([Rev.4] GPU不可時はここでGpuNotAvailableErrorが発生し、パイプライン起動前に
+    処理全体を中止できる)。ロード後、cfg.warmup_batches回のダミー推論で
+    ウォームアップする(基本設計18章: コールドスタートが約150ms/batchと判明したため)。
     [Rev.2] ベクトル計算後、FeatureItem.clip_inputは参照を保持せず破棄し、
     EmbeddedItemには残りのフィールドのみを積んでq_outへ渡す。"""
 
 def writer_loop(q_in: Queue[EmbeddedItem], meta_db: MetadataDB,
-                thumb_db: ThumbnailDB, index: VectorIndexBackend) -> None:
+                thumb_db: ThumbnailDB, index: VectorIndexBackend,
+                session_id: int) -> None:
     """6章の書込順序(① thumbnails.db(content_hashキー) -> ② metadata.db
-    -> ③ faiss+WAL)を厳守する。"""
+    -> ③ faiss+WAL)を厳守する。[Rev.4] 併せてscan_sessionsの進捗カウンタ
+    (files_seen/files_added/files_updated/files_skipped)を更新する。
+    このカウンタが10.2章の進捗表示(人間向け1行表示・機械向けポーリング)の
+    唯一のデータソースとなる。"""
 ```
 
 ### 8.5 vectorindex/*(backend protocol + 移行)
@@ -430,6 +460,13 @@ def run_vector_search(q: SearchQuery, index: VectorIndexBackend,
 def run_phash_search(q: SearchQuery, meta_db: MetadataDB,
                       max_distance: int = 8) -> list[SearchResult]: ...
 def run_meta_search(q: SearchQuery, meta_db: MetadataDB) -> list[SearchResult]: ...
+
+def embed_query_text(text: str, cfg: ClipConfig) -> np.ndarray: ...
+def embed_query_image(path: Path, cfg: ClipConfig) -> np.ndarray:
+    """[Rev.4] いずれもconfig.load_clip_model(cfg)経由でモデルを取得する。
+    device="cuda"指定でGPU不可ならここでGpuNotAvailableErrorが発生する
+    (9章)。search text/image/similarコマンドでのみ呼ばれ、
+    search dup(pHashのみ)・search metaでは呼ばれない。"""
 ```
 
 ### 8.7 ops/*(volume.py, maintenance.py, backup.py)【Rev.3で追加】
@@ -487,6 +524,7 @@ class DriveNotFoundError(ImgDBError): pass    # volume_guid未解決、スキャ
 class CorruptImageError(ImgDBError): pass     # 1ファイル単位、FeatureWorkerが捕捉してスキップ
 class IndexMigrationError(ImgDBError): pass   # 移行検証失敗、旧インデックスを維持して中止
 class ConsistencyError(ImgDBError): pass      # maintenanceコマンドが検出、非致命的
+class GpuNotAvailableError(ImgDBError): pass  # [Rev.4 追加] device="cuda"指定だが利用不可。load_clip_model()が発生させる
 ```
 
 - ロガーはモジュール単位(imgdb.scan, imgdb.pipeline, imgdb.search 等)
@@ -494,6 +532,7 @@ class ConsistencyError(ImgDBError): pass      # maintenanceコマンドが検出
 - **[Rev.2 追加]** `logging.handlers.RotatingFileHandler`相当でファイルサイズ上限(既定100MB)とバックアップ数(既定3)を設定し、長時間スキャン(累計23〜46時間)でのログ肥大化を防ぐ
 - 1ファイル単位の例外(CorruptImageError等)はWARNINGでパスと理由を記録し処理続行
 - 致命的例外はERRORでトレースバックを記録し、Writerのバッファをフラッシュしてaborted/failedへ
+- **[Rev.4 追加]** `GpuNotAvailableError`はCLIPモデルをロードする直前(load_clip_model()内)でのみ判定する遅延チェック。`drives`/`maintenance`/`backup`/`index status`/`status`等、CLIPを使わないコマンドでは判定自体が行われないため、GPU非搭載機でも支障なく動作する
 
 ## 10. CLI仕様確定版
 
@@ -517,16 +556,29 @@ imgdb = "imgdb.cli:main"
 
 `pip install -e .`(リポジトリルートで実行)で導入すると、Pythonのscriptsディレクトリに`imgdb.exe`相当の実行可能ラッパーが生成され、以後どのディレクトリからでも`imgdb scan ...`のようにコマンドとして実行できる。`python -m imgdb.cli ...`のような呼び出し方に依存しない。
 
+### 10.0.1 config.yamlの探索順序【Rev.4で追加】
+
+全サブコマンドに共通する前処理として、`cli.py`の`main()`は起動直後に`config.resolve_config_path()`(8.1章)を呼び、以下の優先順位でconfig.yamlの場所を決定する。
+
+1. `--config <path>`(グローバルオプション、明示指定)
+2. 環境変数`IMGDB_CONFIG`
+3. カレントディレクトリの`.\config.yaml`
+4. いずれにも該当しなければ`ConfigError`を発生させ、終了コード2で即終了する(「`--config`を指定するか、`IMGDB_CONFIG`を設定するか、config.yamlのあるディレクトリで実行してください」という旨のメッセージを表示)
+
+この規約はCLI取扱説明書(3.3章・4.1章)の記述をそのまま仕様として確定したものである。
+
 ### 10.1 サブコマンド一覧
 
 対話的なプロンプト(y/n確認など)は一切使わない。確認が必要な操作(削除・バックアップ)は「一覧表示コマンド」と「実行コマンド(明示フラグ必須)」に分離し、対話シェルからの実行とタスクスケジューラ等からの無人実行が同一の挙動になるようにする【Rev.3】。
+
+**グローバルオプション**(サブコマンドの前に指定): `--config <path>`(10.0.1章)、`--verbose`(DEBUGログ)、`--quiet`(10.2章。進捗の1行表示を抑制)、`--version`、`--help`。
 
 | コマンド | 主な引数 | 終了コード |
 |---|---|---|
 | drives register | --path, --label | 0=成功, 2=パス不正 |
 | drives list | (なし) | 0 |
-| scan --drive &lt;label&gt; | --full(明示フルスキャン), --verbose | 0=成功, 3=一部スキップあり, 4=ドライブ未接続 |
-| search text/image/similar/dup/meta | --top-k, --after, --camera, --phash-threshold | 0, 1 |
+| scan --drive &lt;label&gt; | --full(明示フルスキャン), --quiet(進捗1行表示を抑制) | 0=成功, 3=一部スキップあり, 4=ドライブ未接続, **5=GPU利用不可【Rev.4】** |
+| search text/image/similar/dup/meta | --top-k, --after, --camera, --phash-threshold | 0, 1, **5=GPU利用不可(text/image/similarのみ。dup/metaはCLIP不使用のため対象外)【Rev.4】** |
 | export --query-id --out | (検索結果のHTML出力。**生成されたHTMLをブラウザで開く行為自体は人間が行うものであり、CLI一貫性の対象外とする**【Rev.3で明記】) | 0, 1 |
 | maintenance check-consistency | (6章の整合性チェック) | 0=問題なし, 3=問題検出(ログ参照) |
 | maintenance review-missing | --retention-days(既定はlifecycle.missing_retention_days), --format table\|json。**読み取り専用**、何も変更しない | 0 |
@@ -534,12 +586,24 @@ imgdb = "imgdb.cli:main"
 | maintenance gc-thumbnails | (孤立サムネイルの削除) | 0 |
 | backup run | --dest(既定はconfig.yamlのbackup.dest), --tier 1\|2\|all(既定1) | 0=成功, 1=コピー失敗, 2=引数不正(--dest未解決) |
 | index status / migrate --to | (13章のインデックス移行) | 0, 1 |
-| status | (全体状況表示) | 0 |
+| status | (全体状況表示。**実行中のscan_sessionがあれば進捗も表示する**【Rev.4、10.2章】) | 0 |
+
+### 10.2 進捗表示【Rev.4で追加】
+
+`scan`など長時間かかるコマンドの進捗は、人間向けと機械向けで異なる手段を使い分ける(新しい仕組みは増やさず、既存のscan_sessionsテーブルを正データとする)。
+
+- **人間向け**: 標準エラー出力に、200件ごと or 2秒ごと(いずれか早い方)で1行の進捗を表示する。
+  ```text
+  [scan] HDD-01: 12,345 processed (added 1,200 / skipped 11,000 / errors 145) | elapsed 00:42:10 | ETA 02:15:33
+  ```
+  TTY(対話ターミナル)接続時は同じ行を上書き表示(`\r`)し、非TTY(ログファイルへのリダイレクト等)の場合は1行ずつ積み上げる。`--quiet`で完全に抑制できる(ログファイルには出力レベルに関わらず記録される)。
+- **機械向け(将来のGUIラッパー等)**: 新しい進捗ファイルやAPIは用意しない。Writerが書込みの都度コミットする`scan_sessions`テーブル(metadata.db、WALモード)を直接ポーリングすればよい。SQLiteのWALモードは実行中の書込みと並行した読み取りを許容するため、別プロセスから安全に参照できる。`imgdb status`は、実行中のsession(`status='running'`)があればこのテーブルから同じ情報を整形して表示するだけの薄いラッパーである。
 
 ## 11. 設定ファイルスキーマ・検証ルール
 
 - paths.ssd_root: 存在するディレクトリであること。無ければ初回起動時に作成を促す
 - model.clip.name / pretrained: open_clip.list_pretrained() に含まれる組み合わせであること(起動時に検証、該当なければConfigError)
+- model.clip.device は `"cuda"` または `"cpu"` のいずれかであること(それ以外はConfigError。実際のGPU利用可否チェックはload_config()では行わず、load_clip_model()が呼ばれた時点で判定する遅延チェック方式とする。**[Rev.4 追加]**9章参照)
 - vector_index.thresholds.flat_max_vectors < hnsw_max_vectors であること
 - vector_index.migrate_chunk_size は正の整数であること(既定100,000。**[Rev.2 追加]**)
 - pipeline.queue_sizes の各値は正の整数であること
@@ -564,6 +628,9 @@ imgdb = "imgdb.cli:main"
 - ops.volume.get_volume_guid / list_mounted_drives: 実在するドライブレターに対しては`\\?\Volume{GUID}\`形式の文字列を返し、存在しないレターにはNoneを返すこと(**Rev.3追加**。実機検証結果: 非管理者ユーザーでC:ドライブに対して成功)
 - ops.maintenance.confirm_delete: execute=False(既定)の場合、対象を列挙するだけでdb/thumb_db/indexのいずれも変更されないこと(**Rev.3追加、dry-runが既定であることの保証**)
 - ops.backup.run_backup: Tier1実行後、dest側のmetadata.dbが元のmetadata.dbと同一内容であること(VACUUM INTO結果の検証)。スキャン実行中(ファイルロック中)でもバックアップが失敗しないこと(**Rev.3追加**)
+- config.resolve_config_path: `--config`指定時はそれを最優先、未指定時は`IMGDB_CONFIG`、さらに未指定時はカレントディレクトリの`.\config.yaml`の順で解決されること。いずれも無ければConfigErrorになること(**Rev.4追加**)
+- config.load_clip_model: device="cuda"でtorch.cuda.is_available()をFalseにモックした場合にGpuNotAvailableErrorが発生すること。device="cpu"の場合は同条件でも例外にならず警告ログのみで続行すること(**Rev.4追加**)
+- 進捗表示のレート制限: 200件未満の更新間隔、または2秒未満の時間間隔では進捗行が出力されないこと(過剰な出力の防止。**Rev.4追加**)
 
 ### 12.2 結合テスト
 
@@ -574,6 +641,8 @@ imgdb = "imgdb.cli:main"
 - metadata.db/thumbnails.dbの一方を欠損させた状態でのmaintenance check-consistency動作確認
 - **`imgdb maintenance review-missing`→`confirm-delete`(--yesなし)→`confirm-delete --yes`の順に実行し、dry-run時に何も変わらないこと、--yes実行後にのみdeletedへ遷移することを確認(Rev.3追加)**
 - **`imgdb backup run --tier all`実行後、別プロセスで同時にscanを実行してもエラーにならないこと(VACUUM INTOの非排他性の確認、Rev.3追加)**
+- **GPU無し(またはCUDA無効)の環境で`device: "cuda"`のままscan/search text/image/similarを実行し、終了コード5でGpuNotAvailableErrorのメッセージが表示されること。同環境で`device: "cpu"`に変更すると(低速ながら)正常終了すること(Rev.4追加)**
+- **scan実行中に別プロセスから`imgdb status`を実行し、scan_sessionsの進捗(files_seen等)が読み取れること(機械向け進捗ポーリングの確認、Rev.4追加)**
 
 ### 12.3 受け入れテスト(基本設計15章の運用化)
 
@@ -597,10 +666,10 @@ flowchart LR
 ```
 
 - ⓪ pyproject.toml(10.0章のエントリポイント定義。早期に`pip install -e .`しておくと以降`imgdb --help`で都度動作確認できる)
-- ① config.py + db/schema.sql(トリガー含む) + db/metadata.py + ops/volume.py(基盤。db/metadata.resolve_drive_rootがops/volume.list_mounted_drivesに依存するため同時に実装する)
+- ① config.py(resolve_config_path/load_clip_model含む【Rev.4】) + db/schema.sql(トリガー含む) + db/metadata.py + ops/volume.py(基盤。db/metadata.resolve_drive_rootがops/volume.list_mounted_drivesに依存するため同時に実装する)
 - ② scan/walker.py + diff.py(handle_diff含む。①に依存。この時点でCLIのscan --dry-run相当が動く)
 - ③ pipeline/reader.py + features.py(CLIPなしでサムネ/phash/exifまで動作確認)
-- ④ vectorindex/flat_backend.py + pipeline/embedding.py(軽量EmbeddedItem) + writer.py(①②③の書込み順序込みでGPU推論を統合)
+- ④ vectorindex/flat_backend.py + pipeline/embedding.py(軽量EmbeddedItem、config.load_clip_model経由でGPUチェック【Rev.4】) + writer.py(①②③の書込み順序込み+scan_sessions進捗カウンタ更新【Rev.4】でGPU推論を統合)
 - ⑤ ops/maintenance.py + ops/backup.py(④で揃ったdb/thumb_db/vectorindexを対象に実装。CLIサブコマンドとしての結線は⑥でまとめて行う)
 - ⑥ search/*.py(クエリ正規化込み)+ cli.py(search/export/maintenance/backup/index/statusの全サブコマンドをここで結線)
 - ⑦ 結合テスト(12.2章)→ 受け入れテスト(12.3章)実施
