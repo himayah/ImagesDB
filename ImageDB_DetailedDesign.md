@@ -1,0 +1,610 @@
+# 外付けHDD画像管理・類似検索システム 詳細設計書(Rev.3)
+
+基本設計書(Rev.2)承認を受けて確定した詳細設計に対し、技術者レビューで指摘された実装阻害要因・リソース浪費要因を解消。Rev.3では「外部ツールを含めて一貫してCLIとして動作するか」という観点での点検結果を反映。
+
+---
+
+## Context
+
+基本設計書([ImageDB_BasicDesign.md](./ImageDB_BasicDesign.md) Rev.2)は承認済み。詳細設計書Rev.1に対し、経験豊富なプログラマ/情報工学技術者の視点での第三者レビューを実施した結果、以下の問題が指摘された。
+
+- **Critical**: thumbnails.dbの書込み順序とfile_id発行タイミングの矛盾(file_idが存在する前に書込みが必要になっていた)
+- **Critical**: canonical行が削除されるとまだactiveな重複行が特徴量を失う(資産ロスト)
+- **Critical**: `files_fts`(FTS5外部コンテンツ方式)の同期トリガー欠落(検索インデックスが更新されない)
+- **High**: `EmbeddedItem`がCLIP入力テンソルを不要に保持し、Writerのキューでメモリを浪費
+- **High**: ベクトルインデックス移行処理のピークメモリがRAM予算と矛盾する恐れ
+- **Medium**: missing_sinceのクリア漏れ、保持日数のハードコード、missing→active復帰呼び出しの欠落、全行インデックスの無駄
+- **Low**: クエリベクトル正規化の明記漏れ、ログローテーション方針の欠落
+
+Rev.2はこれらすべてに対応した。続いて「一貫してCLIとして動作するか」を点検した結果、以下が未確定であることが判明し、Rev.3で解決した。
+
+- **CLIパッケージング未確定**: `imgdb`コマンドのエントリポイントが定義されていなかった(→10.0章)
+- **ドライブのvolume_guid解決方法**: 実機でctypes(Win32 API)による解決を検証済み、追加パッケージ・管理者権限は不要と確認(→8.7章)
+- **missing→deleted確認フローが対話前提になりうる**: スクリプト実行(無人実行)に対応できる形へ分離(→7章・10章)
+- **バックアップ方針がCLIサブコマンド化されていない**: `imgdb backup run`として確定(→10章・基本設計書14章)
+
+**本書は設計書であり、imgdbパッケージの実装コードはまだ書かない。**
+
+## 1. 目的・適用範囲
+
+対象は基本設計Rev.2の16章で定義したPhase1(単一ドライブ、Flatインデックス、CLI、現状データでの受け入れテスト)。Phase2以降(複数ドライブ、HNSW/IVF-PQ移行)の詳細設計は、Phase1着手後、必要なタイミングで追補する。
+
+## 2. 用語・命名規約
+
+- **canonical行**: 同一content_hashを持つファイル群のうち、サムネイル・pHash・embeddingの実体を保持する代表行(5章参照)
+- **孤立レコード**: metadata.dbとthumbnails.dbの一方にのみ存在するレコード(6章参照)
+- 命名規約: テーブル名/列名はsnake_case、Pythonモジュール/関数名もPEP8準拠のsnake_case、クラス名はPascalCase
+
+## 3. DDL確定版
+
+基本設計のDDLに対し、5章(重複ファイル処理)・7章(missing→deletedライフサイクル)の決定を反映して列を追加した。さらにRev.2では、技術者レビューで指摘された3つのCritical事項(thumbnailsのキー設計、FTS5トリガー、部分インデックス)を反映している。
+
+```mermaid
+erDiagram
+    DRIVES ||--o{ FILES : "drive_id"
+    FILES ||--o{ FILES : "canonical_file_id(自己参照)"
+    FILES {
+        int file_id PK
+        int drive_id FK
+        string rel_path
+        string content_hash
+        int canonical_file_id "NULL=自分がcanonical"
+        string status "active/missing/deleted"
+        string missing_since
+        int vector_synced
+    }
+```
+
+```sql
+CREATE TABLE files (
+    file_id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    drive_id         INTEGER NOT NULL REFERENCES drives(drive_id),
+    rel_path         TEXT NOT NULL,
+    file_name        TEXT NOT NULL,
+    ext              TEXT,
+    size_bytes       INTEGER NOT NULL,
+    mtime_utc        TEXT NOT NULL,
+    content_hash     TEXT NOT NULL,          -- BLAKE3。thumbnails.dbの自然キーとしても使う(Rev.2)
+    canonical_file_id INTEGER REFERENCES files(file_id),  -- NULL=自分がcanonical
+    phash            TEXT,                   -- canonical行のみ値を持つ
+    width            INTEGER,
+    height           INTEGER,
+    exif_taken_at    TEXT,
+    exif_camera      TEXT,
+    exif_json        TEXT,
+    status           TEXT NOT NULL DEFAULT 'active', -- active/missing/deleted
+    missing_since    TEXT,                   -- status='active'への復帰時はNULLに戻す(4.1章, Rev.2で明記)
+    vector_synced    INTEGER NOT NULL DEFAULT 0,  -- canonical行のみ意味を持つ
+    created_at       TEXT NOT NULL,
+    updated_at       TEXT NOT NULL,
+    UNIQUE(drive_id, rel_path)
+);
+CREATE INDEX idx_files_content_hash  ON files(content_hash);
+CREATE INDEX idx_files_canonical     ON files(canonical_file_id);
+CREATE INDEX idx_files_status        ON files(status);
+-- [Rev.2] missing_sineは大半の行がNULLのため部分インデックス化(無駄なインデックス肥大化を避ける)
+CREATE INDEX idx_files_missing_since ON files(missing_since) WHERE missing_since IS NOT NULL;
+
+CREATE VIRTUAL TABLE files_fts USING fts5(file_name, rel_path,
+    content='files', content_rowid='file_id');
+
+-- [Rev.2 追加] files_fts は external-content 方式のため、files側の変更を
+-- 手動で反映するトリガーが必須(無いと検索インデックスが更新されない)
+CREATE TRIGGER files_ai AFTER INSERT ON files BEGIN
+    INSERT INTO files_fts(rowid, file_name, rel_path)
+    VALUES (new.file_id, new.file_name, new.rel_path);
+END;
+CREATE TRIGGER files_ad AFTER DELETE ON files BEGIN
+    INSERT INTO files_fts(files_fts, rowid, file_name, rel_path)
+    VALUES ('delete', old.file_id, old.file_name, old.rel_path);
+END;
+CREATE TRIGGER files_au AFTER UPDATE ON files BEGIN
+    INSERT INTO files_fts(files_fts, rowid, file_name, rel_path)
+    VALUES ('delete', old.file_id, old.file_name, old.rel_path);
+    INSERT INTO files_fts(rowid, file_name, rel_path)
+    VALUES (new.file_id, new.file_name, new.rel_path);
+END;
+```
+
+```sql
+-- thumbnails.db
+-- [Rev.2 変更] キーをfile_id(metadata.db生成)からcontent_hashへ変更。
+-- 理由: file_idはmetadata.dbへのINSERT後にしか発行されないため、
+-- 6章の書込み順序(thumbnails.db -> metadata.db)が成立しなかった(Critical-1)。
+-- content_hashはFeatureWorkerの時点で既に確定しているため、順序上の矛盾が解消する。
+-- INSERT OR IGNOREで書くことで、再試行時の重複書込みも自然に冪等になる。
+CREATE TABLE thumbnails (
+    content_hash TEXT PRIMARY KEY,
+    format       TEXT NOT NULL DEFAULT 'jpeg',
+    long_edge    INTEGER NOT NULL DEFAULT 256,
+    data         BLOB NOT NULL
+);
+```
+
+> duplicate行(canonical_file_id が非NULL)のサムネイル取得は、**自分自身のcontent_hash**でthumbnails.dbを引けばよい(duplicateも同一content_hashを持つため、canonical_file_idを解決する必要はない)。faissのベクトルIDは引き続き`canonical_file_id`を使う(ベクトルは整数IDが必須のため)。
+
+## 4. 状態遷移設計
+
+### 4.1 files.status ライフサイクル
+
+```mermaid
+stateDiagram-v2
+    [*] --> active: 新規検出
+    active --> missing: スキャンで未検出(missing_sinceに現在時刻を記録)
+    missing --> active: 再検出(missing_sinceをNULLへクリア。Rev.2で明記)
+    missing --> deleted: 90日超過+手動確認(7章: 事前にcanonical委譲を実施)
+    deleted --> [*]: 行はソフトデリートで保持
+```
+
+> **[Rev.2]** missing→active復帰時は必ず`missing_since`をNULLへクリアする。クリアしないと、過去にmissingになった古いタイムスタンプが残存し、その後再度missingになった際の90日判定が誤ったタイミングで発生する。
+
+### 4.2 scan_sessions.status ライフサイクル
+
+```mermaid
+stateDiagram-v2
+    [*] --> running
+    running --> completed: 正常終了
+    running --> aborted: KeyboardInterrupt等(Writerのバッファをフラッシュ)
+    running --> failed: 致命的例外(error_messageに記録)
+    completed --> [*]
+    aborted --> [*]
+    failed --> [*]
+```
+
+いずれも終端状態からの遷移は無い(再実行は新しいsession_idで開始)。
+
+## 5. 重複ファイル処理方針(確定)
+
+同一content_hashを持つファイルが複数ドライブ/パスに存在する場合、物理的な配置(drive_id+rel_path)ごとに1行をfilesテーブルに保持する点は変えない。ただし**サムネイル・pHash・CLIP embeddingは最初に登録された行(canonical行)にのみ生成し、以降重複が見つかった行はメタデータのみ登録して計算をスキップする**。理由は2つ: (1) 同一内容の画像に同じ処理を繰り返すのは純粋な無駄(GPU時間・ディスク容量の節約)、(2) 増分スキャンでドライブをまたいだ重複が見つかった場合もHDD読込以外の処理(デコード以降)を省略でき、処理時間を短縮できる。
+
+```mermaid
+flowchart TD
+    A["新規ファイル検出<br/>(content_hash計算済み)"] --> B{"同一content_hashが<br/>既存行にある?"}
+    B -- No --> C["canonical行として登録<br/>(canonical_file_id=NULL)"]
+    C --> D["FeatureWorkerへ投入<br/>(サムネ/phash/embedding計算)"]
+    B -- Yes --> E["重複行として登録<br/>canonical_file_id=既存のcanonical"]
+    E --> F["特徴量計算をスキップ<br/>(メタデータのみ保存)"]
+```
+
+```python
+def on_new_file(stat, content_hash):
+    existing = db.find_by_content_hash(content_hash)
+    if existing:
+        canonical = existing[0].canonical_file_id or existing[0].file_id
+        # サムネ/phash/embedding計算をスキップし、メタデータ行のみ登録
+        db.insert_file(stat, content_hash, canonical_file_id=canonical,
+                        status='active', skip_feature_extraction=True)
+    else:
+        # 通常のフル処理(canonical行として登録、後続のFeatureWorkerへ)
+        db.insert_file(stat, content_hash, canonical_file_id=None)
+        enqueue_for_feature_extraction(stat)
+```
+
+検索結果表示時は、canonical_file_idに対応する全ての物理パスを `SELECT rel_path, drive_id FROM files WHERE canonical_file_id = ? OR file_id = ?` で引き出し、「このファイルは3箇所に重複して存在します」という情報として提示する。
+
+> **[Rev.2]** canonical行が7章のライフサイクルでdeletedになる場合、他にactiveな重複行が残っていれば先にcanonicalを委譲する必要がある。具体的な手順は7章を参照。
+
+## 6. metadata.db / thumbnails.db 整合性方針(確定)
+
+2つのSQLiteファイルを跨ぐ厳密なACIDトランザクション(ATTACH DATABASEによる単一トランザクション化)は採用しない。ファイルを分離した目的(バックアップ単位の分割、基本設計14章)が薄れるためである。代わりに**書き込み順序の固定**と**起動時整合性チェック**の組み合わせで実用上十分な一貫性を確保する。
+
+> **[Rev.2で修正]** Rev.1は「①thumbnails.db→②metadata.db」の2段階順序としていたが、thumbnails.dbのキーがfile_id(metadata.dbのAUTOINCREMENTで生成)だったため、file_idが存在する前にthumbnails.dbへ書き込むことができず、順序そのものが成立しなかった(Critical-1)。3章でthumbnails.dbのキーをcontent_hashへ変更したことで、この矛盾を解消し、以下の3段階の順序として確定した。
+
+```mermaid
+sequenceDiagram
+    participant W as Writer
+    participant T as thumbnails.db
+    participant M as metadata.db
+    participant F as faissインデックス
+    W->>T: ① INSERT OR IGNORE thumbnail (content_hashキー)
+    T-->>W: commit OK
+    Note over W,T: content_hashは事前に確定済みのため、<br/>file_id発行前でも書き込み可能
+    W->>M: ② INSERT/UPDATE files行(file_id/canonical_file_idが確定)
+    M-->>W: commit OK
+    W->>F: ③ add_with_ids(canonical_file_id, vector) + WAL追記
+    Note over W,M: ②で失敗・中断しても孤立サムネイルが残るだけ(実害は小さい)
+```
+
+- ① thumbnails.dbへ`INSERT OR IGNORE`(content_hashキー、冪等。再試行時に同一content_hashが来ても安全)
+- ② metadata.dbへfiles行をコミット(ここでfile_id/canonical_file_idが確定する)
+- ③ canonical行(skip_feature_extraction=Falseの行)のみ、faissへ`add_with_ids(canonical_file_id, vector)`し、`vectors.wal`へ追記
+
+この順序により、②や③で失敗・中断しても「孤立サムネイル(thumbnails.dbにあるがmetadata.dbに対応行が無い)」が残るだけで実害は小さい。逆の順序(メタデータ優先)だと「メタデータ上は存在するがサムネが無い」状態になり検索結果に欠落画像が表示される方が実害が大きいため、安全側に失敗する順序とした。
+
+### 起動時整合性チェック(imgdb maintenance check-consistency)
+
+- 孤立サムネイル検出: thumbnails.db内のcontent_hashでmetadata.db.filesに存在しないものを一覧
+- 孤立メタデータ検出: files.vector_synced=1だがthumbnails.dbに対応レコードが無いものを一覧
+- 検出結果はログ出力のみ(自動削除・自動修復はしない)。削除はimgdb maintenance gc-thumbnailsを明示実行した時のみ
+
+## 7. status='missing' から完全削除へのライフサイクル(確定)
+
+- スキャンで検出されなかったactive行はmissingへ遷移し、missing_sinceに現在時刻を記録
+- missingのファイルが再検出された場合、自動的にactiveへ復帰し、missing_sinceをNULLへクリアする(4.1章)。既定の保持期間は**90日**で、`config.yaml`の`lifecycle.missing_retention_days`で変更可能(Rev.2で設定化。8.1章参照)
+- 保持期間を超えたものは、`imgdb maintenance review-missing`実行時に一覧表示する(自動削除はしない。ドライブの入れ替え等でfalse-positiveが起きうるため)
+- ユーザーが一覧から明示的に確認した行のみdeletedへ遷移する。**[Rev.3]** 確認は対話的なy/n確認プロンプトを設けず、`imgdb maintenance confirm-delete`を明示的に実行した場合のみ遷移する(10章)。これにより対話シェルでもタスクスケジューラ等からの無人実行でも同一の挙動になる
+
+### 削除前のcanonical委譲(Rev.2で追加、Critical-2対応)
+
+canonical行(canonical_file_id が NULL の行)をdeletedにする前に、**同一content_hashを持つactiveな行が他に残っていないかを必ず確認する**。これを怠ると、まだ存在している重複ファイルがサムネイル・embeddingを失う。
+
+```mermaid
+flowchart TD
+    A["canonical行をdeletedにする要求"] --> B{"同一content_hashで<br/>activeな行が他にある?"}
+    B -- No --> C["サムネイル(thumbnails.db)と<br/>embedding(faiss remove_ids)を物理削除"]
+    B -- Yes --> D["最も古いactive行を<br/>新canonicalに繰り上げ<br/>(canonical_file_id=NULLに変更)"]
+    D --> E["他の重複行のcanonical_file_idを<br/>新canonicalのfile_idへ更新"]
+    E --> F["旧canonical行のみdeletedへ遷移<br/>(サムネ/embeddingは削除しない)"]
+    C --> G["旧canonical行をdeletedへ遷移"]
+```
+
+```python
+def delete_file(file_id):
+    row = db.get_file(file_id)
+    canonical_id = row.canonical_file_id or row.file_id
+    if row.file_id == canonical_id:
+        # 自分がcanonical -> 他にactiveな重複が残っていないか確認
+        siblings = db.find_active_duplicates(canonical_file_id=canonical_id,
+                                               exclude_file_id=file_id)
+        if siblings:
+            new_canonical = min(siblings, key=lambda r: r.created_at)
+            db.promote_canonical(new_canonical.file_id)  # 8.2章のMetadataDBインターフェース
+            # 資産(サムネ/embedding)は維持されるので削除しない
+        else:
+            thumb_db.delete(row.content_hash)
+            vector_index.remove(np.array([canonical_id]))
+    db.set_status(file_id, 'deleted')
+```
+
+filesの行自体は削除しない(ソフトデリートのまま保持)。理由: 将来同一content_hashのファイルが再度見つかった場合、deleted行の存在によって「過去に見たことがある画像」という情報を保持できる。
+
+## 8. モジュール別インターフェース定義
+
+以下はPhase1実装の起点となるインターフェース定義(型・docstring相当)。実装本体は本書の範囲外。
+
+### 8.1 config.py
+
+```python
+def load_config(path: Path) -> AppConfig:
+    """config.yamlを読み込み、HF_HOME/TORCH_HOMEを設定する。
+    torch/open_clipをimportする前に呼ぶこと(基本設計7章)。
+    検証エラー時は ConfigError を発生させる。"""
+
+@dataclass
+class LifecycleConfig:            # [Rev.2 追加]
+    missing_retention_days: int = 90   # 7章。設定化によりマジックナンバーを排除
+
+@dataclass
+class AppConfig:
+    ssd_root: Path
+    clip: ClipConfig          # name, pretrained, device, batch_size, max_wait_ms, warmup_batches
+    vector_index: VectorIndexConfig  # backend, flat_max_vectors, hnsw_max_vectors, migrate_chunk_size
+    pipeline: PipelineConfig  # reader_threads, feature_backend, feature_workers, queue_sizes
+    hashing: HashingConfig    # content_hash_algo='blake3', phash_hash_size
+    lifecycle: LifecycleConfig  # [Rev.2 追加]
+    drives: list[DriveConfig] # label, volume_guid, root_hint
+```
+
+### 8.2 db/metadata.py
+
+```python
+class MetadataDB:
+    def register_drive(self, volume_guid: str, label: str,
+                        capacity_bytes: int) -> int: ...
+    def resolve_drive_root(self, volume_guid: str) -> Path | None: ...
+    def find_by_content_hash(self, content_hash: str) -> list[FileRecord]: ...
+    def find_active_duplicates(self, canonical_file_id: int,
+                                exclude_file_id: int) -> list[FileRecord]:
+        """[Rev.2 追加] canonical委譲(7章)のために使う。"""
+    def promote_canonical(self, new_canonical_file_id: int) -> None:
+        """[Rev.2 追加] new_canonical_file_id.canonical_file_id を NULL にし、
+        同じグループの他の行のcanonical_file_idをnew_canonical_file_idへ更新する。"""
+    def insert_file(self, drive_id: int, rel_path: str, stat: os.stat_result,
+                     content_hash: str, canonical_file_id: int | None) -> int: ...
+    def update_feature_result(self, file_id: int, phash: str, width: int,
+                               height: int, exif: dict) -> None: ...
+    def set_status(self, file_id: int, status: str) -> None:
+        """status='active'に遷移する場合はmissing_sinceをNULLへクリアする。
+        status='missing'に遷移する場合はmissing_sinceを現在時刻で上書きする
+        (過去の古い値を残さない。Rev.2で明記)。"""
+    def sweep_missing(self, drive_id: int, seen_file_ids: set[int]) -> int:
+        """今回のスキャンで検出されなかったactive行をmissingへ。件数を返す。"""
+    def start_scan_session(self, drive_id: int, scan_type: str) -> int: ...
+    def update_scan_counters(self, session_id: int, **deltas: int) -> None: ...
+    def finish_scan_session(self, session_id: int, status: str,
+                             error_message: str | None = None) -> None: ...
+```
+
+### 8.3 scan/walker.py, diff.py, session.py
+
+```python
+class DiffResult(Enum):
+    UNCHANGED = auto()   # size/mtime完全一致 -> HDD読込なしでスキップ
+    NEW = auto()
+    TOUCHED = auto()     # mtimeのみ変化、content_hash再確認が必要
+    MODIFIED = auto()    # content_hashも変化、フル再処理
+
+def classify(existing: FileRecord | None,
+             stat: os.stat_result) -> DiffResult: ...
+
+def walk_drive(root: Path) -> Iterator[tuple[str, os.stat_result]]:
+    """rel_path('/'正規化)とstatを返す。シンボリックリンク・ジャンクションは辿らない。"""
+
+def handle_diff(existing: FileRecord | None, stat: os.stat_result,
+                 db: MetadataDB) -> DiffResult:
+    """[Rev.2 追加] classify()の結果に応じた呼び出し側ロジックを明示する。
+    これが抜けていると「一度missingになったファイルが再検出されても
+    activeに戻らない」というバグになる(技術者レビューでの指摘)。"""
+    result = classify(existing, stat)
+    if existing is not None and existing.status == 'missing' and \
+       result != DiffResult.NEW:
+        db.set_status(existing.file_id, 'active')  # missing_sinceも自動クリア
+    return result
+```
+
+### 8.4 pipeline/*(queues.py, reader.py, features.py, embedding.py, writer.py)
+
+```python
+@dataclass
+class RawItem:      path: Path; drive_id: int; rel_path: str; stat: os.stat_result
+
+@dataclass
+class FeatureItem:
+    raw: RawItem; content_hash: str; thumbnail: bytes
+    phash: str; width: int; height: int; exif: dict
+    clip_input: torch.Tensor; skip_embedding: bool
+
+@dataclass
+class EmbeddedItem:
+    """[Rev.2 修正] clip_inputを保持しない軽量な構造に変更。
+    Writerはclip_input(約600KB/枚のテンソル)を一切使わないため、
+    Q4(maxsize=1000)まで運ぶと最大600MB超を無駄に専有していた(High-4)。"""
+    raw: RawItem; content_hash: str; thumbnail: bytes
+    phash: str; width: int; height: int; exif: dict
+    skip_embedding: bool; vector: np.ndarray | None
+
+def reader_loop(q_in: Queue[RawItem], q_out: Queue[bytes]) -> None: ...
+def feature_worker(q_in: Queue[bytes], q_out: Queue[FeatureItem]) -> None: ...
+
+def embedding_worker(q_in: Queue[FeatureItem],
+                      q_out: Queue[EmbeddedItem], cfg: ClipConfig) -> None:
+    """起動時にモデルをロードし、cfg.warmup_batches回のダミー推論でウォームアップする
+    (基本設計18章: コールドスタートが約150ms/batchと判明したため)。
+    [Rev.2] ベクトル計算後、FeatureItem.clip_inputは参照を保持せず破棄し、
+    EmbeddedItemには残りのフィールドのみを積んでq_outへ渡す。"""
+
+def writer_loop(q_in: Queue[EmbeddedItem], meta_db: MetadataDB,
+                thumb_db: ThumbnailDB, index: VectorIndexBackend) -> None:
+    """6章の書込順序(① thumbnails.db(content_hashキー) -> ② metadata.db
+    -> ③ faiss+WAL)を厳守する。"""
+```
+
+### 8.5 vectorindex/*(backend protocol + 移行)
+
+```python
+class VectorIndexBackend(Protocol):
+    def add(self, ids: np.ndarray, vectors: np.ndarray) -> None: ...
+    def search(self, query: np.ndarray, k: int
+               ) -> tuple[np.ndarray, np.ndarray]: ...  # (ids, scores)
+    def remove(self, ids: np.ndarray) -> None: ...
+    def iter_reconstruct(self, batch_size: int
+                          ) -> Iterator[tuple[np.ndarray, np.ndarray]]:
+        """[Rev.2 変更] reconstruct_all()(全件一括)からバッチ単位の
+        イテレータへ変更。移行処理のピーク メモリを抑えるため(High-5)。"""
+    def save(self, path: Path) -> None: ...   # tmpに書いてos.replaceでアトミック置換
+    def load(self, path: Path) -> None: ...
+    @property
+    def count(self) -> int: ...
+```
+
+移行手順(migrate関数、基本設計13章の閾値に基づき呼び出される):
+
+```mermaid
+flowchart TD
+    S1["① 新バックエンド作成<br/>(IVF-PQならサンプルでtrain()を先に実行)"] --> S2
+    S2["② iter_reconstruct(chunk_size)で<br/>チャンク単位に取得"] --> S3
+    S3["③ 新バックエンドへチャンクごとにadd()"] --> S4{"全チャンク<br/>処理済み?"}
+    S4 -- No --> S2
+    S4 -- Yes --> S5["④ .building として保存→検証<br/>(件数一致・サンプルクエリ比較)"]
+    S5 --> S6["⑤ os.replaceでアトミック切替<br/>旧indexは.bakとして1世代保持"]
+```
+
+> **[Rev.2]** Rev.1は`reconstruct_all()`で全件を一括メモリ展開していたが、500万件規模(HNSW上限)では旧インデックス常駐分(約12.3GB)+再構築配列(約10GB)+新インデックス構築分が重なり、一時的にRAM32GBの大半を消費する恐れがあった(High-5)。`vector_index.migrate_chunk_size`(config.yaml、既定10万件)単位でチャンク処理することで、ピークメモリを再構築配列1チャンク分(約200MB)程度に抑える。
+
+### 8.6 search/*
+
+```python
+@dataclass
+class SearchQuery:
+    vector: np.ndarray | None = None
+    phash: str | None = None
+    meta_filters: dict | None = None   # date_from/date_to, camera, drive_label, name_like
+    top_k: int = 30
+
+def run_vector_search(q: SearchQuery, index: VectorIndexBackend,
+                       meta_db: MetadataDB) -> list[SearchResult]:
+    """k_over = max(top_k*16, 500) で検索し、meta_filtersでpost-filterしてスコア順にtop_k件。
+    [Rev.2 注記] q.vectorは検索前に必ずL2正規化すること。IndexFlatIP/HNSWは
+    内積をコサイン類似度として扱う前提のため、クエリ側が未正規化だとスコアの意味が崩れる
+    (インデックス側は投入時に正規化済み。18章の実機検証でも正規化後の値を使用)。"""
+def run_phash_search(q: SearchQuery, meta_db: MetadataDB,
+                      max_distance: int = 8) -> list[SearchResult]: ...
+def run_meta_search(q: SearchQuery, meta_db: MetadataDB) -> list[SearchResult]: ...
+```
+
+### 8.7 ops/*(volume.py, maintenance.py, backup.py)【Rev.3で追加】
+
+「外部ツールを含めて一貫してCLIとして動作するか」の点検(Context参照)で洗い出した、ドライブ識別・保守・バックアップを担うモジュール群。いずれも標準入力を読まず(対話的プロンプトなし)、スクリプト/タスクスケジューラからの無人実行と対話シェルからの実行が完全に同一の挙動になるようにする。
+
+```python
+# ops/volume.py
+def get_volume_guid(drive_letter: str) -> str | None:
+    """ctypes経由でkernel32.GetVolumeNameForVolumeMountPointWを呼び、
+    \\\\?\\Volume{GUID}\\ 形式の文字列を返す。
+    追加パッケージ(pywin32等)は不要、管理者権限も不要(実機検証済み:
+    C:ドライブで \\?\\Volume{830c6b26-...}\\ の取得に成功、非管理者ユーザーで実行)。
+    対象ドライブが存在しない場合はNoneを返す。"""
+
+def list_mounted_drives() -> dict[str, str]:
+    """A:~Z:を走査し、{ドライブレター: volume_guid} の辞書を返す
+    (未使用のレターはスキップ)。MetadataDB.resolve_drive_root()から呼ばれる。"""
+```
+
+```python
+# ops/maintenance.py
+def review_missing(db: MetadataDB, retention_days: int,
+                    fmt: Literal["table", "json"] = "table") -> list[FileRecord]:
+    """status='missing' かつ missing_since <= now - retention_days の行を列挙するだけ。
+    読み取りのみで、状態を変更しない(maintenance review-missingの実体)。"""
+
+def confirm_delete(db: MetadataDB, thumb_db: ThumbnailDB,
+                    index: VectorIndexBackend, *,
+                    file_ids: list[int] | None, all_reviewed: bool,
+                    retention_days: int, execute: bool) -> list[int]:
+    """7章のdelete_file()を対象行に適用する。execute=False(既定、--yes未指定時)は
+    対象になる行の一覧を返すだけで何も変更しない(dry-run)。execute=Trueの時のみ
+    実際にdeletedへ遷移させる。標準入力からの対話確認は行わない。"""
+```
+
+```python
+# ops/backup.py
+def run_backup(cfg: AppConfig, dest: Path,
+                tier: Literal[1, 2, "all"] = 1) -> BackupResult:
+    """Tier1: metadata.dbを `VACUUM INTO <dest>` で安全にコピーし、index/の現行
+    スナップショット(*.faiss、os.replaceで常にアトミックに書かれているため
+    コピー時点の状態がそのまま一貫したスナップショットになる)とvectors.walをdestへコピーする。
+    Tier2(tier=2 または "all"): thumbnails.dbも同様に VACUUM INTO でコピーする。
+    VACUUM INTOはSQLite標準のオンラインバックアップ機構で、排他ロックが不要なため、
+    スキャン実行中でも整合性のあるコピーが取れる(基本設計書14章)。"""
+```
+
+## 9. エラーハンドリング・ログ仕様
+
+```python
+class ImgDBError(Exception): pass
+class ConfigError(ImgDBError): pass          # 設定不備、起動時に即終了
+class DriveNotFoundError(ImgDBError): pass    # volume_guid未解決、スキャン中止
+class CorruptImageError(ImgDBError): pass     # 1ファイル単位、FeatureWorkerが捕捉してスキップ
+class IndexMigrationError(ImgDBError): pass   # 移行検証失敗、旧インデックスを維持して中止
+class ConsistencyError(ImgDBError): pass      # maintenanceコマンドが検出、非致命的
+```
+
+- ロガーはモジュール単位(imgdb.scan, imgdb.pipeline, imgdb.search 等)
+- ログファイルはlogs/scan_YYYYMMDD_HHMMSS.log(基本設計7章のディレクトリ構成)、デフォルトINFO、--verboseでDEBUG
+- **[Rev.2 追加]** `logging.handlers.RotatingFileHandler`相当でファイルサイズ上限(既定100MB)とバックアップ数(既定3)を設定し、長時間スキャン(累計23〜46時間)でのログ肥大化を防ぐ
+- 1ファイル単位の例外(CorruptImageError等)はWARNINGでパスと理由を記録し処理続行
+- 致命的例外はERRORでトレースバックを記録し、Writerのバッファをフラッシュしてaborted/failedへ
+
+## 10. CLI仕様確定版
+
+### 10.0 パッケージング・エントリポイント【Rev.3で追加】
+
+`imgdb`を単なるスクリプトではなく、ターミナルから一貫して呼び出せるコマンドとして確定するため、`pyproject.toml`でエントリポイントを定義する。
+
+```toml
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "imgdb"
+version = "0.1.0"
+requires-python = ">=3.12"
+
+[project.scripts]
+imgdb = "imgdb.cli:main"
+```
+
+`pip install -e .`(リポジトリルートで実行)で導入すると、Pythonのscriptsディレクトリに`imgdb.exe`相当の実行可能ラッパーが生成され、以後どのディレクトリからでも`imgdb scan ...`のようにコマンドとして実行できる。`python -m imgdb.cli ...`のような呼び出し方に依存しない。
+
+### 10.1 サブコマンド一覧
+
+対話的なプロンプト(y/n確認など)は一切使わない。確認が必要な操作(削除・バックアップ)は「一覧表示コマンド」と「実行コマンド(明示フラグ必須)」に分離し、対話シェルからの実行とタスクスケジューラ等からの無人実行が同一の挙動になるようにする【Rev.3】。
+
+| コマンド | 主な引数 | 終了コード |
+|---|---|---|
+| drives register | --path, --label | 0=成功, 2=パス不正 |
+| drives list | (なし) | 0 |
+| scan --drive &lt;label&gt; | --full(明示フルスキャン), --verbose | 0=成功, 3=一部スキップあり, 4=ドライブ未接続 |
+| search text/image/similar/dup/meta | --top-k, --after, --camera, --phash-threshold | 0, 1 |
+| export --query-id --out | (検索結果のHTML出力。**生成されたHTMLをブラウザで開く行為自体は人間が行うものであり、CLI一貫性の対象外とする**【Rev.3で明記】) | 0, 1 |
+| maintenance check-consistency | (6章の整合性チェック) | 0=問題なし, 3=問題検出(ログ参照) |
+| maintenance review-missing | --retention-days(既定はlifecycle.missing_retention_days), --format table\|json。**読み取り専用**、何も変更しない | 0 |
+| maintenance confirm-delete | --file-id(複数指定可) または --all-reviewed のいずれか必須、--yes(無指定ならdry-runで対象一覧のみ表示) | 0=成功(dry-run含む), 1=対象なし, 2=引数不正(--file-id/--all-reviewedどちらも未指定) |
+| maintenance gc-thumbnails | (孤立サムネイルの削除) | 0 |
+| backup run | --dest(既定はconfig.yamlのbackup.dest), --tier 1\|2\|all(既定1) | 0=成功, 1=コピー失敗, 2=引数不正(--dest未解決) |
+| index status / migrate --to | (13章のインデックス移行) | 0, 1 |
+| status | (全体状況表示) | 0 |
+
+## 11. 設定ファイルスキーマ・検証ルール
+
+- paths.ssd_root: 存在するディレクトリであること。無ければ初回起動時に作成を促す
+- model.clip.name / pretrained: open_clip.list_pretrained() に含まれる組み合わせであること(起動時に検証、該当なければConfigError)
+- vector_index.thresholds.flat_max_vectors < hnsw_max_vectors であること
+- vector_index.migrate_chunk_size は正の整数であること(既定100,000。**[Rev.2 追加]**)
+- pipeline.queue_sizes の各値は正の整数であること
+- lifecycle.missing_retention_days は正の整数であること(既定90。**[Rev.2 追加]**)
+- drives[].volume_guid は `{xxxxxxxx-xxxx-...}` 形式の正規表現で検証
+- backup.dest はCLIの`--dest`未指定時のみ参照する既定値。指定されている場合はssd_rootと異なるドライブ(volume_guidが一致しない)であることを警告レベルで確認する(同一ドライブへのバックアップはSSD故障対策として無意味なため。**[Rev.3 追加]**)
+
+> load_config()内でこれらをpydantic相当のバリデータ(詳細設計では型のみ規定、実装時にpydantic導入かdataclass+手動検証かを選択)で検証し、違反時はConfigErrorとして起動を中止する(サイレントに不正な設定で動かさない)。
+
+## 12. テスト計画
+
+### 12.1 単体テスト(モジュール単位)
+
+- scan.diff.classify / handle_diff: UNCHANGED/NEW/TOUCHED/MODIFIEDの境界値、**および既存行がmissingだった場合にhandle_diffがactiveへ復帰させ、missing_sinceがNULLになること(Rev.2追加)**
+- db.metadata: insert_file + find_by_content_hash による重複検出(5章のロジック)
+- db.metadata.sweep_missing: 検出漏れファイルがmissingへ遷移し、missing_sinceが記録されること
+- db.metadata.promote_canonical: canonical委譲後、旧canonicalの重複行全てのcanonical_file_idが新canonicalを指すこと(**Rev.2追加**)
+- thumbnails.db: 同一content_hashに対する`INSERT OR IGNORE`が冪等であること(再試行シナリオ、**Rev.2追加**)
+- files_fts: files へのINSERT/UPDATE/DELETE後、トリガー経由でfiles_ftsの検索結果が整合すること(**Rev.2追加**)
+- vectorindex.iter_reconstruct: チャンク単位で全件を漏れなく重複なく返すこと、かつ1チャンクの配列サイズがbatch_sizeを超えないこと(**Rev.2追加、ピークメモリ境界の確認**)
+- vectorindex.migrate: 小規模(1000件程度)データでFlat→HNSW→IVF-PQの移行後、全件のサンプルクエリ結果が移行前後で一致すること
+- ops.volume.get_volume_guid / list_mounted_drives: 実在するドライブレターに対しては`\\?\Volume{GUID}\`形式の文字列を返し、存在しないレターにはNoneを返すこと(**Rev.3追加**。実機検証結果: 非管理者ユーザーでC:ドライブに対して成功)
+- ops.maintenance.confirm_delete: execute=False(既定)の場合、対象を列挙するだけでdb/thumb_db/indexのいずれも変更されないこと(**Rev.3追加、dry-runが既定であることの保証**)
+- ops.backup.run_backup: Tier1実行後、dest側のmetadata.dbが元のmetadata.dbと同一内容であること(VACUUM INTO結果の検証)。スキャン実行中(ファイルロック中)でもバックアップが失敗しないこと(**Rev.3追加**)
+
+### 12.2 結合テスト
+
+- 合成画像10〜100枚でのフルスキャン→サムネ/embedding生成→検索の一連動作
+- 処理中断(プロセスkill)→再起動→増分スキャンでの再開性確認(基本設計8.3章の再開性保証)
+- 重複ファイル(同一content_hashを異なるパスに配置)でのスキップ動作確認
+- **canonical行をdeletedにする際、他にactiveな重複行が残っている場合に資産(サムネ/embedding)が失われないこと(Rev.2追加、Critical-2の再発防止確認)**
+- metadata.db/thumbnails.dbの一方を欠損させた状態でのmaintenance check-consistency動作確認
+- **`imgdb maintenance review-missing`→`confirm-delete`(--yesなし)→`confirm-delete --yes`の順に実行し、dry-run時に何も変わらないこと、--yes実行後にのみdeletedへ遷移することを確認(Rev.3追加)**
+- **`imgdb backup run --tier all`実行後、別プロセスで同時にscanを実行してもエラーにならないこと(VACUUM INTOの非排他性の確認、Rev.3追加)**
+
+### 12.3 受け入れテスト(基本設計15章の運用化)
+
+- 現状データ(約160万枚)に対しPhase1実装でフルスキャンを実行
+- 利用者が選んだ20〜30組の類似画像ペアに対しimgdb search similarを実行し、相手画像が上位20件以内に入るかを記録
+- 8割以上(16〜24組以上)が条件を満たせば合格。満たない場合はCLIPモデルをViT-L/14に変更し再実施
+
+## 13. Phase1実装順序
+
+基本設計17章の工数見積もり(Phase1小計約14日)を、依存関係に基づく実装順序として並べる。
+
+```mermaid
+flowchart LR
+    Z["⓪ pyproject.toml<br/>(エントリポイント)"] --> A["① config.py + db/schema.sql<br/>+ db/metadata.py + ops/volume.py"]
+    A --> B["② scan/walker.py<br/>+ diff.py(handle_diff含む)"]
+    B --> C["③ pipeline/reader.py<br/>+ features.py"]
+    C --> D["④ vectorindex/flat_backend.py<br/>+ embedding.py + writer.py"]
+    D --> G["⑤ ops/maintenance.py<br/>+ ops/backup.py"]
+    G --> E["⑥ search/*.py<br/>+ cli.py(全サブコマンド結線)"]
+    E --> F["⑦ 結合テスト<br/>→ 受け入れテスト"]
+```
+
+- ⓪ pyproject.toml(10.0章のエントリポイント定義。早期に`pip install -e .`しておくと以降`imgdb --help`で都度動作確認できる)
+- ① config.py + db/schema.sql(トリガー含む) + db/metadata.py + ops/volume.py(基盤。db/metadata.resolve_drive_rootがops/volume.list_mounted_drivesに依存するため同時に実装する)
+- ② scan/walker.py + diff.py(handle_diff含む。①に依存。この時点でCLIのscan --dry-run相当が動く)
+- ③ pipeline/reader.py + features.py(CLIPなしでサムネ/phash/exifまで動作確認)
+- ④ vectorindex/flat_backend.py + pipeline/embedding.py(軽量EmbeddedItem) + writer.py(①②③の書込み順序込みでGPU推論を統合)
+- ⑤ ops/maintenance.py + ops/backup.py(④で揃ったdb/thumb_db/vectorindexを対象に実装。CLIサブコマンドとしての結線は⑥でまとめて行う)
+- ⑥ search/*.py(クエリ正規化込み)+ cli.py(search/export/maintenance/backup/index/statusの全サブコマンドをここで結線)
+- ⑦ 結合テスト(12.2章)→ 受け入れテスト(12.3章)実施
+
+## 14. 次のステップ
+
+本詳細設計書(Rev.2)の内容を確認後、問題なければPhase1の実装(上記①から順に着手)を開始する。
