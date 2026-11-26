@@ -1,11 +1,13 @@
-# imgdb CLI 取扱説明書(Rev.2)
+# imgdb CLI 取扱説明書(Rev.3)
 
 外付けHDD画像管理・類似検索システム「imgdb」の、CLI(コマンドラインツール)としての取扱説明書です。
 
 > [!NOTE]
-> 本書は[基本設計書](./ImageDB_BasicDesign.md)(Rev.2)・[詳細設計書](./ImageDB_DetailedDesign.md)(Rev.4)で確定した仕様に基づいて作成した**Phase1実装完了後を想定した**マニュアルです。本リポジトリは現時点では設計段階で、imgdb本体の実装コードはまだありません。実装後、実際の挙動(エラーメッセージの文言、出力フォーマットの細部など)に差異が生じた場合は本書を実機に合わせて更新してください。
+> 本書は[基本設計書](./ImageDB_BasicDesign.md)(Rev.2)・[詳細設計書](./ImageDB_DetailedDesign.md)(Rev.5)で確定した仕様に基づいて作成した**Phase1実装完了後を想定した**マニュアルです。本リポジトリは現時点では設計段階で、imgdb本体の実装コードはまだありません。実装後、実際の挙動(エラーメッセージの文言、出力フォーマットの細部など)に差異が生じた場合は本書を実機に合わせて更新してください。
 >
 > **Rev.2での変更**: Rev.1執筆時に見つかった3つの未決事項(config.yamlの探索順序、GPU/CUDA利用不可時の挙動、長時間実行コマンドの進捗表示形式)は、詳細設計書Rev.4で仕様として確定しました。本書もそれに合わせて該当箇所(3.3章・4.1章・5.2章・7章)を更新しています。
+>
+> **Rev.3での変更**: [GUIラッパー設計書](./ImageDB_GUI_Design.md)の検討過程で、`--format json`の対象拡大と`imgdb config validate`コマンドが詳細設計書Rev.5で追加されました。本書も該当箇所(3.2章・5章)を更新しています。
 
 ---
 
@@ -163,7 +165,13 @@ pipeline:
 drives: []   # ここは空のままでよい。3.3節のdrives registerで自動的に追記される
 ```
 
-`ssd_root`は実際に用意したSSDのドライブレターに合わせて書き換える。
+`ssd_root`は実際に用意したSSDのドライブレターに合わせて書き換える。記入後は、スキャン等を実行する前に設定の妥当性だけを確認できる(詳細設計書10.1章)。
+
+```powershell
+imgdb config validate --config E:\ImageDB\config\config.yaml
+```
+
+問題が無ければ`{"valid": true}`相当のメッセージが表示される(終了コード0)。項目に誤りがある場合は該当箇所がエラーメッセージに示される(終了コード2)ので、修正してから再実行する。
 
 ### 3.3 imgdbに設定ファイルの場所を伝える
 
@@ -251,6 +259,9 @@ imgdb drives register --path D:\ --label "HDD-01"
 
 # 登録済みドライブの一覧を見る
 imgdb drives list
+
+# 他のプログラム(GUIラッパー等)から読み込みたい場合はJSON形式でも出力できる
+imgdb drives list --format json
 ```
 
 ### 5.2 スキャン(画像の取り込み)
@@ -286,6 +297,8 @@ imgdb search similar --file-id 12345 --top-k 20
 imgdb search dup --phash-threshold 6
 ```
 
+いずれも`--format json`を付けると、画面表示用の表の代わりに構造化されたJSONを出力する(詳細設計書10.3章)。人が読む場合は不要だが、GUIラッパー等の別プログラムから結果を取り込む場合に使う。
+
 ### 5.4 検索結果の閲覧(HTML出力)
 
 ```powershell
@@ -312,6 +325,8 @@ imgdb maintenance gc-thumbnails
 
 `confirm-delete`は対話的な確認(y/nの入力待ち)を行わない設計。`--yes`を付け忘れた場合は「これを消します」という一覧が表示されるだけで、実際には何も変更されない(dry-run)。
 
+`check-consistency`と`review-missing`は`--format json`にも対応している(詳細設計書10.3章)。
+
 ### 5.6 バックアップ
 
 ```powershell
@@ -334,13 +349,15 @@ imgdb index migrate --to hnsw
 imgdb index migrate --to ivf_pq
 ```
 
+`index status`は`--format json`にも対応している(`migrate`は実行コマンドのため対応しない)。
+
 ### 5.8 全体状況の確認
 
 ```powershell
 imgdb status
 ```
 
-登録ドライブ数、総ファイル数、最終スキャン日時、インデックスの種類・件数などをまとめて表示する。
+登録ドライブ数、総ファイル数、最終スキャン日時、インデックスの種類・件数などをまとめて表示する。実行中のスキャンがあればその進捗も表示される(5.2章)。`--format json`での出力にも対応している。
 
 ---
 

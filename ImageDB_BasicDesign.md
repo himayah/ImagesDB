@@ -325,15 +325,17 @@ imgdb search text "海辺で遊ぶ子供" --top-k 30 --after 2018-01-01
 imgdb search image .\query.jpg --top-k 30
 imgdb search similar --file-id 12345 --top-k 20
 imgdb search dup --phash-threshold 6
+imgdb search text "海辺で遊ぶ子供" --format json      # GUIラッパー等が構造化結果を取得する場合
 imgdb export --query-id <id> --out .\result.html   # サムネ一覧HTML出力
 imgdb maintenance review-missing                   # 読み取り専用、一覧表示のみ
 imgdb maintenance confirm-delete --all-reviewed --yes  # --yes無しはdry-run
 imgdb backup run --dest F:\ImageDB_Backup --tier 1
 imgdb index status / migrate --to hnsw|ivf_pq
 imgdb status
+imgdb config validate                               # config.yamlの検証のみ(詳細設計書10.1章)
 ```
 
-**閲覧UI**: 常駐サーバは置かず、検索結果をサムネイル付き単一HTMLファイルとして出力しブラウザで閲覧する方式をMVPとする(将来Flask/FastAPIベースの常駐UIへ拡張可能な位置づけ)。`export`自体は非対話的なCLIコマンドだが、生成されたHTMLをブラウザで開く行為は人間が行うものであり、CLI一貫性の対象外とする(詳細設計書10章)。
+**閲覧UI**: CLI単体のMVPでは常駐サーバは置かず、検索結果をサムネイル付き単一HTMLファイルとして出力しブラウザで閲覧する方式とする。`export`自体は非対話的なCLIコマンドだが、生成されたHTMLをブラウザで開く行為は人間が行うものであり、CLI一貫性の対象外とする(詳細設計書10章)。より統合的な閲覧・操作体験が必要な場合は[GUIラッパー](./ImageDB_GUI_Design.md)を参照(FastAPI+pywebviewで同じCLIをラップする設計)。
 
 ## 10. 設定管理
 

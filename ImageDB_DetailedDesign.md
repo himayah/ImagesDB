@@ -1,6 +1,6 @@
-# 外付けHDD画像管理・類似検索システム 詳細設計書(Rev.4)
+# 外付けHDD画像管理・類似検索システム 詳細設計書(Rev.5)
 
-基本設計書(Rev.2)承認を受けて確定した詳細設計に対し、技術者レビューで指摘された実装阻害要因・リソース浪費要因を解消。Rev.3では「外部ツールを含めて一貫してCLIとして動作するか」という観点での点検結果を反映。Rev.4では、CLI取扱説明書(ImageDB_CLI_Manual.md)の執筆過程で見つかった3つの未決事項を確定。
+基本設計書(Rev.2)承認を受けて確定した詳細設計に対し、技術者レビューで指摘された実装阻害要因・リソース浪費要因を解消。Rev.3では「外部ツールを含めて一貫してCLIとして動作するか」という観点での点検結果を反映。Rev.4では、CLI取扱説明書(ImageDB_CLI_Manual.md)の執筆過程で見つかった3つの未決事項を確定。Rev.5では、GUIラッパー設計書(ImageDB_GUI_Design.md)の設計過程で判明した、CLIの構造化出力(JSON)不足とconfig検証コマンドの欠落を解消。
 
 ---
 
@@ -28,6 +28,11 @@ Rev.3はこれらに対応した。続いて、CLI取扱説明書([ImageDB_CLI_M
 - **config.yamlの探索順序が未定義**: `--config` / 環境変数 / カレントディレクトリの優先順位を確定(→8.1章・10.0.1章)
 - **GPU/CUDAが利用できない場合の挙動が未定義**: `device: "cuda"`指定時に利用不可なら即エラーにする遅延チェック方式を確定(→8.1章・9章)
 - **長時間実行コマンドの進捗表示形式が未定義**: 人間向けの1行進捗表示と、機械向けには既存の`scan_sessions`テーブルを正データとしてそのまま使う方式を確定(→10章)
+
+Rev.4はこれらに対応した。続いて、GUIラッパー設計書([ImageDB_GUI_Design.md](./ImageDB_GUI_Design.md))を検討したところ、以下の2点でCLIの機能が不足していることが判明し、Rev.5で解決した。
+
+- **読み取り専用コマンドに構造化出力(JSON)が無い**: `maintenance review-missing`以外の参照系コマンドが表形式のテキストしか出力できず、GUIが結果を描画するために標準出力をパースせざるを得なかった。「読み取り専用コマンドは全て`--format table|json`に対応する」という一般原則を確定し、`SearchResult`等の出力スキーマを定義した(→8.6章・10.1章・10.3章)
+- **設定ファイルの検証だけを行うコマンドが無い**: GUIの設定画面で保存した内容を、スキャン等を実行せずに検証する手段が無かった。`imgdb config validate`を追加した(→10.1章)
 
 **本書は設計書であり、imgdbパッケージの実装コードはまだ書かない。**
 
@@ -451,6 +456,25 @@ class SearchQuery:
     meta_filters: dict | None = None   # date_from/date_to, camera, drive_label, name_like
     top_k: int = 30
 
+@dataclass
+class SearchResult:
+    """[Rev.5 追加] --format jsonで出力する構造化結果の単位(10.3章)。
+    GUIラッパー(ImageDB_GUI_Design.md)がサムネイルグリッドを描画する際、
+    このまま画面に表示する最小限のフィールドのみ持つ(サムネイル本体のバイト列は
+    含まない。GUIはcontent_hashをキーにthumbnails.dbを直接読む、6章参照)。"""
+    file_id: int
+    canonical_file_id: int          # 自分がcanonicalならfile_idと同値
+    content_hash: str
+    score: float | None             # metric別の意味は下表参照。search metaではNone
+    metric: str                     # "cosine_similarity" | "hamming_distance" | "none"
+    rel_path: str
+    drive_label: str
+    drive_id: int
+    exif_taken_at: str | None
+    width: int | None
+    height: int | None
+    duplicate_count: int            # 同一content_hashを持つ他行の数(0なら重複無し)
+
 def run_vector_search(q: SearchQuery, index: VectorIndexBackend,
                        meta_db: MetadataDB) -> list[SearchResult]:
     """k_over = max(top_k*16, 500) で検索し、meta_filtersでpost-filterしてスコア順にtop_k件。
@@ -573,20 +597,23 @@ imgdb = "imgdb.cli:main"
 
 **グローバルオプション**(サブコマンドの前に指定): `--config <path>`(10.0.1章)、`--verbose`(DEBUGログ)、`--quiet`(10.2章。進捗の1行表示を抑制)、`--version`、`--help`。
 
+**出力形式の一般原則【Rev.5で追加】**: *読み取り専用の全コマンド*(表に◆で示す)は`--format table|json`を持つ(既定`table`)。操作系コマンド(scan, drives register, maintenance confirm-delete/gc-thumbnails, backup run, index migrate)は結果が成否(終了コード)に尽きるため対象外。JSON出力の具体的なスキーマは10.3章で定義する。この原則はGUIラッパー(ImageDB_GUI_Design.md)が標準出力のテキストをパースせずに結果を描画できるようにするため追加した。
+
 | コマンド | 主な引数 | 終了コード |
 |---|---|---|
 | drives register | --path, --label | 0=成功, 2=パス不正 |
-| drives list | (なし) | 0 |
+| drives list ◆ | --format table\|json | 0 |
 | scan --drive &lt;label&gt; | --full(明示フルスキャン), --quiet(進捗1行表示を抑制) | 0=成功, 3=一部スキップあり, 4=ドライブ未接続, **5=GPU利用不可【Rev.4】** |
-| search text/image/similar/dup/meta | --top-k, --after, --camera, --phash-threshold | 0, 1, **5=GPU利用不可(text/image/similarのみ。dup/metaはCLIP不使用のため対象外)【Rev.4】** |
+| search text/image/similar/dup/meta ◆ | --top-k, --after, --camera, --phash-threshold, --format table\|json | 0, 1, **5=GPU利用不可(text/image/similarのみ。dup/metaはCLIP不使用のため対象外)【Rev.4】** |
 | export --query-id --out | (検索結果のHTML出力。**生成されたHTMLをブラウザで開く行為自体は人間が行うものであり、CLI一貫性の対象外とする**【Rev.3で明記】) | 0, 1 |
-| maintenance check-consistency | (6章の整合性チェック) | 0=問題なし, 3=問題検出(ログ参照) |
-| maintenance review-missing | --retention-days(既定はlifecycle.missing_retention_days), --format table\|json。**読み取り専用**、何も変更しない | 0 |
+| maintenance check-consistency ◆ | --format table\|json | 0=問題なし, 3=問題検出(ログ参照) |
+| maintenance review-missing ◆ | --retention-days(既定はlifecycle.missing_retention_days), --format table\|json。**読み取り専用**、何も変更しない | 0 |
 | maintenance confirm-delete | --file-id(複数指定可) または --all-reviewed のいずれか必須、--yes(無指定ならdry-runで対象一覧のみ表示) | 0=成功(dry-run含む), 1=対象なし, 2=引数不正(--file-id/--all-reviewedどちらも未指定) |
 | maintenance gc-thumbnails | (孤立サムネイルの削除) | 0 |
 | backup run | --dest(既定はconfig.yamlのbackup.dest), --tier 1\|2\|all(既定1) | 0=成功, 1=コピー失敗, 2=引数不正(--dest未解決) |
-| index status / migrate --to | (13章のインデックス移行) | 0, 1 |
-| status | (全体状況表示。**実行中のscan_sessionがあれば進捗も表示する**【Rev.4、10.2章】) | 0 |
+| index status ◆ / migrate --to | --format table\|json(statusのみ。migrateは操作系のため対象外)。13章のインデックス移行 | 0, 1 |
+| status ◆ | --format table\|json。**実行中のscan_sessionがあれば進捗も表示する**【Rev.4、10.2章】 | 0 |
+| **config validate【Rev.5で追加】** ◆ | --config(省略時は10.0.1章の探索順序)、--format table\|json | **0=有効, 2=ConfigError(詳細をメッセージ表示)** |
 
 ### 10.2 進捗表示【Rev.4で追加】
 
@@ -598,6 +625,51 @@ imgdb = "imgdb.cli:main"
   ```
   TTY(対話ターミナル)接続時は同じ行を上書き表示(`\r`)し、非TTY(ログファイルへのリダイレクト等)の場合は1行ずつ積み上げる。`--quiet`で完全に抑制できる(ログファイルには出力レベルに関わらず記録される)。
 - **機械向け(将来のGUIラッパー等)**: 新しい進捗ファイルやAPIは用意しない。Writerが書込みの都度コミットする`scan_sessions`テーブル(metadata.db、WALモード)を直接ポーリングすればよい。SQLiteのWALモードは実行中の書込みと並行した読み取りを許容するため、別プロセスから安全に参照できる。`imgdb status`は、実行中のsession(`status='running'`)があればこのテーブルから同じ情報を整形して表示するだけの薄いラッパーである。
+
+### 10.3 JSON出力スキーマ【Rev.5で追加】
+
+10.1章の◆印コマンドが`--format json`を指定された場合に標準出力へ出すJSONの形式を定義する。GUIラッパー(ImageDB_GUI_Design.md)はこれを直接パースする。いずれもトップレベルは1個のJSONオブジェクトで、エラー時は代わりに`{"error": {"type": "ConfigError", "message": "..."}}`を出力し、終了コードで成否を示す(標準出力のJSON構造自体で成否判定をさせない)。
+
+```python
+# search text/image/similar/dup/meta --format json
+{
+    "query": {"type": "text", "value": "海辺で遊ぶ子供", "top_k": 30},
+    "metric": "cosine_similarity",   # or "hamming_distance"(dup) / "none"(meta)
+    "results": [                     # SearchResult(8.6章)のリスト
+        {"file_id": 12345, "canonical_file_id": 12345, "content_hash": "blake3:...",
+         "score": 0.8732, "rel_path": "2020\\summer\\IMG_001.jpg", "drive_label": "HDD-01",
+         "drive_id": 1, "exif_taken_at": "2020-07-15T10:22:00", "width": 4032,
+         "height": 3024, "duplicate_count": 0}
+    ],
+    "count": 30
+}
+
+# drives list --format json
+{"drives": [{"drive_id": 1, "label": "HDD-01", "volume_guid": "{...}",
+             "last_seen_at": "2026-01-05T09:00:00", "capacity_bytes": 2000398934016}]}
+
+# status --format json
+{"drives_count": 1, "files_count": 1600000,
+ "index": {"type": "flat", "vector_count": 1600000},
+ "last_scan": {"drive_label": "HDD-01", "finished_at": "...", "status": "completed"},
+ "running_session": null}   # 実行中scanがあればscan_sessions相当のオブジェクト
+
+# index status --format json
+{"index_type": "flat", "vector_count": 1600000, "dim": 512,
+ "thresholds": {"flat_max_vectors": 1000000, "hnsw_max_vectors": 5000000}}
+
+# maintenance check-consistency --format json
+{"orphaned_thumbnails": ["blake3:...", "..."], "orphaned_metadata": [12345, 67890]}
+
+# maintenance review-missing --format json
+{"files": [{"file_id": 999, "rel_path": "...", "drive_label": "HDD-01",
+            "missing_since": "2025-10-01T00:00:00"}]}
+
+# config validate --format json
+{"valid": true}
+# 無効な場合(終了コード2、標準出力は以下。標準エラーには詳細ログも出す)
+{"valid": false, "error": "vector_index.thresholds.flat_max_vectors must be < hnsw_max_vectors"}
+```
 
 ## 11. 設定ファイルスキーマ・検証ルール
 
@@ -612,6 +684,8 @@ imgdb = "imgdb.cli:main"
 - backup.dest はCLIの`--dest`未指定時のみ参照する既定値。指定されている場合はssd_rootと異なるドライブ(volume_guidが一致しない)であることを警告レベルで確認する(同一ドライブへのバックアップはSSD故障対策として無意味なため。**[Rev.3 追加]**)
 
 > load_config()内でこれらをpydantic相当のバリデータ(詳細設計では型のみ規定、実装時にpydantic導入かdataclass+手動検証かを選択)で検証し、違反時はConfigErrorとして起動を中止する(サイレントに不正な設定で動かさない)。
+>
+> **[Rev.5 追加]** `imgdb config validate`(10.1章)は、スキャン等を実行せずこの検証だけを行う薄いコマンドである。cli.py内で`load_config()`を呼び、例外を捕捉してConfigErrorなら終了コード2、成功なら0を返すだけで、config.py自体に新しい関数は不要。
 
 ## 12. テスト計画
 
@@ -631,6 +705,8 @@ imgdb = "imgdb.cli:main"
 - config.resolve_config_path: `--config`指定時はそれを最優先、未指定時は`IMGDB_CONFIG`、さらに未指定時はカレントディレクトリの`.\config.yaml`の順で解決されること。いずれも無ければConfigErrorになること(**Rev.4追加**)
 - config.load_clip_model: device="cuda"でtorch.cuda.is_available()をFalseにモックした場合にGpuNotAvailableErrorが発生すること。device="cpu"の場合は同条件でも例外にならず警告ログのみで続行すること(**Rev.4追加**)
 - 進捗表示のレート制限: 200件未満の更新間隔、または2秒未満の時間間隔では進捗行が出力されないこと(過剰な出力の防止。**Rev.4追加**)
+- 10.1章で◆印が付いた全コマンドについて、`--format json`出力が10.3章のスキーマに合致すること(キーの網羅性・型)。`--format`未指定時は従来のtable形式のままであること(**Rev.5追加**)
+- `imgdb config validate`: 正常なconfig.yamlでは終了コード0・`{"valid": true}`、不正な値(例: flat_max_vectors >= hnsw_max_vectors)では終了コード2・エラー内容を含むJSONを返すこと。この検証だけではSSD上のDB・インデックスに一切書込みが発生しないこと(**Rev.5追加**)
 
 ### 12.2 結合テスト
 
@@ -671,7 +747,7 @@ flowchart LR
 - ③ pipeline/reader.py + features.py(CLIPなしでサムネ/phash/exifまで動作確認)
 - ④ vectorindex/flat_backend.py + pipeline/embedding.py(軽量EmbeddedItem、config.load_clip_model経由でGPUチェック【Rev.4】) + writer.py(①②③の書込み順序込み+scan_sessions進捗カウンタ更新【Rev.4】でGPU推論を統合)
 - ⑤ ops/maintenance.py + ops/backup.py(④で揃ったdb/thumb_db/vectorindexを対象に実装。CLIサブコマンドとしての結線は⑥でまとめて行う)
-- ⑥ search/*.py(クエリ正規化込み)+ cli.py(search/export/maintenance/backup/index/statusの全サブコマンドをここで結線)
+- ⑥ search/*.py(クエリ正規化込み、SearchResult/--format json出力含む【Rev.5】)+ cli.py(search/export/maintenance/backup/index/status/config validateの全サブコマンドをここで結線、◆印コマンドの--format table|jsonを共通処理として実装【Rev.5】)
 - ⑦ 結合テスト(12.2章)→ 受け入れテスト(12.3章)実施
 
 ## 14. 次のステップ
