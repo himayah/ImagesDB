@@ -1,6 +1,6 @@
-# 外付けHDD画像管理・類似検索システム 詳細設計書(Rev.5)
+# 外付けHDD画像管理・類似検索システム 詳細設計書(Rev.6)
 
-基本設計書(Rev.2)承認を受けて確定した詳細設計に対し、技術者レビューで指摘された実装阻害要因・リソース浪費要因を解消。Rev.3では「外部ツールを含めて一貫してCLIとして動作するか」という観点での点検結果を反映。Rev.4では、CLI取扱説明書(ImageDB_CLI_Manual.md)の執筆過程で見つかった3つの未決事項を確定。Rev.5では、GUIラッパー設計書(ImageDB_GUI_Design.md)の設計過程で判明した、CLIの構造化出力(JSON)不足とconfig検証コマンドの欠落を解消。
+基本設計書(Rev.2)承認を受けて確定した詳細設計に対し、技術者レビューで指摘された実装阻害要因・リソース浪費要因を解消。Rev.3では「外部ツールを含めて一貫してCLIとして動作するか」という観点での点検結果を反映。Rev.4では、CLI取扱説明書(ImageDB_CLI_Manual.md)の執筆過程で見つかった3つの未決事項を確定。Rev.5では、GUIラッパー設計書(ImageDB_GUI_Design.md)の設計過程で判明した、CLIの構造化出力(JSON)不足とconfig検証コマンドの欠落を解消。Rev.6では、「強制終了からの再開性・外部ツール利用時のゴミの残留」という観点での点検結果を反映し、多重起動防止の欠落を解消。
 
 ---
 
@@ -33,6 +33,10 @@ Rev.4はこれらに対応した。続いて、GUIラッパー設計書([ImageDB
 
 - **読み取り専用コマンドに構造化出力(JSON)が無い**: `maintenance review-missing`以外の参照系コマンドが表形式のテキストしか出力できず、GUIが結果を描画するために標準出力をパースせざるを得なかった。「読み取り専用コマンドは全て`--format table|json`に対応する」という一般原則を確定し、`SearchResult`等の出力スキーマを定義した(→8.6章・10.1章・10.3章)
 - **設定ファイルの検証だけを行うコマンドが無い**: GUIの設定画面で保存した内容を、スキャン等を実行せずに検証する手段が無かった。`imgdb config validate`を追加した(→10.1章)
+
+Rev.5はこれらに対応した。続いて、「プロセスがどの時点で強制終了されても中途半端な状態を残さず、次回実行時に未処理分だけを安全に続きから再開できるか」「外部ツールを利用する箇所で強制終了によりゴミ(孤立プロセス・破損ファイル)が残らないか」という観点で全体を再点検した。CLI単体のクラッシュ耐性(チェックポイント+WAL、thumbnails→metadata→faiss+WALの安全側書込み順序、tmp+os.replaceによるアトミック置換)は既存設計(基本設計書8.3章・本書6章・8.5章)で十分に確保されていたが、以下の1点が未対応であることが判明し、Rev.6で解決した。
+
+- **多重起動防止の欠落**: GUIラッパー(ImageDB_GUI_Design.md)はimgdb CLIを`subprocess`として起動する「外部ツール利用」の構図を持つが、GUI自身が(正常終了ではなく)強制終了された場合、起動済みの`imgdb scan`等の子プロセスがOSに孤立したまま残る可能性があり、GUI再起動後もその存在を知る手段が無かった。一方、`scan`/`index migrate`/`maintenance confirm-delete`が直接操作するfaissインデックス・`vectors.wal`はSQLiteと異なり複数プロセスからの同時書込みに対する保護を持たないため、孤立プロセスが残ったまま利用者が気づかずに同じSSDへ新たな書込み操作を開始すると、インデックスが破損する恐れがあった。OSレベルの排他ロック(`ops/lock.py`、8.7章)による多重起動防止を追加し、これを解消した(→8.7章・9章・10.1章・12章)。このロックはOSのファイルハンドルに紐づくため、プロセスがどのように終了しても(正常終了・`Ctrl+C`・強制終了・クラッシュ)OSが自動的に解放し、手動でのゴミ掃除は発生しない。
 
 **本書は設計書であり、imgdbパッケージの実装コードはまだ書かない。**
 
@@ -539,6 +543,33 @@ def run_backup(cfg: AppConfig, dest: Path,
     スキャン実行中でも整合性のあるコピーが取れる(基本設計書14章)。"""
 ```
 
+```python
+# ops/lock.py 【Rev.6で追加】
+@contextmanager
+def acquire_exclusive_lock(ssd_root: Path) -> Iterator[None]:
+    """scan / index migrate / maintenance confirm-delete(execute=Trueの時のみ)が
+    処理開始前に呼ぶ。<ssd_root>\\imgdb.lock に対しOSレベルの排他ロック
+    (Windowsではmsvcrt.locking。ファイルの『存在』ではなくOSが管理する
+    ファイルハンドルの状態そのもの)を無待機で取得する。
+    既に他プロセスがロックを保持している場合は待たず即座に
+    AlreadyRunningErrorを発生させる(9章)。
+    with文を抜ける(正常終了・例外のいずれでも)とロックを解放する。
+    プロセスが強制終了・クラッシュした場合もOSがプロセス終了時に
+    ファイルハンドルを回収してロックを解放するため、手動でのロック解除や
+    imgdb.lockファイルの削除は不要(そのファイル自体は常に存在してよい
+    無害な0バイトマーカーであり、ロック保持者がいなければ単なる空ファイル)。
+    scan/index migrateは実行区間の全体を、maintenance confirm-deleteは
+    execute=Trueのときのみ(dry-run実行時は対象を変更しないため不要)
+    このロックで囲む。backup run・maintenance gc-thumbnails/check-consistency/
+    review-missingはfaissインデックス本体を書き換えない(backup runは
+    読み取りコピーのみ、gc-thumbnailsはthumbnails.db側のみ)ため対象外とし、
+    scan実行中でも並行実行できる性質(8.7章backup run・基本設計書14章)を
+    損なわない。ロック競合時に発生させる例外(AlreadyRunningError)は
+    9章で定義する。"""
+```
+
+> **[Rev.6 追加]** faissインデックス・`vectors.wal`はSQLiteと異なり複数プロセスからの同時書込みに対する保護を持たない。GUIラッパー(ImageDB_GUI_Design.md)がimgdb CLIを`subprocess`として起動する構成では、GUI自身が強制終了された場合に子プロセスがOSに孤立して残り続け、GUI再起動後にその存在を知る手段が無いまま利用者が新たな書込み操作を開始してしまう恐れがある。本ロックはそのような多重起動を検出してfaissインデックスの破損を防ぐための最終防御であり、GUI側の対策(GUIラッパー設計書3章・6章のWindows Job Object採用)と合わせて二重に保護する。
+
 ## 9. エラーハンドリング・ログ仕様
 
 ```python
@@ -549,6 +580,8 @@ class CorruptImageError(ImgDBError): pass     # 1ファイル単位、FeatureWor
 class IndexMigrationError(ImgDBError): pass   # 移行検証失敗、旧インデックスを維持して中止
 class ConsistencyError(ImgDBError): pass      # maintenanceコマンドが検出、非致命的
 class GpuNotAvailableError(ImgDBError): pass  # [Rev.4 追加] device="cuda"指定だが利用不可。load_clip_model()が発生させる
+class AlreadyRunningError(ImgDBError): pass   # [Rev.6 追加] 同一ssd_rootへのscan/index migrate/
+                                               # maintenance confirm-deleteの多重起動。ops.lock.acquire_exclusive_lock()が発生させる
 ```
 
 - ロガーはモジュール単位(imgdb.scan, imgdb.pipeline, imgdb.search 等)
@@ -557,6 +590,7 @@ class GpuNotAvailableError(ImgDBError): pass  # [Rev.4 追加] device="cuda"指�
 - 1ファイル単位の例外(CorruptImageError等)はWARNINGでパスと理由を記録し処理続行
 - 致命的例外はERRORでトレースバックを記録し、Writerのバッファをフラッシュしてaborted/failedへ
 - **[Rev.4 追加]** `GpuNotAvailableError`はCLIPモデルをロードする直前(load_clip_model()内)でのみ判定する遅延チェック。`drives`/`maintenance`/`backup`/`index status`/`status`等、CLIPを使わないコマンドでは判定自体が行われないため、GPU非搭載機でも支障なく動作する
+- **[Rev.6 追加]** `AlreadyRunningError`は処理開始前(パイプライン起動・インデックス移行・削除実行のいずれも開始する前)に判定するため、ロック競合時はDB・faissインデックスへの書込みが一切発生しない状態で即座に終了する
 
 ## 10. CLI仕様確定版
 
@@ -603,17 +637,19 @@ imgdb = "imgdb.cli:main"
 |---|---|---|
 | drives register | --path, --label | 0=成功, 2=パス不正 |
 | drives list ◆ | --format table\|json | 0 |
-| scan --drive &lt;label&gt; | --full(明示フルスキャン), --quiet(進捗1行表示を抑制) | 0=成功, 3=一部スキップあり, 4=ドライブ未接続, **5=GPU利用不可【Rev.4】** |
+| scan --drive &lt;label&gt; | --full(明示フルスキャン), --quiet(進捗1行表示を抑制) | 0=成功, 3=一部スキップあり, 4=ドライブ未接続, 5=GPU利用不可【Rev.4】, **6=他の書込み操作が実行中【Rev.6】** |
 | search text/image/similar/dup/meta ◆ | --top-k, --after, --camera, --phash-threshold, --format table\|json | 0, 1, **5=GPU利用不可(text/image/similarのみ。dup/metaはCLIP不使用のため対象外)【Rev.4】** |
 | export --query-id --out | (検索結果のHTML出力。**生成されたHTMLをブラウザで開く行為自体は人間が行うものであり、CLI一貫性の対象外とする**【Rev.3で明記】) | 0, 1 |
 | maintenance check-consistency ◆ | --format table\|json | 0=問題なし, 3=問題検出(ログ参照) |
 | maintenance review-missing ◆ | --retention-days(既定はlifecycle.missing_retention_days), --format table\|json。**読み取り専用**、何も変更しない | 0 |
-| maintenance confirm-delete | --file-id(複数指定可) または --all-reviewed のいずれか必須、--yes(無指定ならdry-runで対象一覧のみ表示) | 0=成功(dry-run含む), 1=対象なし, 2=引数不正(--file-id/--all-reviewedどちらも未指定) |
+| maintenance confirm-delete | --file-id(複数指定可) または --all-reviewed のいずれか必須、--yes(無指定ならdry-runで対象一覧のみ表示) | 0=成功(dry-run含む), 1=対象なし, 2=引数不正(--file-id/--all-reviewedどちらも未指定), **6=--yes指定時のみ、他の書込み操作が実行中【Rev.6】** |
 | maintenance gc-thumbnails | (孤立サムネイルの削除) | 0 |
 | backup run | --dest(既定はconfig.yamlのbackup.dest), --tier 1\|2\|all(既定1) | 0=成功, 1=コピー失敗, 2=引数不正(--dest未解決) |
-| index status ◆ / migrate --to | --format table\|json(statusのみ。migrateは操作系のため対象外)。13章のインデックス移行 | 0, 1 |
+| index status ◆ / migrate --to | --format table\|json(statusのみ。migrateは操作系のため対象外)。13章のインデックス移行 | 0, 1, **migrateのみ6=他の書込み操作が実行中【Rev.6】** |
 | status ◆ | --format table\|json。**実行中のscan_sessionがあれば進捗も表示する**【Rev.4、10.2章】 | 0 |
 | **config validate【Rev.5で追加】** ◆ | --config(省略時は10.0.1章の探索順序)、--format table\|json | **0=有効, 2=ConfigError(詳細をメッセージ表示)** |
+
+> **[Rev.6 追加]** 終了コード6(`AlreadyRunningError`、8.7章のops/lock.py)は、`scan`/`index migrate`/`maintenance confirm-delete --yes`が同一`ssd_root`に対して多重起動された場合に、処理を一切開始せず即座に返す。`backup run`・`maintenance gc-thumbnails`/`check-consistency`/`review-missing`・`drives register`/`list`はこの対象外であり、`scan`実行中に実行しても従来通りブロックされない(8.7章・12.2章)。
 
 ### 10.2 進捗表示【Rev.4で追加】
 
@@ -707,6 +743,7 @@ imgdb = "imgdb.cli:main"
 - 進捗表示のレート制限: 200件未満の更新間隔、または2秒未満の時間間隔では進捗行が出力されないこと(過剰な出力の防止。**Rev.4追加**)
 - 10.1章で◆印が付いた全コマンドについて、`--format json`出力が10.3章のスキーマに合致すること(キーの網羅性・型)。`--format`未指定時は従来のtable形式のままであること(**Rev.5追加**)
 - `imgdb config validate`: 正常なconfig.yamlでは終了コード0・`{"valid": true}`、不正な値(例: flat_max_vectors >= hnsw_max_vectors)では終了コード2・エラー内容を含むJSONを返すこと。この検証だけではSSD上のDB・インデックスに一切書込みが発生しないこと(**Rev.5追加**)
+- ops.lock.acquire_exclusive_lock: 同一ssd_rootに対し2回目の取得を試みると(別プロセスを模して)待たずに`AlreadyRunningError`が発生すること。1回目のロックを明示的に解放(またはそのプロセスを終了)した後は2回目の取得が成功すること(**Rev.6追加**)
 
 ### 12.2 結合テスト
 
@@ -719,6 +756,9 @@ imgdb = "imgdb.cli:main"
 - **`imgdb backup run --tier all`実行後、別プロセスで同時にscanを実行してもエラーにならないこと(VACUUM INTOの非排他性の確認、Rev.3追加)**
 - **GPU無し(またはCUDA無効)の環境で`device: "cuda"`のままscan/search text/image/similarを実行し、終了コード5でGpuNotAvailableErrorのメッセージが表示されること。同環境で`device: "cpu"`に変更すると(低速ながら)正常終了すること(Rev.4追加)**
 - **scan実行中に別プロセスから`imgdb status`を実行し、scan_sessionsの進捗(files_seen等)が読み取れること(機械向け進捗ポーリングの確認、Rev.4追加)**
+- **`imgdb scan`実行中に別プロセスで同じドライブ(または別ドライブ)に対し`imgdb scan`/`imgdb index migrate`/`imgdb maintenance confirm-delete --yes`を実行すると、即座に終了コード6で終了し、1つ目のscanのfaissインデックス・vectors.walに一切影響しないこと(Rev.6追加、多重起動防止の確認)**
+- **`imgdb scan`実行中のプロセスを`taskkill /F`(Ctrl+Cではない強制終了)で終了させた直後に、同じssd_rootへ`imgdb scan`を再実行すると、ロック競合にならず(OSがロックを既に解放済み)正常に増分スキャンとして再開できること(Rev.6追加、強制終了時にロックが残留しないことの確認)**
+- 上記と対照して、**`imgdb backup run --tier all`実行中に別プロセスで`imgdb scan`を実行しても従来通りブロックされないこと(Rev.3のテストがRev.6のロック追加後も変わらないことの再確認)**
 
 ### 12.3 受け入れテスト(基本設計15章の運用化)
 
@@ -736,7 +776,7 @@ flowchart LR
     A --> B["② scan/walker.py<br/>+ diff.py(handle_diff含む)"]
     B --> C["③ pipeline/reader.py<br/>+ features.py"]
     C --> D["④ vectorindex/flat_backend.py<br/>+ embedding.py + writer.py"]
-    D --> G["⑤ ops/maintenance.py<br/>+ ops/backup.py"]
+    D --> G["⑤ ops/maintenance.py<br/>+ ops/backup.py + ops/lock.py"]
     G --> E["⑥ search/*.py<br/>+ cli.py(全サブコマンド結線)"]
     E --> F["⑦ 結合テスト<br/>→ 受け入れテスト"]
 ```
@@ -746,10 +786,10 @@ flowchart LR
 - ② scan/walker.py + diff.py(handle_diff含む。①に依存。この時点でCLIのscan --dry-run相当が動く)
 - ③ pipeline/reader.py + features.py(CLIPなしでサムネ/phash/exifまで動作確認)
 - ④ vectorindex/flat_backend.py + pipeline/embedding.py(軽量EmbeddedItem、config.load_clip_model経由でGPUチェック【Rev.4】) + writer.py(①②③の書込み順序込み+scan_sessions進捗カウンタ更新【Rev.4】でGPU推論を統合)
-- ⑤ ops/maintenance.py + ops/backup.py(④で揃ったdb/thumb_db/vectorindexを対象に実装。CLIサブコマンドとしての結線は⑥でまとめて行う)
-- ⑥ search/*.py(クエリ正規化込み、SearchResult/--format json出力含む【Rev.5】)+ cli.py(search/export/maintenance/backup/index/status/config validateの全サブコマンドをここで結線、◆印コマンドの--format table|jsonを共通処理として実装【Rev.5】)
+- ⑤ ops/maintenance.py + ops/backup.py + ops/lock.py(④で揃ったdb/thumb_db/vectorindexを対象に実装。ops/lock.py【Rev.6追加】はcli.pyのscan/index migrate/maintenance confirm-deleteハンドラから呼ばれる前提のため、CLIサブコマンドとしての結線は⑥でまとめて行う)
+- ⑥ search/*.py(クエリ正規化込み、SearchResult/--format json出力含む【Rev.5】)+ cli.py(search/export/maintenance/backup/index/status/config validateの全サブコマンドをここで結線、◆印コマンドの--format table|jsonを共通処理として実装【Rev.5】。scan/index migrate/maintenance confirm-delete --yesのハンドラはops/lock.acquire_exclusive_lock()で処理本体を囲む【Rev.6】)
 - ⑦ 結合テスト(12.2章)→ 受け入れテスト(12.3章)実施
 
 ## 14. 次のステップ
 
-本詳細設計書(Rev.2)の内容を確認後、問題なければPhase1の実装(上記①から順に着手)を開始する。
+本詳細設計書(Rev.6)の内容を確認後、問題なければPhase1の実装(上記①から順に着手)を開始する。
