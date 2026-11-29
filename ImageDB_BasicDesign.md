@@ -429,6 +429,8 @@ config.yamlのvector_index.thresholds(flat_max_vectors=1,000,000, hnsw_max_vecto
 
 > **実行手段(確定)**: `imgdb backup run --dest <path> --tier 1|2|all`としてCLIサブコマンド化した(詳細設計書8.7章・10章)。内部的にはSQLiteの`VACUUM INTO`(排他ロック不要のオンラインバックアップ機構)でmetadata.db/thumbnails.dbを安全にコピーする。対話的な確認は行わないため、Windowsタスクスケジューラから`imgdb backup run --dest F:\ImageDB_Backup --tier 1`を週1回実行するだけで運用できる。
 
+> **[詳細設計書Rev.7で追加]** 上記はSSD故障に備えた「別の場所へのコピー」(バックアップ)だが、これとは別に「`ssd_root`そのものを別のドライブへ恒久的に移す」(引っ越し)需要もある(例: 試運転はPC内蔵ドライブ等で始め、後からSSDを調達した場合)。`imgdb config relocate-ssd --dest <path>`として別コマンド化し、コピー完了・整合性検証後にのみ`config.yaml`を新しい場所へアトミックに切り替える(詳細設計書8.7章)。backup runのような日常運用コマンドではなく、生涯で数回程度しか使わない想定のため、差分コピーや再開可能性は持たせず「中断したら最初からやり直し」という単純な設計にとどめている。
+
 ## 15. 受け入れ基準(検索品質)
 
 個人用途のシステムであり、精度評価用の正解データセットを別途作成するコストは正当化しづらいため、軽量な目視評価による受け入れテストを採用する。

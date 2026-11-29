@@ -1,6 +1,6 @@
-# 外付けHDD画像管理・類似検索システム 詳細設計書(Rev.6)
+# 外付けHDD画像管理・類似検索システム 詳細設計書(Rev.7)
 
-基本設計書(Rev.2)承認を受けて確定した詳細設計に対し、技術者レビューで指摘された実装阻害要因・リソース浪費要因を解消。Rev.3では「外部ツールを含めて一貫してCLIとして動作するか」という観点での点検結果を反映。Rev.4では、CLI取扱説明書(ImageDB_CLI_Manual.md)の執筆過程で見つかった3つの未決事項を確定。Rev.5では、GUIラッパー設計書(ImageDB_GUI_Design.md)の設計過程で判明した、CLIの構造化出力(JSON)不足とconfig検証コマンドの欠落を解消。Rev.6では、「強制終了からの再開性・外部ツール利用時のゴミの残留」という観点での点検結果を反映し、多重起動防止の欠落を解消。
+基本設計書(Rev.2)承認を受けて確定した詳細設計に対し、技術者レビューで指摘された実装阻害要因・リソース浪費要因を解消。Rev.3では「外部ツールを含めて一貫してCLIとして動作するか」という観点での点検結果を反映。Rev.4では、CLI取扱説明書(ImageDB_CLI_Manual.md)の執筆過程で見つかった3つの未決事項を確定。Rev.5では、GUIラッパー設計書(ImageDB_GUI_Design.md)の設計過程で判明した、CLIの構造化出力(JSON)不足とconfig検証コマンドの欠落を解消。Rev.6では、「強制終了からの再開性・外部ツール利用時のゴミの残留」という観点での点検結果を反映し、多重起動防止の欠落を解消。Rev.7では、SSD未調達のまま試運転を開始し後からSSDを調達した場合の「DB保存先(`ssd_root`)の安全な変更手段」が欠落していることが判明し、これを解消した。
 
 ---
 
@@ -37,6 +37,10 @@ Rev.4はこれらに対応した。続いて、GUIラッパー設計書([ImageDB
 Rev.5はこれらに対応した。続いて、「プロセスがどの時点で強制終了されても中途半端な状態を残さず、次回実行時に未処理分だけを安全に続きから再開できるか」「外部ツールを利用する箇所で強制終了によりゴミ(孤立プロセス・破損ファイル)が残らないか」という観点で全体を再点検した。CLI単体のクラッシュ耐性(チェックポイント+WAL、thumbnails→metadata→faiss+WALの安全側書込み順序、tmp+os.replaceによるアトミック置換)は既存設計(基本設計書8.3章・本書6章・8.5章)で十分に確保されていたが、以下の1点が未対応であることが判明し、Rev.6で解決した。
 
 - **多重起動防止の欠落**: GUIラッパー(ImageDB_GUI_Design.md)はimgdb CLIを`subprocess`として起動する「外部ツール利用」の構図を持つが、GUI自身が(正常終了ではなく)強制終了された場合、起動済みの`imgdb scan`等の子プロセスがOSに孤立したまま残る可能性があり、GUI再起動後もその存在を知る手段が無かった。一方、`scan`/`index migrate`/`maintenance confirm-delete`が直接操作するfaissインデックス・`vectors.wal`はSQLiteと異なり複数プロセスからの同時書込みに対する保護を持たないため、孤立プロセスが残ったまま利用者が気づかずに同じSSDへ新たな書込み操作を開始すると、インデックスが破損する恐れがあった。OSレベルの排他ロック(`ops/lock.py`、8.7章)による多重起動防止を追加し、これを解消した(→8.7章・9章・10.1章・12章)。このロックはOSのファイルハンドルに紐づくため、プロセスがどのように終了しても(正常終了・`Ctrl+C`・強制終了・クラッシュ)OSが自動的に解放し、手動でのゴミ掃除は発生しない。
+
+Rev.6はこれに対応した。続いて、「SSDを未調達のまま試運転を開始し、後からSSDを調達した場合にDB保存先(`ssd_root`)を安全に変更できるか」という観点で点検したところ、以下が未対応であることが判明し、Rev.7で解決した。
+
+- **保存先変更(引っ越し)手段の欠落**: GUIの設定画面(GUIラッパー設計書9章)は`paths.ssd_root`の値を書き換えて検証するだけで、既存のDB・インデックスを新しい場所へコピーする処理を持たなかった。単純にパスだけ変更すると、新しい場所にはデータが無い状態から始まってしまう。`imgdb config relocate-ssd --dest <path>`コマンド(`ops/relocate.py`)を新設し、これを解決した(→8.1章・8.7章・9章・10.1章・12章)。コピーが完了し整合性を検証した後にのみ`config.yaml`をアトミックに切り替える(コピー中は移行元に一切書き込まない)設計のため、コピーの途中で強制終了・クラッシュしても移行元データは無傷のまま残る。コピー自体は再開可能にせず「中断したら次回は最初からやり直し」という単純な設計を採用したが、数十〜数百GB規模のコピーが`Ctrl+C`一回の誤操作で無駄にならないよう、1回目の`Ctrl+C`では警告するだけで中断せず、短時間内の2回目でのみ実際に中断する二段階ガードを設けた。既存の多重起動防止ロック(Rev.6)はこのコマンドにもそのまま適用し、移行中に元の`ssd_root`へ`scan`等が書き込むことを防ぐ。
 
 **本書は設計書であり、imgdbパッケージの実装コードはまだ書かない。**
 
@@ -302,6 +306,14 @@ def load_clip_model(cfg: ClipConfig):
     クエリembedding生成の両方からこの関数を呼び、チェックを一元化する。
     drives/maintenance/backup/index status/statusなど、CLIPを使わない
     コマンドではこの関数は呼ばれないため、GPU有無を問われない。"""
+
+def write_config(path: Path, cfg: AppConfig) -> None:
+    """[Rev.7 追加] AppConfigの内容をconfig.yamlへtmp+os.replaceでアトミックに
+    書き出す(8.5章のfaissスナップショット保存や9.5章のロックファイルと同じ、
+    書込み中の強制終了で中途半端なYAMLが残らないようにするための方式)。
+    GUIの設定画面(GUIラッパー設計書9章)が保存ボタンで呼ぶ処理と、
+    ops/relocate.py(8.7章)が移行完了時にssd_rootを切り替える処理の
+    両方からこの関数を使う(書込み経路を一本化する)。"""
 
 @dataclass
 class LifecycleConfig:            # [Rev.2 追加]
@@ -570,6 +582,61 @@ def acquire_exclusive_lock(ssd_root: Path) -> Iterator[None]:
 
 > **[Rev.6 追加]** faissインデックス・`vectors.wal`はSQLiteと異なり複数プロセスからの同時書込みに対する保護を持たない。GUIラッパー(ImageDB_GUI_Design.md)がimgdb CLIを`subprocess`として起動する構成では、GUI自身が強制終了された場合に子プロセスがOSに孤立して残り続け、GUI再起動後にその存在を知る手段が無いまま利用者が新たな書込み操作を開始してしまう恐れがある。本ロックはそのような多重起動を検出してfaissインデックスの破損を防ぐための最終防御であり、GUI側の対策(GUIラッパー設計書3章・6章のWindows Job Object採用)と合わせて二重に保護する。
 
+```python
+# ops/relocate.py 【Rev.7で追加】
+def relocate_ssd_root(cfg: AppConfig, config_path: Path, dest: Path) -> None:
+    """`imgdb config relocate-ssd --dest <dest>`の実体。現在の`cfg.ssd_root`配下
+    (db/・index/。imgdb.lockは対象外、移行先で新規に生成されるため)を`dest`へ
+    丸ごとコピーし、検証後に`config.yaml`の`paths.ssd_root`を`dest`へアトミックに
+    切り替える(config.write_config、8.1章)。処理の全区間、
+    acquire_exclusive_lock(cfg.ssd_root)(本章)を保持し、同一ssd_rootへの
+    scan/index migrate/maintenance confirm-delete/他のrelocate-ssdの
+    多重実行を防ぐ。
+
+    処理順序(いずれの段階で強制終了・クラッシュしても移行元データは無傷):
+    ① dest検証: 空であること、または前回中断した移行の痕跡
+       (`.imgdb_relocating`または`.imgdb_relocated_ok`マーカー)のみを含むこと。
+       それ以外の既存ファイルがあれば利用者の別データを壊さないよう
+       RelocationError(9章、終了コード2)で中止する。あわせて空き容量が
+       移行元の合計サイズ以上あることを確認する(無ければ同様にRelocationError)。
+    ② destに`.imgdb_relocating`マーカーを作成し、移行元を丸ごとファイルコピー
+       する。進捗(コピー済み/合計バイト数)は10.2章の人向け1行表示と同様に
+       標準エラー出力へ表示するほか、`<dest>\\.imgdb_relocating_progress.json`
+       へ1〜2秒ごとに書き出す。GUIはこのJSONファイルを直接読み取ることで、
+       scan_sessionsの直接ポーリング(10.2章)と同じやり方で進捗を表示できる
+       (CLIの標準出力はパースしない)。
+       この区間で中断・強制終了・クラッシュしても①移行元には一切書き込んでいない
+       ため無傷、②destに残った不完全なコピーは次回実行時に`.imgdb_relocating`
+       マーカーを検出して自動的に消去したうえで最初からやり直す(コピー自体を
+       再開可能にする実装は、個人利用で頻度の低い本操作には見合わないと判断し
+       採用しない)。
+    ③ コピー完了後、dest側のmetadata.db/thumbnails.dbへ`PRAGMA integrity_check`、
+       dest側のfaissインデックスを読み込んでvector_countが移行元の
+       vector_index_state.vector_countと一致することを確認する。検証に
+       失敗した場合はRelocationError(終了コード1)で中止し、config.yamlは
+       書き換えない(destはそのまま残して調査できるようにする。移行元も無傷)。
+    ④ 検証に成功したら`.imgdb_relocating`を`.imgdb_relocated_ok`へ改名する
+       (「destは検証済みで切替待ち」を示す)。この後に強制終了しても、
+       次回実行時にこのマーカーを見つけてコピー・検証を省略し⑤から再開できる。
+    ⑤ config.write_config()で`config.yaml`の`paths.ssd_root`をdestへ切り替え、
+       `.imgdb_relocated_ok`マーカーを削除する。
+    ⑥ ロックを解放して終了する(終了コード0)。移行元フォルダは自動削除しない。
+       内容を確認したうえで利用者が手動で削除する想定(CLI取扱説明書8.5章)。
+
+    **中断ガード**: `Ctrl+C`(SIGINT)を1回受けても即座には中断せず、「中断すると
+    次回は最初からコピーをやり直すことになります。本当に中断する場合は10秒以内に
+    もう一度Ctrl+Cを押してください」という警告を標準エラー出力へ表示するだけで
+    処理を継続する。10秒以内に2回目のSIGINTを受けた場合のみ、現在のコピーを
+    中止してdestの不完全なコピーを削除し、終了コード3で終了する(例外は使わず
+    シグナルハンドラから直接sys.exitする、ConsistencyError等の非致終的ケースと
+    同様の扱い)。`taskkill /F`・クラッシュ・電源断など警告を出す機会が無い終了の
+    場合は、常に「次回は最初からやり直し」側(②)の挙動になるだけであり、
+    手動後始末は不要。GUIから呼ぶ場合はこの二段階SIGINTガードの代わりに、
+    GUI自身が「中断すると最初からやり直しになります。中断しますか?」という
+    確認ダイアログを一度表示したうえでサブプロセスへ中断信号を送る
+    (GUIラッパー設計書9.2章)。"""
+```
+
 ## 9. エラーハンドリング・ログ仕様
 
 ```python
@@ -581,7 +648,9 @@ class IndexMigrationError(ImgDBError): pass   # 移行検証失敗、旧イン�
 class ConsistencyError(ImgDBError): pass      # maintenanceコマンドが検出、非致命的
 class GpuNotAvailableError(ImgDBError): pass  # [Rev.4 追加] device="cuda"指定だが利用不可。load_clip_model()が発生させる
 class AlreadyRunningError(ImgDBError): pass   # [Rev.6 追加] 同一ssd_rootへのscan/index migrate/
-                                               # maintenance confirm-deleteの多重起動。ops.lock.acquire_exclusive_lock()が発生させる
+                                               # maintenance confirm-delete/relocate-ssdの多重起動。ops.lock.acquire_exclusive_lock()が発生させる
+class RelocationError(ImgDBError): pass       # [Rev.7 追加] config relocate-ssdの移行先検証失敗
+                                               # (空でない/空き容量不足)、またはコピー後の整合性検証失敗。ops.relocate.relocate_ssd_root()が発生させる
 ```
 
 - ロガーはモジュール単位(imgdb.scan, imgdb.pipeline, imgdb.search 等)
@@ -590,7 +659,8 @@ class AlreadyRunningError(ImgDBError): pass   # [Rev.6 追加] 同一ssd_rootへ
 - 1ファイル単位の例外(CorruptImageError等)はWARNINGでパスと理由を記録し処理続行
 - 致命的例外はERRORでトレースバックを記録し、Writerのバッファをフラッシュしてaborted/failedへ
 - **[Rev.4 追加]** `GpuNotAvailableError`はCLIPモデルをロードする直前(load_clip_model()内)でのみ判定する遅延チェック。`drives`/`maintenance`/`backup`/`index status`/`status`等、CLIPを使わないコマンドでは判定自体が行われないため、GPU非搭載機でも支障なく動作する
-- **[Rev.6 追加]** `AlreadyRunningError`は処理開始前(パイプライン起動・インデックス移行・削除実行のいずれも開始する前)に判定するため、ロック競合時はDB・faissインデックスへの書込みが一切発生しない状態で即座に終了する
+- **[Rev.6 追加]** `AlreadyRunningError`は処理開始前(パイプライン起動・インデックス移行・削除実行・移行コピー開始のいずれも始める前)に判定するため、ロック競合時はDB・faissインデックスへの書込みが一切発生しない状態で即座に終了する
+- **[Rev.7 追加]** `RelocationError`はコピー開始前(移行先検証)またはコピー完了後(整合性検証)のいずれかの境界でのみ判定し、コピーの最中に判定することはない。いずれの場合も移行元のconfig.yaml・DB・faissインデックスには一切書き込みが発生しない(8.7章のops/relocate.py参照)
 
 ## 10. CLI仕様確定版
 
@@ -631,7 +701,7 @@ imgdb = "imgdb.cli:main"
 
 **グローバルオプション**(サブコマンドの前に指定): `--config <path>`(10.0.1章)、`--verbose`(DEBUGログ)、`--quiet`(10.2章。進捗の1行表示を抑制)、`--version`、`--help`。
 
-**出力形式の一般原則【Rev.5で追加】**: *読み取り専用の全コマンド*(表に◆で示す)は`--format table|json`を持つ(既定`table`)。操作系コマンド(scan, drives register, maintenance confirm-delete/gc-thumbnails, backup run, index migrate)は結果が成否(終了コード)に尽きるため対象外。JSON出力の具体的なスキーマは10.3章で定義する。この原則はGUIラッパー(ImageDB_GUI_Design.md)が標準出力のテキストをパースせずに結果を描画できるようにするため追加した。
+**出力形式の一般原則【Rev.5で追加】**: *読み取り専用の全コマンド*(表に◆で示す)は`--format table|json`を持つ(既定`table`)。操作系コマンド(scan, drives register, maintenance confirm-delete/gc-thumbnails, backup run, index migrate, **config relocate-ssd【Rev.7】**)は結果が成否(終了コード)に尽きるため対象外。JSON出力の具体的なスキーマは10.3章で定義する。この原則はGUIラッパー(ImageDB_GUI_Design.md)が標準出力のテキストをパースせずに結果を描画できるようにするため追加した。
 
 | コマンド | 主な引数 | 終了コード |
 |---|---|---|
@@ -648,8 +718,11 @@ imgdb = "imgdb.cli:main"
 | index status ◆ / migrate --to | --format table\|json(statusのみ。migrateは操作系のため対象外)。13章のインデックス移行 | 0, 1, **migrateのみ6=他の書込み操作が実行中【Rev.6】** |
 | status ◆ | --format table\|json。**実行中のscan_sessionがあれば進捗も表示する**【Rev.4、10.2章】 | 0 |
 | **config validate【Rev.5で追加】** ◆ | --config(省略時は10.0.1章の探索順序)、--format table\|json | **0=有効, 2=ConfigError(詳細をメッセージ表示)** |
+| **config relocate-ssd --dest &lt;path&gt;【Rev.7で追加】** | --dest(移行先フォルダ) | 0=成功(切替完了), 1=コピー失敗または整合性検証失敗【RelocationError、destはそのまま残り移行元は無傷】, 2=移行先が不正(空でない/空き容量不足)【RelocationError】, 3=利用者が中断(二段階Ctrl+Cガード、移行元は無傷・次回は最初から), **6=他の書込み操作が実行中【Rev.6】** |
 
-> **[Rev.6 追加]** 終了コード6(`AlreadyRunningError`、8.7章のops/lock.py)は、`scan`/`index migrate`/`maintenance confirm-delete --yes`が同一`ssd_root`に対して多重起動された場合に、処理を一切開始せず即座に返す。`backup run`・`maintenance gc-thumbnails`/`check-consistency`/`review-missing`・`drives register`/`list`はこの対象外であり、`scan`実行中に実行しても従来通りブロックされない(8.7章・12.2章)。
+> **[Rev.6 追加]** 終了コード6(`AlreadyRunningError`、8.7章のops/lock.py)は、`scan`/`index migrate`/`maintenance confirm-delete --yes`/`config relocate-ssd`が同一`ssd_root`に対して多重起動された場合に、処理を一切開始せず即座に返す。`backup run`・`maintenance gc-thumbnails`/`check-consistency`/`review-missing`・`drives register`/`list`はこの対象外であり、`scan`実行中に実行しても従来通りブロックされない(8.7章・12.2章)。
+>
+> **[Rev.7 追加]** `config relocate-ssd`の終了コード1〜3はいずれも「移行元データは無傷」という点で共通する。1と2はコピー自体が始まらない、または始まってもconfig.yamlを切り替える前に止まるケース、3は利用者自身が明示的に(二段階Ctrl+Cガードを経て)中断したケースである。中断・失敗後にdestへ残った不完全なコピーは、同じ`--dest`で再実行すれば自動的に消去されて最初からやり直される(8.7章のops/relocate.py)。
 
 ### 10.2 進捗表示【Rev.4で追加】
 
@@ -661,6 +734,8 @@ imgdb = "imgdb.cli:main"
   ```
   TTY(対話ターミナル)接続時は同じ行を上書き表示(`\r`)し、非TTY(ログファイルへのリダイレクト等)の場合は1行ずつ積み上げる。`--quiet`で完全に抑制できる(ログファイルには出力レベルに関わらず記録される)。
 - **機械向け(将来のGUIラッパー等)**: 新しい進捗ファイルやAPIは用意しない。Writerが書込みの都度コミットする`scan_sessions`テーブル(metadata.db、WALモード)を直接ポーリングすればよい。SQLiteのWALモードは実行中の書込みと並行した読み取りを許容するため、別プロセスから安全に参照できる。`imgdb status`は、実行中のsession(`status='running'`)があればこのテーブルから同じ情報を整形して表示するだけの薄いラッパーである。
+
+> **[Rev.7 追加]** `config relocate-ssd`だけは例外的に、移行先(`dest`)側に`.imgdb_relocating_progress.json`という進捗ファイルを直接書き出す(8.7章のops/relocate.py)。理由: この処理はmetadata.dbそのものをコピー対象としており、進捗を記録する先として移行元のscan_sessionsテーブル(コピー元として凍結したい)も移行先のmetadata.db(コピー中で未確定)も使えないため。GUIはこのJSONファイルを直接読み取ることで、他コマンドと同じ「標準出力をパースしない」という方針を保ったまま進捗を表示できる。
 
 ### 10.3 JSON出力スキーマ【Rev.5で追加】
 
@@ -744,6 +819,9 @@ imgdb = "imgdb.cli:main"
 - 10.1章で◆印が付いた全コマンドについて、`--format json`出力が10.3章のスキーマに合致すること(キーの網羅性・型)。`--format`未指定時は従来のtable形式のままであること(**Rev.5追加**)
 - `imgdb config validate`: 正常なconfig.yamlでは終了コード0・`{"valid": true}`、不正な値(例: flat_max_vectors >= hnsw_max_vectors)では終了コード2・エラー内容を含むJSONを返すこと。この検証だけではSSD上のDB・インデックスに一切書込みが発生しないこと(**Rev.5追加**)
 - ops.lock.acquire_exclusive_lock: 同一ssd_rootに対し2回目の取得を試みると(別プロセスを模して)待たずに`AlreadyRunningError`が発生すること。1回目のロックを明示的に解放(またはそのプロセスを終了)した後は2回目の取得が成功すること(**Rev.6追加**)
+- ops.relocate.relocate_ssd_root: destが空でなく、かつ`.imgdb_relocating`/`.imgdb_relocated_ok`マーカー以外のファイルを含む場合に`RelocationError`が発生し、移行元・destのいずれも変更されないこと。dest側の空き容量を移行元合計サイズより小さくモックした場合も同様に`RelocationError`になること(**Rev.7追加**)
+- ops.relocate.relocate_ssd_root: コピー完了後、dest側で`PRAGMA integrity_check`またはvector_count不一致をモックして失敗させると`RelocationError`(終了コード1)になり、config.yamlが書き換わらないこと(**Rev.7追加**)
+- config.write_config: 書き出し中に例外を注入しても、tmp側のみが不完全になり既存のconfig.yaml自体は変化しないこと(os.replaceのアトミック性、**Rev.7追加**)
 
 ### 12.2 結合テスト
 
@@ -759,6 +837,10 @@ imgdb = "imgdb.cli:main"
 - **`imgdb scan`実行中に別プロセスで同じドライブ(または別ドライブ)に対し`imgdb scan`/`imgdb index migrate`/`imgdb maintenance confirm-delete --yes`を実行すると、即座に終了コード6で終了し、1つ目のscanのfaissインデックス・vectors.walに一切影響しないこと(Rev.6追加、多重起動防止の確認)**
 - **`imgdb scan`実行中のプロセスを`taskkill /F`(Ctrl+Cではない強制終了)で終了させた直後に、同じssd_rootへ`imgdb scan`を再実行すると、ロック競合にならず(OSがロックを既に解放済み)正常に増分スキャンとして再開できること(Rev.6追加、強制終了時にロックが残留しないことの確認)**
 - 上記と対照して、**`imgdb backup run --tier all`実行中に別プロセスで`imgdb scan`を実行しても従来通りブロックされないこと(Rev.3のテストがRev.6のロック追加後も変わらないことの再確認)**
+- **合成データで`imgdb config relocate-ssd --dest <空フォルダ>`を実行し、コピー完了後にdestを新しい`--config`で指定した`imgdb status`が移行前と同じ件数を返すこと。移行元フォルダは変更されず残っていること(Rev.7追加)**
+- **`imgdb config relocate-ssd`実行中のプロセスを`taskkill /F`で終了させ、同じ`--dest`で再実行すると、残っていた不完全なコピーが自動的に消去されたうえで最初からやり直され、最終的に正常完了すること。移行元は終始無傷であること(Rev.7追加)**
+- **`imgdb config relocate-ssd`実行中に`Ctrl+C`を1回だけ送っても処理が継続すること、短時間内に2回目を送ると終了コード3で安全に中断し、destの不完全なコピーが残らないこと(Rev.7追加、二段階ガードの確認)**
+- **`imgdb config relocate-ssd`実行中に別プロセスから同じssd_rootへ`imgdb scan`を実行すると終了コード6で即座に失敗すること。逆に`imgdb scan`実行中に`imgdb config relocate-ssd`を実行しても同様に終了コード6になること(Rev.7追加、ロック対象への追加確認)**
 
 ### 12.3 受け入れテスト(基本設計15章の運用化)
 
@@ -776,7 +858,7 @@ flowchart LR
     A --> B["② scan/walker.py<br/>+ diff.py(handle_diff含む)"]
     B --> C["③ pipeline/reader.py<br/>+ features.py"]
     C --> D["④ vectorindex/flat_backend.py<br/>+ embedding.py + writer.py"]
-    D --> G["⑤ ops/maintenance.py<br/>+ ops/backup.py + ops/lock.py"]
+    D --> G["⑤ ops/maintenance.py<br/>+ ops/backup.py + ops/lock.py<br/>+ ops/relocate.py"]
     G --> E["⑥ search/*.py<br/>+ cli.py(全サブコマンド結線)"]
     E --> F["⑦ 結合テスト<br/>→ 受け入れテスト"]
 ```
@@ -786,10 +868,10 @@ flowchart LR
 - ② scan/walker.py + diff.py(handle_diff含む。①に依存。この時点でCLIのscan --dry-run相当が動く)
 - ③ pipeline/reader.py + features.py(CLIPなしでサムネ/phash/exifまで動作確認)
 - ④ vectorindex/flat_backend.py + pipeline/embedding.py(軽量EmbeddedItem、config.load_clip_model経由でGPUチェック【Rev.4】) + writer.py(①②③の書込み順序込み+scan_sessions進捗カウンタ更新【Rev.4】でGPU推論を統合)
-- ⑤ ops/maintenance.py + ops/backup.py + ops/lock.py(④で揃ったdb/thumb_db/vectorindexを対象に実装。ops/lock.py【Rev.6追加】はcli.pyのscan/index migrate/maintenance confirm-deleteハンドラから呼ばれる前提のため、CLIサブコマンドとしての結線は⑥でまとめて行う)
-- ⑥ search/*.py(クエリ正規化込み、SearchResult/--format json出力含む【Rev.5】)+ cli.py(search/export/maintenance/backup/index/status/config validateの全サブコマンドをここで結線、◆印コマンドの--format table|jsonを共通処理として実装【Rev.5】。scan/index migrate/maintenance confirm-delete --yesのハンドラはops/lock.acquire_exclusive_lock()で処理本体を囲む【Rev.6】)
+- ⑤ ops/maintenance.py + ops/backup.py + ops/lock.py + ops/relocate.py(④で揃ったdb/thumb_db/vectorindexを対象に実装。ops/lock.py【Rev.6追加】・ops/relocate.py【Rev.7追加】はcli.pyのscan/index migrate/maintenance confirm-delete/config relocate-ssdハンドラから呼ばれる前提のため、CLIサブコマンドとしての結線は⑥でまとめて行う。ops/relocate.pyはconfig.write_config()【Rev.7追加】にも依存するため①のconfig.pyと合わせて実装する)
+- ⑥ search/*.py(クエリ正規化込み、SearchResult/--format json出力含む【Rev.5】)+ cli.py(search/export/maintenance/backup/index/status/config validate/config relocate-ssdの全サブコマンドをここで結線、◆印コマンドの--format table|jsonを共通処理として実装【Rev.5】。scan/index migrate/maintenance confirm-delete --yes/config relocate-ssdのハンドラはops/lock.acquire_exclusive_lock()で処理本体を囲む【Rev.6・Rev.7】)
 - ⑦ 結合テスト(12.2章)→ 受け入れテスト(12.3章)実施
 
 ## 14. 次のステップ
 
-本詳細設計書(Rev.6)の内容を確認後、問題なければPhase1の実装(上記①から順に着手)を開始する。
+本詳細設計書(Rev.7)の内容を確認後、問題なければPhase1の実装(上記①から順に着手)を開始する。
