@@ -203,13 +203,13 @@ config.yamlの主要項目(9章)をフォームで編集。**【Rev.3追加】**
 - 操作系コマンドは`subprocess`(Windowsでは`creationflags=CREATE_NO_WINDOW`でコンソールウィンドウの点滅を防ぐ)で起動し、**終了コードのみ**で成否を判定する(詳細設計書10.1章・9章の終了コード表に準拠)
 - 参照系コマンドは`--format json`(詳細設計書10.3章)で起動し、標準出力のJSONをそのまま描画データとして使う。標準出力の表形式テキストをパースすることはしない(壊れやすいため)
 - GUIは`--config`オプションで、GUI自身の設定(インストール時に決めた既定のconfig.yamlパス)を明示的に渡す。CLI取扱説明書3.3章の探索順序(`--config` > `IMGDB_CONFIG` > カレントディレクトリ)はGUIでは使わず、常に`--config`で明示する(GUIプロセスのカレントディレクトリに依存させないため)
-- 長時間コマンド(scan、backup run、index migrate)はFastAPI側で`asyncio.create_subprocess_exec`を使い、イベントループをブロックしない
+- 長時間コマンド(scan、backup run、index migrate)は`subprocess.Popen`(Job Object付き、3章の`jobs.py`)で起動する。APIルート自体は後述(7章)の通り同期関数として定義しており、`asyncio`のサブプロセスAPIは使わない
 - **【Rev.2追加】** scan/index migrate/maintenance confirm-delete/**config relocate-ssd【Rev.3】**を多重に起動してしまった場合(3章のJob Object対策をすり抜けてGUIの強制終了後に孤立プロセスが残った場合、またはGUIとは別にターミナルから手動で同じコマンドを実行した場合)、詳細設計書Rev.6のOSレベル排他ロックにより2つ目の起動は終了コード6で即座に失敗する。GUIはこれを他の終了コードと同様にそのまま検知し、8章のダイアログで通知する。つまり多重実行を防ぐ正しさの根拠はCLI/OS側にあり、GUIは単にその結果を表示するだけでよい
 - **【Rev.3追加】** `config relocate-ssd`が成功した場合(終了コード0)、GUIは`config.yaml`を再読込し、以後の参照系コマンド・直接DB読み取りの接続先を新しい`ssd_root`へ切り替える。**GUIプロセス自身の再起動は不要**(9.2章)
 
 ## 7. 状態管理・スレッディング
 
-- FastAPIはasync定義とし、subprocess起動は`asyncio.create_subprocess_exec`、SQLite読み取りは同期APIのためスレッドプール(`run_in_executor`)経由で呼ぶ
+- 各APIルートは`async def`ではなく同期関数(`def`)として定義する。FastAPI(Starlette)は同期関数のルートを自動的にスレッドプールで実行するため、subprocess起動(`subprocess.Popen`・`subprocess.run`、`jobs.py`・`cli_bridge.py`)やSQLite読み取りはどちらも素の同期APIをそのまま呼ぶだけでよく、`asyncio`は一切使っていない
 - 実行中のジョブ(scan/backup run/index migrate等)はバックエンドのメモリ上に`job_id → {pid, started_at, command}`として保持する(プロセス再起動で消えてよい。永続化の必要はない。永続的な進捗の正データは7章同様`scan_sessions`テーブル側にある)。**【Rev.2で明記】** このjob_id管理はあくまで進捗表示用の便宜的な記録であり、「多重実行を防ぐ」という正しさの保証はこれには依存しない。GUIがクラッシュしてこのメモリ上の記録が失われても、多重実行の防止は詳細設計書Rev.6のOSレベル排他ロック(9章参照)と3章のJob Objectが担うため、GUI再起動後にjob_idを覚えていなくても安全性は損なわれない
 - フロントエンドは`setInterval`(1〜2秒間隔)で進捗エンドポイントをポーリングする。CLI自身の進捗更新間隔(200件 or 2秒、詳細設計書10.2章)とほぼ同じ間隔にすることで、CLIとGUIの「見え方」の一貫性を保つ
 - GUIを閉じる際、実行中のジョブがあれば「スキャンが実行中です。終了すると中断されます。続行しますか?」の確認を出す。続行を選ぶとサブプロセスへ中断信号を送って終了する(CLI取扱説明書6章の「Ctrl+Cで安全に中断できる」という既存の性質をそのまま利用するだけで、GUI側に新しい安全性保証を作り込む必要はない)

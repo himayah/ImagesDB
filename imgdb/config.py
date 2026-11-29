@@ -7,7 +7,6 @@
 from __future__ import annotations
 
 import os
-import re
 import tempfile
 from contextlib import suppress
 from dataclasses import dataclass, field
@@ -23,9 +22,6 @@ class ConfigError(Exception):
 
 class GpuNotAvailableError(Exception):
     pass
-
-
-_VOLUME_GUID_RE = re.compile(r"^\{[0-9a-fA-F-]{36}\}$")
 
 
 @dataclass
@@ -92,13 +88,6 @@ class PipelineConfig:
 
 
 @dataclass
-class DriveConfig:
-    label: str
-    volume_guid: str
-    root_hint: str | None = None
-
-
-@dataclass
 class AppConfig:
     ssd_root: Path
     clip: ClipConfig = field(default_factory=ClipConfig)
@@ -108,7 +97,6 @@ class AppConfig:
     lifecycle: LifecycleConfig = field(default_factory=LifecycleConfig)
     backup: BackupConfig = field(default_factory=BackupConfig)
     pipeline: PipelineConfig = field(default_factory=PipelineConfig)
-    drives: list[DriveConfig] = field(default_factory=list)
 
     # ディレクトリ構成(基本設計書7章)
     @property
@@ -219,16 +207,9 @@ def load_config(path: Path) -> AppConfig:
         if not isinstance(qsize, int) or qsize <= 0:
             raise ConfigError(f"pipeline.queue_sizes.{qname} は正の整数である必要があります")
 
-    drives = []
-    for d in raw.get("drives", []) or []:
-        guid = d.get("volume_guid", "")
-        if guid and not _VOLUME_GUID_RE.match(guid):
-            raise ConfigError(f"drives[].volume_guid の形式が不正です: {guid}")
-        drives.append(DriveConfig(label=d["label"], volume_guid=guid, root_hint=d.get("root_hint")))
-
     cfg = AppConfig(
         ssd_root=ssd_root, clip=clip, thumbnail=thumbnail, vector_index=vector_index,
-        hashing=hashing, lifecycle=lifecycle, backup=backup, pipeline=pipeline, drives=drives,
+        hashing=hashing, lifecycle=lifecycle, backup=backup, pipeline=pipeline,
     )
 
     # HF_HOME/TORCH_HOMEはtorch importより前に設定する(基本設計書7章)
@@ -257,7 +238,6 @@ def _config_to_raw(cfg: AppConfig) -> dict:
         "lifecycle": dict(cfg.lifecycle.__dict__),
         "backup": {"dest": str(cfg.backup.dest) if cfg.backup.dest else None},
         "pipeline": dict(cfg.pipeline.__dict__),
-        "drives": [dict(d.__dict__) for d in cfg.drives],
     }
 
 

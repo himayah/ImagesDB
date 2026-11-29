@@ -119,6 +119,7 @@ erDiagram
     DRIVES {
         int drive_id PK
         string volume_guid
+        string subpath
         string volume_serial
         string label
         int capacity_bytes
@@ -139,6 +140,7 @@ erDiagram
         int drive_id FK
         string scan_type
         string status
+        int files_total
     }
     VECTOR_INDEX_STATE {
         string index_name PK
@@ -156,13 +158,15 @@ erDiagram
 -- metadata.db
 CREATE TABLE drives (
     drive_id        INTEGER PRIMARY KEY AUTOINCREMENT,
-    volume_guid     TEXT NOT NULL UNIQUE,   -- \\?\Volume{GUID}\ (ドライブレター非依存の恒久識別子)
+    volume_guid     TEXT NOT NULL,           -- \\?\Volume{GUID}\ (ドライブレター非依存の恒久識別子)
+    subpath         TEXT NOT NULL DEFAULT '', -- ''=ドライブ全体、それ以外はルートからの相対パス(詳細設計書Rev.13)
     volume_serial   TEXT,
     label           TEXT,
     capacity_bytes  INTEGER,
     first_seen_at   TEXT NOT NULL,
     last_seen_at    TEXT,
-    notes           TEXT
+    notes           TEXT,
+    UNIQUE(volume_guid, subpath)            -- 同一ボリューム上の複数フォルダ登録を許容(詳細設計書Rev.13)
 );
 
 CREATE TABLE files (
@@ -221,6 +225,7 @@ CREATE TABLE scan_sessions (
     started_at    TEXT NOT NULL,
     finished_at   TEXT,
     status        TEXT NOT NULL DEFAULT 'running', -- running/completed/aborted/failed
+    files_total   INTEGER,           -- 進捗率計算用の対象ファイル総数(詳細設計書Rev.10)
     files_seen    INTEGER DEFAULT 0,
     files_added   INTEGER DEFAULT 0,
     files_updated INTEGER DEFAULT 0,
@@ -365,11 +370,9 @@ pipeline:
   feature_backend: "thread"   # CPU律速時は "process" へ
   feature_workers: 6
   queue_sizes: { raw_bytes: 50, feature: 256, embedding: 1000 }
-drives:
-  - { label: "HDD-01", volume_guid: "{...}", root_hint: "E:\\" }
 ```
 
-ドライブレターは再接続ごとに変わり得るため、正式識別子はvolume_guidとし、起動時に接続中ドライブを走査して一致するものを自動解決する(`resolve_drive_root(volume_guid) -> Path`)。
+ドライブレターは再接続ごとに変わり得るため、正式識別子はvolume_guidとし、起動時に接続中ドライブを走査して一致するものを自動解決する(`resolve_drive_root(volume_guid) -> Path`)。**登録済みドライブ/フォルダの一覧はconfig.yamlではなくmetadata.dbの`drives`テーブル側で管理する**(`imgdb drives register`/`list`/`rename`/`delete`、6章・詳細設計書Rev.13)。config.yamlは実行環境ごとの固定構成値のみを持つ。
 
 ## 11. 規模・容量の見積もり
 
