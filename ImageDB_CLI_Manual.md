@@ -174,7 +174,7 @@ drives: []   # ここは空のままでよい。3.3節のdrives registerで自�
 `ssd_root`は実際に用意したSSDのドライブレターに合わせて書き換える。記入後は、スキャン等を実行する前に設定の妥当性だけを確認できる(詳細設計書10.1章)。
 
 ```powershell
-imgdb config validate --config E:\ImageDB\config\config.yaml
+imgdb --config E:\ImageDB\config\config.yaml config validate
 ```
 
 問題が無ければ`{"valid": true}`相当のメッセージが表示される(終了コード0)。項目に誤りがある場合は該当箇所がエラーメッセージに示される(終了コード2)ので、修正してから再実行する。

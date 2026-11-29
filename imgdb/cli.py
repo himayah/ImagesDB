@@ -100,7 +100,6 @@ def build_parser() -> argparse.ArgumentParser:
 
     config_sub = sub.add_parser("config").add_subparsers(dest="subcommand")
     cv = config_sub.add_parser("validate")
-    cv.add_argument("--config", type=Path, default=None)
     cv.add_argument("--format", choices=["table", "json"], default="table")
     rs = config_sub.add_parser("relocate-ssd")
     rs.add_argument("--dest", required=True, type=Path)
@@ -124,8 +123,9 @@ def main(argv: list[str] | None = None) -> int:
             config_path = resolve_config_path(args.config)
             load_config(config_path)
         except ConfigError as e:
-            print(json.dumps({"valid": False, "error": str(e)}) if args.format == "json" else str(e),
-                  file=sys.stderr)
+            print(str(e), file=sys.stderr)
+            if args.format == "json":
+                print(json.dumps({"valid": False, "error": str(e)}, ensure_ascii=False))
             return 2
         _print({"valid": True} if args.format == "json" else "valid", args.format)
         return 0
