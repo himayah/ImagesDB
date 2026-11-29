@@ -326,7 +326,18 @@ def _cmd_search(args, cfg: AppConfig) -> int:
                     vec = embed_query_text(args.query, cfg.clip)
                     filters = {"date_from": args.after, "camera": args.camera}
                 elif args.subcommand == "image":
-                    vec = embed_query_image(args.path, cfg.clip)
+                    try:
+                        vec = embed_query_image(args.path, cfg.clip)
+                    except OSError as e:
+                        # 画像が見つからない(FileNotFoundError)・画像として読み込めない
+                        # (PIL.UnidentifiedImageError、いずれもOSErrorのサブクラス)場合、
+                        # 未処理のトレースバックではなく分かりやすいメッセージを出す。
+                        # このtry/exceptは意図的にembed_query_image呼び出しだけを囲む:
+                        # 外側のtryブロック全体を囲むと、"similar"が読み込むインデックス
+                        # ファイルが欠損/破損した場合のOSErrorまで誤って「画像を読み込め
+                        # ません」と表示してしまう
+                        print(f"画像を読み込めません: {e}", file=sys.stderr)
+                        return 2
                     filters = None
                 elif args.subcommand == "similar":
                     row = db.get_file(args.file_id)
@@ -346,12 +357,6 @@ def _cmd_search(args, cfg: AppConfig) -> int:
                     return 1
             except GpuNotAvailableError:
                 raise
-            except OSError as e:
-                # 画像が見つからない(FileNotFoundError)・画像として読み込めない
-                # (PIL.UnidentifiedImageError、いずれもOSErrorのサブクラス)場合、
-                # 未処理のトレースバックではなく分かりやすいメッセージを出す
-                print(f"画像を読み込めません: {e}", file=sys.stderr)
-                return 2
 
             index, _dim = _load_index(cfg, db)
             if index is None:

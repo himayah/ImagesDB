@@ -316,7 +316,12 @@ def open_file(file_id: int):
     full_path = root / row.rel_path
     if not full_path.exists():
         raise HTTPException(status_code=404, detail=f"ファイルが見つかりません: {full_path}")
-    os.startfile(str(full_path))  # noqa: S606 (Windows専用。既定の画像ビューアで開くだけ)
+    try:
+        os.startfile(str(full_path))  # noqa: S606 (Windows専用。既定の画像ビューアで開くだけ)
+    except OSError as e:
+        # 拡張子に対応する既定のアプリが無い等(例: WinError 1155)。未処理の500では
+        # なく、理由が分かるメッセージを返す
+        raise HTTPException(status_code=500, detail=f"開けませんでした: {e}")
     return {"ok": True}
 
 

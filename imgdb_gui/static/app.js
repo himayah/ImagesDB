@@ -30,6 +30,12 @@ function escapeAttr(s) {
   return String(s).replace(/&/g, "&amp;").replace(/"/g, "&quot;");
 }
 
+// ファイル名・ドライブ名等、利用者のファイルシステムに由来する値をinnerHTMLの
+// テキスト内容として埋め込む前に使う(HTMLタグとして解釈されないようにする)。
+function escapeHtml(s) {
+  return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
 // inputDefaultを指定すると入力欄付きモーダルになり、onConfirmにその入力値が渡される
 // (表示名変更など、確認だけでなく値の入力も求める操作で使う)。
 function showModal(message, { confirmLabel = "OK", cancelLabel = "キャンセル", onConfirm, confirmOnly = false,
@@ -384,6 +390,7 @@ views.search = async (el) => {
     </div>`;
 
   let type = "text";
+  let selectedFileId = null;
   const formEl = document.getElementById("search-form");
 
   function renderForm() {
@@ -402,6 +409,7 @@ views.search = async (el) => {
   }
 
   function closeDetail() {
+    selectedFileId = null;
     const panel = document.getElementById("search-detail");
     panel.style.display = "none";
     panel.innerHTML = "";
@@ -411,21 +419,23 @@ views.search = async (el) => {
   async function openDetail(cell, fileId) {
     document.querySelectorAll(".thumb-cell.selected").forEach((c) => c.classList.remove("selected"));
     cell.classList.add("selected");
+    selectedFileId = fileId; // 応答が遅れて届いた古いリクエストの結果を無視するための目印
     const panel = document.getElementById("search-detail");
     panel.style.display = "";
     panel.innerHTML = "<p class='muted'>読み込み中...</p>";
     try {
       const d = await api.get(`/api/files/${fileId}/detail`);
+      if (selectedFileId !== fileId) return; // その間に別のサムネイルが選択された
       const dupHtml = d.duplicates.length
         ? `<h3>重複しているファイル</h3><ul>${d.duplicates.map((x) =>
-            `<li>${x.rel_path}<br><span class="muted">${x.drive_label}</span></li>`).join("")}</ul>`
+            `<li>${escapeHtml(x.rel_path)}<br><span class="muted">${escapeHtml(x.drive_label)}</span></li>`).join("")}</ul>`
         : "<p class='muted'>他に重複はありません</p>";
       panel.innerHTML = `
         <h2>ファイル情報</h2>
-        <p>${d.rel_path}<br><span class="muted">${d.drive_label}</span></p>
+        <p>${escapeHtml(d.rel_path)}<br><span class="muted">${escapeHtml(d.drive_label)}</span></p>
         <table>
-          <tr><td>撮影日時</td><td>${d.exif_taken_at || "-"}</td></tr>
-          <tr><td>カメラ</td><td>${d.exif_camera || "-"}</td></tr>
+          <tr><td>撮影日時</td><td>${escapeHtml(d.exif_taken_at || "-")}</td></tr>
+          <tr><td>カメラ</td><td>${escapeHtml(d.exif_camera || "-")}</td></tr>
           <tr><td>サイズ</td><td>${fmtBytes(d.size_bytes)}${d.width && d.height ? ` (${d.width}x${d.height})` : ""}</td></tr>
         </table>
         <div style="margin-top:12px"><button class="btn" id="open-full">フルサイズを開く</button></div>
@@ -440,7 +450,8 @@ views.search = async (el) => {
         }
       };
     } catch (e) {
-      panel.innerHTML = `<p class="error-box">詳細の取得に失敗しました: ${e.detail || e}</p>`;
+      if (selectedFileId !== fileId) return;
+      panel.innerHTML = `<p class="error-box">詳細の取得に失敗しました: ${escapeHtml(e.detail || e)}</p>`;
     }
   }
 
