@@ -336,7 +336,10 @@ class MetadataDB:
         )
         return cur.lastrowid
 
-    def set_scan_total(self, session_id: int, files_total: int) -> None:
+    def set_scan_total(self, session_id: int, files_total: int | None) -> None:
+        """files_total=Noneは「計測不能・未計測」を表す(GUIは『計測しています...』表示に戻る)。
+        計測スレッドが中断・例外で止まった際に、古い(本来より少ない)値のまま
+        残り続けて進捗率を誤解させないよう、runner.pyが明示的にNoneへ戻すために使う。"""
         self.conn.execute(
             "UPDATE scan_sessions SET files_total = ? WHERE session_id = ?", (files_total, session_id)
         )

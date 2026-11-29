@@ -342,10 +342,17 @@ views.scan = async (el) => {
     const sess = data.session;
     if (sess) {
       if (sess.files_total) {
-        const pct = Math.min(100, (100 * sess.files_seen) / sess.files_total);
+        // 進捗(開始・再開後に実際に処理した新規/更新件数)とスキップ(再開前に
+        // 既にスキャン済みだったため確認だけで済んだ件数)を分けて表示する。
+        // 両者の合計を対象総数で割った値を進捗率とする(中断・再開を繰り返した
+        // 場合でも、総数の計測自体が壊れていない限り正しい値になる)。
+        const progress = sess.files_added + sess.files_updated;
+        const skipped = sess.files_skipped;
+        const pct = Math.min(100, (100 * (progress + skipped)) / sess.files_total);
         document.getElementById("scan-progress-fill").style.width = pct.toFixed(1) + "%";
         document.getElementById("scan-detail").textContent =
-          `${sess.files_seen} / ${sess.files_total} 件処理 (${pct.toFixed(1)}%、追加 ${sess.files_added} / スキップ ${sess.files_skipped})`;
+          `進捗 ${progress}件 + スキップ(再開前にスキャン済み) ${skipped}件 `
+          + `/ 対象総数 ${sess.files_total}件 (${pct.toFixed(1)}%)`;
       } else {
         document.getElementById("scan-detail").textContent = "対象ファイル数を計測しています...";
       }

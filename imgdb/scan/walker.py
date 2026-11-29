@@ -45,10 +45,15 @@ def count_files_background(root: Path, stop: threading.Event, on_count: Callable
     for _ in walk_drive(root):
         counted += 1
         if stop.is_set():
-            return counted
+            break
         now = time.monotonic()
         if now - last >= interval:
             on_count(counted)
             last = now
+    # stopによる中断・ループの正常終了のいずれであっても、最後に数えた時点の件数を
+    # 必ず1回報告する。以前はstop.is_set()時に即returnしており、ここを素通りして
+    # いた結果、呼び出し側(scan/runner.py)のcount_stop.set()(スキャン完了直後)が
+    # 計測スレッドの完了よりわずかに早いだけで、本来の最終件数より少ない、約1秒前の
+    # 古い値がfiles_totalに残ったまま更新されなくなる欠陥があった
     on_count(counted)
     return counted

@@ -178,6 +178,16 @@ def _run_scan_locked(cfg: AppConfig, db: MetadataDB, drive_id: int, root: Path,
             count_files_background(root, count_stop, lambda n: count_db.set_scan_total(session_id, n))
         except BaseException:  # noqa: BLE001
             logger.exception("file count failed (progress percentage will be unavailable)")
+            # 計測スレッドが例外で死ぬと、以前はfiles_totalがその時点の(古い・
+            # 本来より少ない)値のまま更新されなくなり、スキャンが実際には
+            # 継続しているのに進捗率が100%に貼り付いたまま動かなくなる欠陥があった
+            # (中断・再開を繰り返した後に発生しやすい、SQLiteの一時的なロック競合等)。
+            # 中途半端に古い値を残すより、いっそ「計測不能」(NULL)にして
+            # GUI側の「計測しています...」表示に戻す方が、利用者を誤解させない。
+            try:
+                count_db.set_scan_total(session_id, None)
+            except BaseException:  # noqa: BLE001
+                logger.exception("failed to clear files_total after count failure")
         finally:
             count_db.close()
 

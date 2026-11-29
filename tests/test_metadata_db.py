@@ -114,6 +114,16 @@ def test_set_scan_total(db):
     assert row["files_total"] == 123
 
 
+def test_set_scan_total_none_clears_a_stale_value(db):
+    """計測スレッドが例外で中断した場合、scan/runner.pyは古い(本来より少ない)
+    files_totalを残さずNoneへ戻す(GUIは『計測しています...』表示に戻る)。"""
+    drive_id = db.register_drive("{g}", "D", 1)
+    sid = db.start_scan_session(drive_id, "full")
+    db.set_scan_total(sid, 500)
+    db.set_scan_total(sid, None)
+    assert db.get_scan_files_total(sid) is None
+
+
 def test_migration_adds_files_total_to_old_schema(tmp_path):
     """files_total追加前に作られたDB(CREATE TABLE IF NOT EXISTSだけでは既存テーブルに
     新カラムが追加されないため)でも、開き直すだけでALTER TABLEにより追従できることを確認する。"""
