@@ -5,17 +5,18 @@ from __future__ import annotations
 
 import json
 import subprocess
-import sys
 from pathlib import Path
+
+from imgdb_gui.pyexec import python_env, python_executable
 
 CREATE_NO_WINDOW = 0x08000000
 
 
 def run_cli_json(args: list[str], config_path: Path) -> tuple[int, dict | None, str]:
     """戻り値: (終了コード, JSON(あれば), 標準エラー出力)。"""
-    command = [sys.executable, "-m", "imgdb.cli", "--config", str(config_path), *args]
+    command = [python_executable(), "-m", "imgdb.cli", "--config", str(config_path), *args]
     proc = subprocess.run(
-        command, capture_output=True, text=True, creationflags=CREATE_NO_WINDOW
+        command, capture_output=True, text=True, creationflags=CREATE_NO_WINDOW, env=python_env()
     )
     data = None
     if proc.stdout.strip():

@@ -1,9 +1,9 @@
-# 外付けHDD画像管理・類似検索システム GUIラッパー設計書(Rev.5)
+# 外付けHDD画像管理・類似検索システム GUIラッパー設計書(Rev.6)
 
 imgdb CLIをラップするデスクトップGUIアプリケーションの設計書です。
 
 > [!NOTE]
-> 本書は[基本設計書](./ImageDB_BasicDesign.md)(Rev.2)・[詳細設計書](./ImageDB_DetailedDesign.md)(Rev.10)・[CLI取扱説明書](./ImageDB_CLI_Manual.md)(Rev.7)で確定した仕様を前提にした設計です。imgdb CLI本体(Phase1)・本GUI(imgdb_gui)ともに実装済みで、試運転できる段階にあります。
+> 本書は[基本設計書](./ImageDB_BasicDesign.md)(Rev.2)・[詳細設計書](./ImageDB_DetailedDesign.md)(Rev.11)・[CLI取扱説明書](./ImageDB_CLI_Manual.md)(Rev.7)で確定した仕様を前提にした設計です。imgdb CLI本体(Phase1)・本GUI(imgdb_gui)ともに実装済みで、試運転できる段階にあります。
 >
 > 本書の初版執筆時、GUI対応のためにCLI側に小さな拡張(12章)が必要であることが判明し、**詳細設計書Rev.5で解決済み**です(`--format json`の対象拡大、`imgdb config validate`コマンドの追加)。12章は対応状況を示す記録として残しています。
 >
@@ -14,6 +14,8 @@ imgdb CLIをラップするデスクトップGUIアプリケーションの設�
 > **Rev.4での変更**: 試運転時の実際の操作感を踏まえ、サイドバー下部に明示的な「終了」ボタンを追加しました(5章・7章)。ウィンドウ右上のXと全く同じ確認フロー(実行中ジョブがあれば7章の確認ダイアログを経る)を通るため、安全性に関する既存設計への影響はありません。
 >
 > **Rev.5での変更**: Phase1実装(imgdb_gui)に着手した結果、「サブプロセスへ中断信号を送る」(5.3章・9.2章)を実現する具体的な手段がWindowsでは自明でないことが判明しました。コンソールを持たないサブプロセス(3章、`CREATE_NO_WINDOW`)には通常の`Ctrl+C`を外部から送る標準的な方法が無いため、`CREATE_NEW_PROCESS_GROUP`で起動したうえで`CTRL_BREAK_EVENT`を送る方式に確定しました(詳細設計書Rev.9・9章)。CLI側が`SIGBREAK`を`Ctrl+C`と同じ経路に割り当てているため、本書が既に記述していた「CLIのCtrl+Cと同義」という振る舞い自体に変更はありません。
+>
+> **Rev.6での変更**: 試運転で「中断」ボタンを押してもスキャンが全く止まらないという報告を受けて調査したところ、Rev.5で確定した`CTRL_BREAK_EVENT`方式は、Python 3.12のWindows版venv特有の中継プロセス(venvlauncher)が間に挟まることで、実際にSIGBREAKハンドラを持つプロセスまで信号が届いていなかったことが判明しました(詳細設計書Rev.11)。`imgdb_gui/jobs.py`・`imgdb_gui/cli_bridge.py`がサブプロセスを起動する際の実体Pythonの解決方法を修正し(`imgdb_gui/pyexec.py`新設)、中継プロセスを挟まない直接起動に変更しました。3章の「subprocess起動」・9.2章の中断手段そのものの設計(CREATE_NEW_PROCESS_GROUP+CTRL_BREAK_EVENT)自体に変更はなく、起動時に使うPythonインタプリタの解決方法だけが変わります。
 
 ---
 

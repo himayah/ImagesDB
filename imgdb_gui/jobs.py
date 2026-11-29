@@ -13,11 +13,12 @@ from __future__ import annotations
 import ctypes
 import datetime as dt
 import subprocess
-import sys
 import threading
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
+
+from imgdb_gui.pyexec import python_env, python_executable
 
 CREATE_NEW_PROCESS_GROUP = 0x00000200
 CREATE_NO_WINDOW = 0x08000000
@@ -87,7 +88,7 @@ class JobManager:
         self._lock = threading.Lock()
 
     def start(self, imgdb_args: list[str], config_path: Path) -> str:
-        command = [sys.executable, "-m", "imgdb.cli", "--config", str(config_path), *imgdb_args]
+        command = [python_executable(), "-m", "imgdb.cli", "--config", str(config_path), *imgdb_args]
         job_id = uuid.uuid4().hex[:12]
         proc = subprocess.Popen(
             command,
@@ -95,6 +96,7 @@ class JobManager:
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
             text=True,
+            env=python_env(),
         )
         job_handle = _create_job_object()
         # 【実装上の注意】CREATE_SUSPENDED+AssignProcessToJobObject+ResumeThreadによる

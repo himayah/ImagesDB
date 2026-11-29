@@ -245,10 +245,14 @@ views.scan = async (el) => {
     }
   };
 
-  document.getElementById("scan-cancel").onclick = () => {
+  document.getElementById("scan-cancel").onclick = async () => {
     if (!currentJobId) return;
-    api.post(`/api/jobs/${currentJobId}/cancel`, {});
-    toast("中断信号を送りました。安全に停止します(次回は差分から再開できます)");
+    try {
+      await api.post(`/api/jobs/${currentJobId}/cancel`, {});
+      toast("中断信号を送りました。安全に停止します(次回は差分から再開できます)");
+    } catch (e) {
+      toast("中断信号の送信に失敗しました: " + (e.detail || e), "error");
+    }
   };
 
   async function pollScan() {
@@ -553,8 +557,12 @@ views.settings = async (el) => {
       showModal("中断すると次回は最初からコピーをやり直すことになります。中断しますか?", {
         confirmLabel: "中断する",
         onConfirm: async () => {
-          await api.post(`/api/config/relocate-ssd/${jobId}/cancel`, {});
-          toast("中断しました(移行元データは無事です)", "warn");
+          try {
+            await api.post(`/api/config/relocate-ssd/${jobId}/cancel`, {});
+            toast("中断信号を送りました(移行元データは無事です)", "warn");
+          } catch (e) {
+            toast("中断信号の送信に失敗しました: " + (e.detail || e), "error");
+          }
         },
       });
     };
