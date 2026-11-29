@@ -177,6 +177,11 @@ def load_config(path: Path) -> AppConfig:
 
     thumb_raw = raw.get("thumbnail", {})
     thumbnail = ThumbnailConfig(**{**ThumbnailConfig().__dict__, **thumb_raw})
+    if thumbnail.format.lower() != "jpeg":
+        # imgdb_gui/server.pyの/api/thumbnail/{content_hash}はmedia_type="image/jpeg"を
+        # 固定で返すため、他の形式(png等)に変更すると実際のバイト列と不整合になる
+        # (コードレビューで発覚)。将来他形式に対応する場合はそちら側も直す必要がある
+        raise ConfigError(f"thumbnail.format は現在 'jpeg' のみ対応しています: {thumbnail.format}")
 
     vi_raw = dict(raw.get("vector_index", {}))
     thresholds_raw = vi_raw.pop("thresholds", {})

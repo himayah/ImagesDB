@@ -30,7 +30,10 @@ def _vacuum_into_atomic(src_db: Path, dest_final: Path) -> None:
         os.remove(tmp_path)
     conn = sqlite3.connect(str(src_db))
     try:
-        conn.execute(f"VACUUM INTO '{tmp_path.as_posix()}'")
+        # f-stringでパスをSQLリテラルに埋め込むと、パスにシングルクオートが含まれる
+        # (例: "O'Brien"のようなフォルダ名)だけでSQL構文エラーになる(コードレビューで
+        # 発覚・実機で再現確認済み)。バインドパラメータを使えばこの問題が無い
+        conn.execute("VACUUM INTO ?", (str(tmp_path),))
     finally:
         conn.close()
     os.replace(tmp_path, dest_final)

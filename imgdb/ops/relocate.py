@@ -41,6 +41,13 @@ def _dir_size(path: Path) -> int:
 
 
 def _validate_dest(cfg: AppConfig, dest: Path) -> None:
+    # 移行先が移行元(ssd_root)そのものだった場合、models/・logs/が常に存在するため
+    # 下の「空でない」チェックには最終的に引っかかるが、エラーメッセージが「空の
+    # フォルダを指定してください」では誤解を招く(移行先と移行元が同じこと自体が
+    # 問題だと伝わらない、コードレビューで発覚)。先に明示的にチェックして分かりやすい
+    # メッセージを出す
+    if dest.resolve() == cfg.ssd_root.resolve():
+        raise RelocationError("移行先が現在のDB保存先と同じです。別のフォルダを指定してください。")
     dest.mkdir(parents=True, exist_ok=True)
     existing = {p.name for p in dest.iterdir()}
     allowed = {MARKER_IN_PROGRESS, MARKER_VERIFIED, PROGRESS_FILE, *_DATA_SUBDIRS}
