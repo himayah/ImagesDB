@@ -297,17 +297,26 @@ class MetadataDB:
                 "UPDATE files SET status = ?, updated_at = ? WHERE file_id = ?", (status, _now(), file_id)
             )
 
-    def sweep_missing(self, drive_id: int, seen_rel_paths: set[str]) -> int:
-        """今回のスキャンで検出されなかったactive行をmissingへ。件数を返す。
-        rel_path基準で判定する(新規行はこの呼び出し時点で既にINSERT済みのため
-        file_id基準でも理論上は可能だが、非同期パイプラインでは「今回歩いたファイル」を
-        rel_pathとして同期的に記録する方が確実なため、こちらに統一する)。"""
+    def sweep_missing(self, drive_id: int, root: Path) -> int:
+        """activeな行のうち、ディスク上にもう存在しないものをmissingへ遷移させる。
+        件数を返す。
+
+        【Rev.15で変更】以前はスキャン中に歩いた全rel_pathをPythonのset[str]として
+        メモリ上に蓄積し、ここでそれとの集合差分を取っていた。160万件規模では
+        そのsetだけで数百MBに達し、スキャン実行中ずっと保持され続ける
+        (コードレビューで発覚)。ここでは代わりに、以前activeだった各行について
+        ディスク上の実在を直接確認する。これは「今回のwalkで見つからなかった」という
+        間接的な判定より、「missing」が本来意味する「HDD上から無くなった」という
+        ことを直接確認する分、意味的にもより正確(例: 拡張子フィルタの変更等で
+        walk対象から外れただけのファイルを誤ってmissingにしない)。
+        メモリは使わない代わりに、以前activeだった件数分のファイル存在確認
+        (os.stat相当)をこの呼び出し内でまとめて行う。"""
         rows = self.conn.execute(
             "SELECT file_id, rel_path FROM files WHERE drive_id = ? AND status = 'active'", (drive_id,)
         ).fetchall()
         count = 0
         for r in rows:
-            if r["rel_path"] not in seen_rel_paths:
+            if not (root / r["rel_path"]).exists():
                 self.set_status(r["file_id"], "missing")
                 count += 1
         return count

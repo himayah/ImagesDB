@@ -34,7 +34,9 @@ class HNSWBackend:
         all_ids = faiss.vector_to_array(self._index.id_map).astype("int64")
         for start in range(0, len(all_ids), batch_size):
             batch_ids = all_ids[start:start + batch_size]
-            vectors = np.vstack([self._index.reconstruct(int(i)) for i in batch_ids])
+            # reconstruct()をid1件ごとにPythonループで呼ぶ代わりに、faissが提供する
+            # バッチ版reconstruct_batch()でまとめて行う(コードレビューで発覚)
+            vectors = self._index.reconstruct_batch(batch_ids)
             yield batch_ids, vectors
 
     def save(self, path: Path) -> None:

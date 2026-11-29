@@ -82,7 +82,15 @@ class Writer:
     def maybe_checkpoint(self, force: bool = False) -> None:
         ckpt = self.cfg.vector_index.checkpoint
         elapsed = time.monotonic() - self._last_checkpoint
-        if not force and self._vectors_since_checkpoint < ckpt.every_n_vectors and elapsed < ckpt.every_seconds:
+        # checkpointは毎回インデックス全体を書き直すため、間隔を常にevery_n_vectors
+        # 固定のまま増やし続けると、インデックスが大きくなるほど累積の書込み量が
+        # O(件数^2)で増大する(コードレビューで発覚。160万件規模では数百GBに達する
+        # 計算になり、スキャンが現実的な時間で終わらなくなりうる=ロバスト性に反する)。
+        # インデックスが大きくなるにつれて、次のcheckpointまでの間隔を現在件数の
+        # growth_ratio倍まで広げ、累積コストをO(件数)に抑える。下限はevery_n_vectors
+        # のまま(小規模なうちはクラッシュ時の再処理範囲を狭く保つ、こちらもロバスト性)。
+        threshold = max(ckpt.every_n_vectors, int(self.index.count * ckpt.growth_ratio))
+        if not force and self._vectors_since_checkpoint < threshold and elapsed < ckpt.every_seconds:
             return
         if self._vectors_since_checkpoint == 0 and not force:
             return

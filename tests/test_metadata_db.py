@@ -68,14 +68,31 @@ def test_promote_canonical_reassigns_duplicates(db, tmp_path):
 
 
 def test_sweep_missing(db, tmp_path):
+    """a.jpgは実際にディスク上に作る(make_statが作成する)が、b.jpgはDBにだけ
+    行を作り、ディスク上には存在させない。sweep_missingは実在確認に基づくため、
+    a.jpgはactiveのまま、b.jpgだけがmissingになるはず(詳細設計書Rev.15)。"""
     drive_id = db.register_drive("{g}", "D", 1)
     stat = make_stat(tmp_path)
     fid1 = db.insert_file(drive_id, "a.jpg", stat, "blake3:1", None)
     fid2 = db.insert_file(drive_id, "b.jpg", stat, "blake3:2", None)
-    count = db.sweep_missing(drive_id, seen_rel_paths={"a.jpg"})
+    count = db.sweep_missing(drive_id, root=tmp_path)
     assert count == 1
     assert db.get_file(fid2).status == "missing"
     assert db.get_file(fid1).status == "active"
+
+
+def test_sweep_missing_does_not_require_an_in_memory_path_set(db, tmp_path):
+    """sweep_missingはアクセス可能なファイルを直接確認するため、極めて多数の
+    rel_pathをあらかじめPythonのset等に蓄積しておく必要が無いことの確認
+    (コードレビューで見つかった、スキャン中の大きなメモリ使用量への対処)。"""
+    drive_id = db.register_drive("{g}", "D", 1)
+    stat = make_stat(tmp_path, "present.jpg")
+    fid_present = db.insert_file(drive_id, "present.jpg", stat, "blake3:present", None)
+    fid_absent = db.insert_file(drive_id, "absent.jpg", stat, "blake3:absent", None)
+    count = db.sweep_missing(drive_id, root=tmp_path)
+    assert count == 1
+    assert db.get_file(fid_present).status == "active"
+    assert db.get_file(fid_absent).status == "missing"
 
 
 def test_scan_session_lifecycle(db):

@@ -51,6 +51,12 @@ class VectorIndexThresholds:
 class VectorIndexCheckpoint:
     every_n_vectors: int = 5000
     every_seconds: int = 300
+    # checkpointは毎回インデックス全体を書き直すため、件数を常にevery_n_vectors固定
+    # のまま増やし続けると、インデックスが大きくなるほど累積の書込み量がO(件数^2)で
+    # 増大する(コードレビューで発覚、160万件規模では数百GBに達する計算)。
+    # インデックスが大きくなるにつれて、次のcheckpointまでの間隔を現在件数の
+    # growth_ratio倍まで広げることでO(件数)に抑える(下限はevery_n_vectorsのまま)。
+    growth_ratio: float = 0.02
 
 
 @dataclass
@@ -195,6 +201,8 @@ def load_config(path: Path) -> AppConfig:
         raise ConfigError("vector_index.thresholds.flat_max_vectors は hnsw_max_vectors より小さい必要があります")
     if vector_index.migrate_chunk_size <= 0:
         raise ConfigError("vector_index.migrate_chunk_size は正の整数である必要があります")
+    if not (0 < checkpoint.growth_ratio <= 1):
+        raise ConfigError("vector_index.checkpoint.growth_ratio は0より大きく1以下である必要があります")
 
     hashing = HashingConfig(**{**HashingConfig().__dict__, **raw.get("hashing", {})})
 
@@ -280,6 +288,19 @@ def load_clip_model(cfg: ClipConfig):
         import logging
         logging.getLogger("imgdb.config").warning(
             "model.clip.device='cpu' が指定されています。GPUを使わないため処理が著しく遅くなります。"
+        )
+
+    # model.clip.name/pretrainedの妥当性チェックはload_config()では行わない
+    # (open_clip/torchのimportはそもそもCLIPを使わないコマンド(drives list等)
+    # まで遅くしてしまうため、この遅延チェック方式は意図的な設計)。ここは既に
+    # open_clipをimportした直後であり、実際にモデルをロードする直前なので、
+    # 追加のimportコスト無しにtypoを明確なエラーへ変換できる。これをしないと、
+    # open_clip内部の分かりにくい例外のまま、scan/search実行中に初めて失敗する
+    # (コードレビューで発覚)
+    if (cfg.name, cfg.pretrained) not in open_clip.list_pretrained():
+        raise ConfigError(
+            f"model.clip.name/pretrained の組み合わせが無効です: {cfg.name!r}, {cfg.pretrained!r}。"
+            "open_clip.list_pretrained() に含まれる組み合わせを指定してください。"
         )
 
     model, _, preprocess = open_clip.create_model_and_transforms(cfg.name, pretrained=cfg.pretrained)

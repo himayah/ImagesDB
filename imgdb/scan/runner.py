@@ -40,14 +40,6 @@ class ScanResult:
         self.errors = 0
 
 
-def _detect_dim(model, device: str) -> int:
-    import torch
-
-    with torch.no_grad():
-        out = model.encode_image(torch.zeros(1, 3, 224, 224, device=device))
-    return out.shape[-1]
-
-
 def run_scan(cfg: AppConfig, drive_label: str | None, drive_id: int | None, full: bool, quiet: bool) -> int:
     """戻り値はCLI終了コード(0/3/4/5/6)。drive_label/drive_idのどちらか一方を指定する
     (GUIラッパー設計書Rev.7: GUIは表示名の変更に影響されないdrive_idを使う)。"""
@@ -87,12 +79,11 @@ def run_scan(cfg: AppConfig, drive_label: str | None, drive_id: int | None, full
 def _run_scan_locked(cfg: AppConfig, db: MetadataDB, drive_id: int, root: Path,
                       full: bool, quiet: bool) -> int:
     try:
-        model, preprocess, _tok = embedding.load_and_warmup(cfg.clip)
+        model, preprocess, _tok, dim = embedding.load_and_warmup(cfg.clip)
     except GpuNotAvailableError as e:
         print(str(e), file=sys.stderr)
         return 5
 
-    dim = _detect_dim(model, cfg.clip.device)
     # 現在アクティブなインデックス種別(flat/hnsw/ivf_pq)をそのまま使う。
     # index migrate後のscanが誤って別のflatインデックスを作ってしまわないようにするため。
     index, index_path = load_active_backend(cfg, db, dim)
@@ -194,11 +185,9 @@ def _run_scan_locked(cfg: AppConfig, db: MetadataDB, drive_id: int, root: Path,
     count_thread.start()
 
     last_progress = time.monotonic()
-    seen_rel_paths: set[str] = set()
     aborted = False
     try:
         for rel_path, stat in walk_drive(root):
-            seen_rel_paths.add(rel_path)
             existing = db.find_by_drive_and_path(drive_id, rel_path)
             diff = handle_diff(existing, stat, db)  # missing->active復帰もここで処理される
 
@@ -252,8 +241,17 @@ def _run_scan_locked(cfg: AppConfig, db: MetadataDB, drive_id: int, root: Path,
             raise writer_error[0]
 
         count_stop.set()
-        missing_count = db.sweep_missing(drive_id, seen_rel_paths)
+        missing_count = db.sweep_missing(drive_id, root)
         db.finish_scan_session(session_id, "completed")
+        if not quiet:
+            # missing_countを使わずに捨てるのは不自然なので、完了時の要約として
+            # 表示する(コードレビューで見つかった未使用変数の指摘を兼ねて解消)
+            print(
+                f"\n[scan] 完了: {result.files_seen}件処理(追加{result.files_added}"
+                f"/更新{result.files_updated}/スキップ{result.files_skipped}"
+                f"/見つからなくなった{missing_count}件)",
+                file=sys.stderr,
+            )
     except KeyboardInterrupt:
         aborted = True
         count_stop.set()

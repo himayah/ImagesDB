@@ -108,3 +108,76 @@ def test_delete_drive_does_not_affect_other_drives(dbs, tmp_path):
 
     assert db.get_drive_by_id(drive_b) is not None
     assert db.get_file(file_b) is not None
+
+
+def test_delete_drive_batches_across_multiple_chunks(dbs, tmp_path, monkeypatch):
+    """_DELETE_CHUNK_SIZEより多いファイルがあっても、複数チャンクに分けて正しく
+    全件削除され、ベクトル削除がチャンクごとにまとめて呼ばれることの確認
+    (詳細設計書Rev.15、コードレビューで見つかった1件ごとのコミット/削除の非効率対応)。"""
+    import imgdb.ops.maintenance as maintenance
+
+    monkeypatch.setattr(maintenance, "_DELETE_CHUNK_SIZE", 3)
+    db, thumb_db = dbs
+    drive_id = db.register_drive("{g}", "D", 1)
+
+    remove_calls = []
+
+    class _CountingBackend(FlatBackend):
+        def remove(self, ids):
+            remove_calls.append(list(ids))
+            super().remove(ids)
+
+    backend = _CountingBackend(dim=4)
+    file_ids = []
+    for i in range(7):  # _DELETE_CHUNK_SIZE=3 で 3+3+1 の3チャンクに分かれるはず
+        stat = make_stat(tmp_path, f"f{i}.jpg", content=str(i).encode())
+        fid = db.insert_file(drive_id, f"f{i}.jpg", stat, f"blake3:{i}", None)
+        backend.add(np.array([fid], dtype="int64"), np.array([[1.0, 0.0, 0.0, 0.0]], dtype="float32"))
+        file_ids.append(fid)
+
+    result = maintenance.delete_drive(db, thumb_db, backend, drive_id=drive_id, execute=True)
+
+    assert result["file_count"] == 7
+    assert db.get_drive_by_id(drive_id) is None
+    for fid in file_ids:
+        assert db.get_file(fid) is None
+    assert backend.count == 0
+    # 1件ずつではなく、チャンク単位(3件・3件・1件)でまとめて呼ばれているはず
+    assert [len(c) for c in remove_calls] == [3, 3, 1]
+
+
+def test_delete_drive_chunk_failure_rolls_back_that_chunk_only(dbs, tmp_path, monkeypatch):
+    """チャンクの途中で例外が起きた場合、そのチャンク分のDB変更はロールバックされ、
+    それより前に確定した(前のチャンクの)削除は保持されることの確認。"""
+    import imgdb.ops.maintenance as maintenance
+
+    monkeypatch.setattr(maintenance, "_DELETE_CHUNK_SIZE", 2)
+    db, thumb_db = dbs
+    drive_id = db.register_drive("{g}", "D", 1)
+    backend = FlatBackend(dim=4)
+
+    file_ids = []
+    for i in range(4):  # 2件ずつ2チャンクに分かれる
+        stat = make_stat(tmp_path, f"f{i}.jpg", content=str(i).encode())
+        fid = db.insert_file(drive_id, f"f{i}.jpg", stat, f"blake3:{i}", None)
+        backend.add(np.array([fid], dtype="int64"), np.array([[1.0, 0.0, 0.0, 0.0]], dtype="float32"))
+        file_ids.append(fid)
+
+    real_get_file = db.get_file
+
+    def _boom_on_third(file_id):
+        if file_id == file_ids[2]:  # 2番目のチャンクの最初のファイルで失敗させる
+            raise RuntimeError("simulated crash")
+        return real_get_file(file_id)
+
+    monkeypatch.setattr(db, "get_file", _boom_on_third)
+
+    with pytest.raises(RuntimeError, match="simulated crash"):
+        maintenance._delete_files_in_chunks(db, thumb_db, backend, file_ids=file_ids)
+
+    # 1チャンク目(最初の2件)は確定している
+    assert db.get_file(file_ids[0]).status == "deleted"
+    assert db.get_file(file_ids[1]).status == "deleted"
+    # 2チャンク目は丸ごとロールバックされ、手を付ける前の状態のまま
+    assert real_get_file(file_ids[2]).status == "active"
+    assert real_get_file(file_ids[3]).status == "active"

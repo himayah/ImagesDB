@@ -25,15 +25,26 @@ def load_and_warmup(cfg: ClipConfig):
     パイプライン起動前・HDD読込開始前に処理全体を中止できる)。呼び出し側(scan/runner.py)
     がパイプラインスレッドを起動する前に同期的に呼ぶことで、致命的なGPUエラーを
     早期検出する(詳細設計書8.1章・9章)。cfg.warmup_batches回のダミー推論で
-    ウォームアップする(基本設計書18章)。"""
+    ウォームアップする(基本設計書18章)。
+
+    戻り値にembedding次元数(dim)も含める(Rev.15)。以前は呼び出し側が
+    scan/runner.py:_detect_dim()で全く同じダミー入力に対してもう一度別の推論を
+    実行し、出力のshapeだけを読み取っていた(コードレビューで発覚した無駄な処理)。
+    ウォームアップの最後の出力から読み取るだけで済み、追加の推論は不要になる。"""
     import torch
 
     model, preprocess, tokenizer = load_clip_model(cfg)
     dummy = torch.zeros(1, 3, 224, 224, device=cfg.device)
+    dim = None
     with torch.no_grad():
         for _ in range(cfg.warmup_batches):
-            model.encode_image(dummy)
-    return model, preprocess, tokenizer
+            dim = model.encode_image(dummy).shape[-1]
+    if dim is None:
+        # warmup_batches=0が設定された場合のみ(通常は1以上)、次元を知るための
+        # 推論をこの時点で1回だけ行う
+        with torch.no_grad():
+            dim = model.encode_image(dummy).shape[-1]
+    return model, preprocess, tokenizer, int(dim)
 
 
 def embedding_worker(q_in: "queue.Queue[PipelineItem | object]",

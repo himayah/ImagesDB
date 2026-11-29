@@ -50,7 +50,10 @@ class IVFPQBackend:
         all_ids = self._all_ids()
         for start in range(0, len(all_ids), batch_size):
             batch_ids = all_ids[start:start + batch_size]
-            vectors = np.vstack([self._index.reconstruct(int(i)) for i in batch_ids])
+            # reconstruct()をid1件ごとにPythonループで呼ぶ代わりに、faissが提供する
+            # バッチ版reconstruct_batch()でまとめて行う(コードレビューで発覚。
+            # DirectMap.Hashtable設定済みのIVF-PQでも正しく動くことを実機で確認済み)
+            vectors = self._index.reconstruct_batch(batch_ids)
             yield batch_ids, vectors
 
     def save(self, path: Path) -> None:

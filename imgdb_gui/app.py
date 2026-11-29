@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import socket
+import sys
 import threading
 from pathlib import Path
 
@@ -49,6 +50,19 @@ def main() -> None:
         if server.started:
             break
         time.sleep(0.05)
+
+    if not server.started:
+        # ポート選択からuvicornの実際のbindまでの間に他プロセスへ奪われた場合など、
+        # 起動に失敗してもこれまでは何も確認せずwebviewウィンドウを開いてしまい、
+        # 真っ白な(サーバーに繋がらない)ウィンドウだけが表示されていた
+        # (コードレビューで発覚)。ここで明確に失敗を伝えて終了する。
+        print(
+            f"[imgdb-gui] ローカルサーバーの起動に失敗しました(port={port})。"
+            "他のアプリがそのポートを使っている可能性があります。",
+            file=sys.stderr,
+        )
+        input("[imgdb-gui] Press Enter to exit...")
+        return
 
     import webview
 
