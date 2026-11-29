@@ -1,9 +1,9 @@
-# imgdb CLI 取扱説明書(Rev.12)
+# imgdb CLI 取扱説明書(Rev.13)
 
 外付けHDD画像管理・類似検索システム「imgdb」の、CLI(コマンドラインツール)としての取扱説明書です。
 
 > [!NOTE]
-> 本書は[基本設計書](./ImageDB_BasicDesign.md)(Rev.3)・[詳細設計書](./ImageDB_DetailedDesign.md)(Rev.19)で確定した仕様に基づいて作成したマニュアルです。Phase1実装(imgdb本体)は完了しています。実際の挙動(エラーメッセージの文言、出力フォーマットの細部など)に差異が見つかった場合は本書を実機に合わせて更新してください。過去の改訂内容・経緯は巻末の「変更履歴」を参照してください。
+> 本書は[基本設計書](./ImageDB_BasicDesign.md)(Rev.4)・[詳細設計書](./ImageDB_DetailedDesign.md)(Rev.20)で確定した仕様に基づいて作成したマニュアルです。Phase1実装(imgdb本体)は完了しています。実際の挙動(エラーメッセージの文言、出力フォーマットの細部など)に差異が見つかった場合は本書を実機に合わせて更新してください。過去の改訂内容・経緯は巻末の「変更履歴」を参照してください。
 
 ---
 
@@ -221,7 +221,7 @@ imgdb [--config <path>] [--verbose] <サブコマンド> [サブコマンド固�
 |---|---|
 | `--config <path>` | 使用するconfig.yamlの場所を明示する。省略時は環境変数`IMGDB_CONFIG`、さらに省略時はカレントディレクトリの`.\config.yaml`を探す |
 | `--verbose` | ログ出力をDEBUGレベルにする(通常は何も付けなくてよい。詳細設計書9章) |
-| `--quiet` | `scan`等の進捗1行表示を抑制する(ログファイルへの記録は抑制されない。5.2章・詳細設計書10.2章) |
+| `--quiet` | `scan`の進捗1行表示を抑制する(ログファイルへの記録は抑制されない。`scan`のみが対象で、`config relocate-ssd`・`index migrate`・`backup run`の進捗表示は`--quiet`では抑制できない。5.2章・詳細設計書10.2章) |
 | `--version` | imgdbのバージョンを表示して終了する |
 | `--help` | コマンド一覧・使い方を表示して終了する |
 
@@ -306,7 +306,8 @@ imgdb scan --drive-id 1
 
 ```powershell
 # テキストで類似画像を検索(「〜に似た画像」ではなく「〜の内容の画像」を探す)
-imgdb search text "beach" --top-k 30 --after 2018-01-01
+# --after(撮影日の下限)・--camera(カメラ名)で絞り込める(どちらも省略可)
+imgdb search text "beach" --top-k 30 --after 2018-01-01 --camera "Canon"
 
 # 手元の画像ファイルに似た画像を検索
 imgdb search image .\query.jpg --top-k 30
@@ -342,6 +343,9 @@ imgdb maintenance check-consistency
 # 90日以上見つからないファイルの一覧を見る(読み取り専用、何も変更しない)
 imgdb maintenance review-missing
 
+# 保持日数を一時的に変える場合(config.yamlのlifecycle.missing_retention_daysを上書きする)
+imgdb maintenance review-missing --retention-days 30
+
 # 一覧を確認した上で、実際にdeleted状態にする(--yesを付けない限り何も変更されない)
 imgdb maintenance confirm-delete --all-reviewed --yes
 
@@ -360,7 +364,8 @@ imgdb backup run --dest F:\ImageDB_Backup --tier 1
 ```
 
 - `--tier 1`(既定): metadata.dbとベクトルインデックスのみ(必須、週1回目安)
-- `--tier 2`または`--tier all`: サムネイルDBも含める(任意)
+- `--tier 2`または`--tier all`: サムネイルDBも含める(任意)。**実装上`--tier`は`1`/`2`以外の値(誤字等)を全て`all`として扱う**(エラーにはならない)。意図せずサムネイルDBまでバックアップしてしまわないよう、`--tier`は`1`・`2`・`all`のいずれかを正確に指定すること
+- `--dest`を省略した場合、config.yamlの`backup.dest`が設定されていればそれが使われる。`--dest`省略かつ`backup.dest`も未設定の場合は「`--dest` が未指定で、config.yamlのbackup.destも設定されていません」というエラーで終了コード2になる
 - スキャン実行中でもバックアップを実行してよい(SQLiteの`VACUUM INTO`機構により安全、詳細設計書8.7章)
 - Windowsのタスクスケジューラに同じコマンドを登録すれば自動化できる(対話確認が無いため無人実行可能)
 - **同じ`--dest`に対して何度実行しても(前回が正常終了していても、中断・クラッシュで終わっていても)問題なく成功する**(詳細設計書8.7章)。内部的には一時ファイルへコピーしてから正式名へ置き換える方式のため、前回分の後始末を手動で行う必要は無い。置き換えが完了するまで前回の正常なバックアップは変更されないため、今回の実行が失敗しても前回分が失われることはない
@@ -439,12 +444,13 @@ imgdb licenses --format json
 |---|---|---|
 | config.yamlの内容に不備がある(パスが存在しない、モデル名が無効、しきい値の大小関係が逆、`thumbnail.format`が`jpeg`以外、`growth_ratio`が範囲外、等) | `ConfigError` / 終了コード2 | エラーメッセージに示された項目をconfig.yamlで修正し再実行する |
 | `scan`で指定した`--drive`/`--drive-id`が登録されていない | 終了コード2 | `drives list`で正しいラベル/drive_idを確認するか、`drives register`で登録する |
-| 登録済みのドライブ/フォルダが接続されていない(volume_guidが解決できない) | `DriveNotFoundError` / 終了コード4(scan時) | 対象の外付けHDDが接続されているか確認する。別のPCで初期化し直した等でvolume_guidが変わった場合は`drives register`を再実行する |
+| 登録済みのドライブ/フォルダが接続されていない(volume_guidが解決できない) | 終了コード4(scan時。内部的には`DriveNotFoundError`という例外クラスが定義されているが、実際にはraiseされず、この状況を検出した時点で直接終了コード4を返す) | 対象の外付けHDDが接続されているか確認する。別のPCで初期化し直した等でvolume_guidが変わった場合は`drives register`を再実行する |
 | 一部のファイルが壊れている/読み込めない | `CorruptImageError`(1ファイル単位、全体は継続) / scan全体としては終了コード3 | ログファイルでどのファイルがスキップされたか確認する。処理自体は止まらない |
 | インデックス移行(`index migrate`)が検証に失敗した、または中断された | `IndexMigrationError` / 終了コード1 | **古いインデックスは移行前のまま保持されるためデータは失われない**。ログを確認し、再度`index migrate`を実行する(**再開ではなく最初からやり直しになるが、数分程度で済む**) |
 | `maintenance check-consistency`で孤立レコードが見つかった | `ConsistencyError` / 終了コード3 | 自動修復はされない。内容を確認し、不要なら`maintenance gc-thumbnails`で削除する |
 | SSD/HDDの空き容量が不足している | (OSのI/Oエラー、終了コード1) | 空き容量を確保してから再実行する。スキャンは途中から再開可能 |
 | GPUが認識されない/CUDAが使えない状態で`scan`や`search text/image/similar`を実行した | `GpuNotAvailableError` / 終了コード5(詳細設計書9章) | `python -c "import torch; print(torch.cuda.is_available())"`で`False`なら2.5節の手順をやり直す。GPUを使わずそのまま(低速で)動かしたい場合は、config.yamlの`model.clip.device`を`"cuda"`から`"cpu"`に変更する(その場合はエラーにならず、警告ログのみで続行される) |
+| `backup run`で`--dest`を省略し、config.yamlの`backup.dest`も設定されていない | 終了コード2 | `--dest`を指定するか、config.yamlに`backup.dest`を設定する |
 | `confirm-delete`で`--file-id`も`--all-reviewed`も指定しなかった | 終了コード2 | いずれか一方を指定して再実行する |
 | `confirm-delete`で対象(dry-run・実行とも)が0件だった | 終了コード1 | 条件を見直す(`--all-reviewed`の場合は`review-missing`で対象の有無を確認する) |
 | `drives rename`で指定した`--drive-id`が登録されていない、または新しいラベルが別のdrive_idで既に使われている | 終了コード2 | `drives list`で正しいdrive_idを確認する。ラベル重複の場合は別の表示名を指定する |
@@ -509,3 +515,4 @@ imgdb licenses --format json
 - **Rev.10**: `search image`で存在しない/読み込めないパスを指定した際に未処理のトレースバックが表示される欠陥を修正し(「画像を読み込めません: ...」・終了コード2)、該当件数0件とエラーの違いを明記した。
 - **Rev.11**: 本書全体を再点検し、各リビジョンの経緯説明を本文から本章(変更履歴)へ集約し、本文を現行仕様のみの記述に整理した。あわせて実機・ソースコードとの照合により以下を補った: `search meta`コマンドの使用例が無かったため追加、既定のCLIPモデルは英語中心の語彙のため日本語キーワードでの`search text`は的外れな結果になる(モデルの制約であり不具合ではない)という利用上の注意を追加、`scan`がCtrl+Cで中断した場合の終了コード(1)・`confirm-delete`で対象0件の場合の終了コード(1)・`scan`で指定した`--drive`/`--drive-id`が未登録の場合の終了コード(2、接続されているが登録が無い場合の既存の「終了コード4」とは別のケース)を7章・8.5章に追記、config.yamlの例に`vector_index.checkpoint`(`growth_ratio`含む)を追加。
 - **Rev.12**: 「使用している外部ツールの名前・版数・ライセンス種別を列挙するオプションが欲しい」という要望を受け、`imgdb licenses`(5.10章)を追加した。一覧はソースコード中に決め打ちで持たず、実行時に`importlib.metadata`経由でインストール済みパッケージから都度取得する(詳細設計書Rev.19)。
+- **Rev.13**: 実機・ソースコードとの再照合により以下を補った: `--quiet`が実際には`scan`のみに効く(`config relocate-ssd`・`index migrate`・`backup run`の進捗表示は抑制されない)ことを明記、`maintenance review-missing --retention-days`を追加記載、`search text`でも`--camera`が使える例を追加、`backup run --dest`省略時にconfig.yamlの`backup.dest`へフォールバックする挙動と両方未設定時のエラー(終了コード2)を追記、`--tier`が`1`/`2`以外の値を無条件に`all`として扱う(値検証をしていない)実際の挙動を明記、7章の`DriveNotFoundError`が実際にはraiseされる例外ではなく戻り値による終了コード4の制御であることを明記。

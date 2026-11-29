@@ -1,4 +1,4 @@
-# 外付けHDD画像管理・類似検索システム 基本設計書(Rev.3)
+# 外付けHDD画像管理・類似検索システム 基本設計書(Rev.4)
 
 サムネイルキャッシュ + 特徴量DBによる類似画像検索システムの基本設計書。実機検証(ウォーキングスケルトン)の結果に基づく。過去の検討経緯・各決定の背景は巻末の「変更履歴」を参照。
 
@@ -69,7 +69,8 @@ imgdb/
 ├─ db/
 │   ├─ metadata.py    # drives/files/scan_sessions/vector_index_state CRUD
 │   ├─ thumbnails.py  # thumbnails.db CRUD(別ファイル)
-│   └─ schema.sql
+│   ├─ schema_metadata.sql    # metadata.dbのDDL
+│   └─ schema_thumbnails.sql  # thumbnails.dbのDDL(metadata.dbとはファイル単位で分離)
 ├─ scan/
 │   ├─ walker.py      # 走査、volume_guid解決(ドライブレター変動対策)
 │   ├─ diff.py        # size/mtime差分判定、content_hash再確認
@@ -88,7 +89,8 @@ imgdb/
 │   ├─ maintenance.py  # review_missing / confirm_delete / delete_drive(対話プロンプト無し、dry-run既定)
 │   ├─ backup.py       # run_backup(SQLite VACUUM INTOによるオンラインバックアップ)
 │   ├─ lock.py         # OSレベルの排他ロックによる多重起動防止(詳細設計書8.7章)
-│   └─ relocate.py     # ssd_root移行(詳細設計書8.7章)
+│   ├─ relocate.py     # ssd_root移行(詳細設計書8.7章)
+│   └─ licenses.py     # 使用パッケージの名前・版数・ライセンス種別を列挙(詳細設計書8.7章)
 └─ ui/
     └─ html_export.py  # 検索結果サムネ一覧をHTML出力
 ```
@@ -549,3 +551,4 @@ open_clip_torch等を素のpip installで追加する過程で、依存解決に
 - **Rev.1**: 初版。1000万枚規模の複雑性(複数ドライブ管理・ANN・WAL復旧等)を最初から全て実装する前提で書かれ、ベクトル検索のメモリ見積もりは「5000万枚前後で移行」としていた。
 - **Rev.2**: ベテランPM視点での第三者レビューを受け、(a)ベクトル検索方式のメモリ見積もりと移行方針の内部矛盾、(b)SSD故障時のバックアップ方針の欠落、(c)ライブラリ構成の実機結合動作が未検証、(d)実装工数・段階的デリバリー計画の欠落、(e)検索品質の受け入れ基準の欠落、の5点を指摘された。実機でのウォーキングスケルトン検証(18章)を行い、(a)はHNSWメモリ実測(約2,460バイト/件)によりRev.1の「5000万枚で移行」が実測と矛盾することを確認してHNSW上限を500万枚に訂正(13章)、(b)は2段階バックアップ方針を新設(14章)、(c)はtorch/torchvisionが無警告でCPU版に差し替わる罠を発見して対策を明記、(d)はWBS(17章)を追加、(e)は目視評価による受け入れ基準(15章)を追加して、全指摘を解消した。また、1000万枚規模を最初から一括実装する計画をMVPからの段階的デリバリー(16章)に改めた。
 - **Rev.3**: 詳細設計(Rev.17時点)で確定・実装された内容に合わせて本文を更新した。`drives`テーブルのフォルダ単位登録(subpath)・`drives rename`/`delete`、チェックポイント間隔の`growth_ratio`、`ops/lock.py`・`ops/relocate.py`の追加、既定CLIPモデルが日本語テキスト検索に適さない既知の制約、フルサイズ画像を開く際のHDD未接続ガイダンス実装済みであることを反映した。あわせて、本文に残っていた各リビジョンの経緯説明(Context章、DDL・設定例のRev.X注記等)を本章(変更履歴)へ集約し、本文は現行仕様のみの記述に整理した。他ドキュメントとの相互参照の版数も更新した。
+- **Rev.4**: 実装との再照合により、5章のモジュール構成(案)を実装に合わせて修正した: `db/schema.sql`(単一ファイル)を実際の`schema_metadata.sql`/`schema_thumbnails.sql`(2ファイル分離)に訂正し、記載が漏れていた`ops/licenses.py`(`imgdb licenses`、詳細設計書8.7章)を追加した。

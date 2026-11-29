@@ -1,4 +1,4 @@
-# 外付けHDD画像管理・類似検索システム 詳細設計書(Rev.19)
+# 外付けHDD画像管理・類似検索システム 詳細設計書(Rev.20)
 
 基本設計書([ImageDB_BasicDesign.md](./ImageDB_BasicDesign.md) Rev.2)で確定した仕様に基づく詳細設計書。Phase1(imgdbパッケージ、CLI本体)・imgdb_gui(GUIラッパー)ともに実装済みで、試運転可能な段階にある。過去の検討経緯・各決定の背景は巻末の「変更履歴」を参照。
 
@@ -88,10 +88,12 @@ CREATE TABLE drives (
     drive_id         INTEGER PRIMARY KEY AUTOINCREMENT,
     volume_guid      TEXT NOT NULL,
     subpath          TEXT NOT NULL DEFAULT '',  -- ''=ドライブ全体、それ以外はルートからの相対パス('/'正規化)
-    label            TEXT NOT NULL,             -- 表示名。内部参照には使わない(drive_idを使う)
+    volume_serial    TEXT,                      -- ボリュームシリアル番号(補助的な識別情報)
+    label            TEXT,                      -- 表示名。内部参照には使わない(drive_idを使う)
     capacity_bytes   INTEGER,
     first_seen_at    TEXT NOT NULL,
-    last_seen_at     TEXT NOT NULL,
+    last_seen_at     TEXT,
+    notes            TEXT,
     UNIQUE(volume_guid, subpath)
 );
 
@@ -333,8 +335,8 @@ class LifecycleConfig:
 
 @dataclass
 class VectorIndexCheckpointConfig:
-    every_n_vectors: int = 1000   # チェックポイント(索引の永続化)を行う件数の下限
-    every_seconds: float = 60.0   # 時間ベースのチェックポイント契機
+    every_n_vectors: int = 5000   # チェックポイント(索引の永続化)を行う件数の下限
+    every_seconds: float = 300.0  # 時間ベースのチェックポイント契機
     growth_ratio: float = 0.02    # 現在のベクトル数に対する比率で閾値を決める(下記参照)
 
 @dataclass
@@ -346,7 +348,8 @@ class AppConfig:
     pipeline: PipelineConfig  # reader_threads, feature_backend, feature_workers, queue_sizes
     hashing: HashingConfig    # content_hash_algo='blake3', phash_hash_size
     lifecycle: LifecycleConfig
-    drives: list[DriveConfig] # label, volume_guid, root_hint
+    # 登録済みドライブはconfig.yamlでは持たず、metadata.dbのdrivesテーブルで管理する
+    # (基本設計書10章)。AppConfigにdrivesフィールドは存在しない。
 ```
 
 **チェックポイント頻度(`vector_index.checkpoint`)**: インデックスへの書込みを永続化する間隔は、`every_n_vectors`件を固定の閾値として使うのではなく、`max(every_n_vectors, 現在のベクトル数 × growth_ratio)`を閾値とする。インデックスが成長するにつれて永続化1回あたりの書込み量(索引全体の再シリアライズ)も大きくなるため、固定の件数間隔のままだと累積の書込みI/O量がインデックス規模の2乗で増大する。閾値を現在件数に比例させることで、累積I/O量をインデックス規模に対して線形に抑える。小規模なインデックスでは`every_n_vectors`が下限として働き、クラッシュ時の再処理(redo)範囲が過度に大きくなることはない。
@@ -355,8 +358,8 @@ class AppConfig:
 
 ```python
 class MetadataDB:
-    def register_drive(self, volume_guid: str, subpath: str, label: str,
-                        capacity_bytes: int) -> int: ...
+    def register_drive(self, volume_guid: str, label: str, capacity_bytes: int,
+                        subpath: str = "") -> int: ...
     def resolve_drive_root(self, volume_guid: str, subpath: str) -> Path | None: ...
     def rename_drive(self, drive_id: int, new_label: str) -> None:
         """新しいラベルが別のdrive_idで既に使われている場合は呼び出し側
@@ -500,7 +503,7 @@ flowchart TD
     S2["② iter_reconstruct(chunk_size)で<br/>チャンク単位に取得"] --> S3
     S3["③ 新バックエンドへチャンクごとにadd()"] --> S4{"全チャンク<br/>処理済み?"}
     S4 -- No --> S2
-    S4 -- Yes --> S5["④ .building として保存→検証<br/>(件数一致・サンプルクエリ比較)"]
+    S4 -- Yes --> S5["④ .building として保存→検証<br/>(件数一致のみ。サンプルクエリ比較はテスト工程で別途行う、13章)"]
     S5 --> S6["⑤ os.replaceでアトミック切替<br/>旧indexは.bakとして1世代保持"]
 ```
 
@@ -810,8 +813,8 @@ imgdb = "imgdb.cli:main"
 | drives list ◆ | --format table\|json | 0 |
 | drives rename | --drive-id, --label(新しい表示名) | 0=成功, 2=drive_id未登録またはラベル重複 |
 | drives delete | --drive-id, --yes(無指定ならdry-runで対象件数のみ表示), --format table\|json(dry-run・実行結果の件数表示用) | 0=成功(dry-run含む), 2=drive_id未登録, 6=--yes指定時のみ、他の書込み操作が実行中 |
-| scan --drive &lt;label&gt; または --drive-id &lt;id&gt; | --full(明示フルスキャン), --quiet(進捗1行表示を抑制) | 0=成功, 3=一部スキップあり, 4=ドライブ/フォルダ未接続, 5=GPU利用不可, 6=他の書込み操作が実行中 |
-| search text/image/similar/dup/meta ◆ | --top-k, --after, --camera, --phash-threshold, --format table\|json | 0, 1, 5=GPU利用不可(text/image/similarのみ。dup/metaはCLIP不使用のため対象外) |
+| scan --drive &lt;label&gt; または --drive-id &lt;id&gt; | --full(明示フルスキャン), --quiet(進捗1行表示を抑制) | 0=成功, 1=利用者によるCtrl+C中断, 2=--drive/--drive-idが未登録, 3=一部スキップあり, 4=ドライブ/フォルダ未接続, 5=GPU利用不可, 6=他の書込み操作が実行中 |
+| search text/image/similar/dup/meta ◆ | --top-k, --after, --camera, --phash-threshold, --format table\|json | 0, 1, 2=search imageで指定した画像が存在しない/読み込めない, 5=GPU利用不可(text/image/similarのみ。dup/metaはCLIP不使用のため対象外) |
 | export --query-id --out | (検索結果のHTML出力。生成されたHTMLをブラウザで開く行為自体は人間が行うものであり、CLI一貫性の対象外とする) | 0, 1 |
 | maintenance check-consistency ◆ | --format table\|json | 0=問題なし, 3=問題検出(ログ参照) |
 | maintenance review-missing ◆ | --retention-days(既定はlifecycle.missing_retention_days), --format table\|json。**読み取り専用**、何も変更しない | 0 |
@@ -865,8 +868,7 @@ imgdb = "imgdb.cli:main"
 # status --format json
 {"drives_count": 1, "files_count": 1600000,
  "index": {"type": "flat", "vector_count": 1600000},
- "last_scan": {"drive_label": "HDD-01", "finished_at": "...", "status": "completed"},
- "running_session": null}   # 実行中scanがあればscan_sessions相当のオブジェクト
+ "running_session": null}   # 実行中scanがあればscan_sessions相当のオブジェクト。最終スキャン日時は含まない
 
 # index status --format json
 {"index_type": "flat", "vector_count": 1600000, "dim": 512,
@@ -1018,3 +1020,4 @@ flowchart LR
 - **Rev.17**: 「英語キーワードの検索(`beach`)は期待通りだが日本語キーワード(`ビーチ`)では的外れな結果になる」という問い合わせを受けて調査した。既定のCLIPモデル(ViT-B-32/laion2b_s34b_b79k)のテキストトークナイザが英語中心のBPEであり、日本語を渡すと意味を持たないバイト断片に分割されてしまうため、画像embeddingとの対応関係が学習されておらず的外れな結果になることを実機で確認した。コードの不具合ではなくモデル選択に起因する既知の制約と判断し、英語キーワードでの検索を前提とする方針とした(多言語対応モデルへの切替は、画像コレクション全体の再埋め込みを要する大掛かりな変更になるため見送った)。あわせて、本書全体を再点検し、本文に残っていた各リビジョンの経緯説明を本章(変更履歴)へ集約し、本文は現行仕様のみの記述に整理した。この過程で8.2章`sweep_missing()`のインターフェース記述がRev.16の実装(ディスク実在確認方式)に追従しておらず旧シグネチャ(`seen_file_ids: set[int]`)のまま残っていたことが判明し、修正した。
 - **Rev.18**: 「中止と再開を繰り返していたせいか対象数計測がおかしくなった。進捗が100%になった後もスキャンが継続している」という報告を受けて調査した。`count_files_background()`(8.3章)が、計測スレッドが停止指示(スキャン完了・中断)を受けた時点で即座にreturnしており、その時点までの最新件数を`files_total`へ反映する最後の1回を呼ばずに終わっていた欠陥と、計測スレッドがSQLiteの一時的なロック競合等で例外終了した場合、それ以降`files_total`が更新されなくなり、本来より少ない古い値のまま残り続ける欠陥の2つを修正した(10.2章)。後者は、`files_seen`(スキャン本体が実際に処理した件数、計測スレッドとは独立に増え続ける)が、更新が止まって動かなくなった`files_total`をいずれ上回ることで、進捗率が100%に貼り付いたまま実際には完了していないという症状として現れる。例外終了時は古い値を残さず`files_total`をNULLへ戻し、GUI・CLIともに「計測しています...」表示に戻るようにした。あわせて、GUIラッパーの進捗表示を「進捗(`files_added + files_updated`)」「スキップ(`files_skipped`、再開前に既にスキャン済みだったため確認だけで済んだ件数)」「対象総数(`files_total`)」の3つに分けて表示するよう変更した(GUIラッパー設計書参照)。
 - **Rev.19**: 「使用している外部ツールの名前・版数・ライセンス種別を列挙するオプションが欲しい。一覧は決め打ちにせず、その都度ツール自体から取り出してほしい」という要望を受け、`imgdb licenses`(8.7章のops/licenses.py・10.1章・10.3章)を追加した。`importlib.metadata`経由で現在のPython環境にインストール済みの全パッケージ(pyproject.tomlの直接の依存関係に限らず、torch・numpy等の間接的な依存先も含む)を対象に、名前・版数・ライセンスを実行時に都度取得する(ソースコード中に固定の一覧は持たない)。GUIラッパーにも「情報」画面(GUIラッパー設計書参照)を追加し、同じ`imgdb licenses --format json`の結果を表示する。
+- **Rev.20**: 実装との再照合により、本文が実装より先行して書かれたまま更新されていなかった箇所を修正した: 8.1章`VectorIndexCheckpointConfig`の既定値を実装(`every_n_vectors=5000`/`every_seconds=300.0`、基本設計10章と同一)に合わせて修正、`AppConfig`から存在しない`drives`フィールドを削除し登録ドライブはmetadata.dbで管理する旨を明記、3章の`drives`テーブルDDLに`volume_serial`・`notes`列を追加し`label`/`last_seen_at`のNOT NULL制約を外して実装(`schema_metadata.sql`)と一致させた、8.2章`register_drive`の引数順を実装(`volume_guid, label, capacity_bytes, subpath=""`)に合わせて修正、8.5章のインデックス移行検証は件数一致のみを行いサンプルクエリ比較は実装していないことを明記、10.3章`status --format json`の例から実際には出力されない`last_scan`キーを削除、10.1章の終了コード表に`scan`の1(Ctrl+C中断)・2(--drive/--drive-id未登録)と`search`の2(画像読み込み失敗)を追記した。
