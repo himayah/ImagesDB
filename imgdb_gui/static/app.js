@@ -392,10 +392,15 @@ views.search = async (el) => {
     </div>
     <div class="card" id="search-form"></div>
     <div style="display:flex; gap:16px; align-items:flex-start;">
-      <div class="grid" id="search-results" style="flex:1"></div>
+      <div style="flex:1">
+        <div class="grid" id="search-results"></div>
+        <div id="load-more-wrap" style="text-align:center; margin-top:16px;"></div>
+      </div>
       <div class="card" id="search-detail" style="width:320px; display:none; flex-shrink:0; position:sticky; top:0; max-height:calc(100vh - 48px); overflow-y:auto;"></div>
     </div>`;
 
+  const PAGE_SIZE = 30;
+  let currentTopK = PAGE_SIZE;
   let type = "text";
   let selectedFileId = null;
   const formEl = document.getElementById("search-form");
@@ -412,7 +417,10 @@ views.search = async (el) => {
     } else {
       formEl.innerHTML = `<button class="btn" id="go">一覧を表示</button>`;
     }
-    document.getElementById("go").onclick = doSearch;
+    document.getElementById("go").onclick = () => {
+      currentTopK = PAGE_SIZE; // タブ切替・新しい条件での検索は常に1ページ目から
+      doSearch();
+    };
   }
 
   function closeDetail() {
@@ -462,18 +470,25 @@ views.search = async (el) => {
     }
   }
 
-  async function doSearch() {
+  async function doSearch(isLoadMore) {
     const resultsEl = document.getElementById("search-results");
-    resultsEl.innerHTML = "<p class='muted'>検索中...</p>";
-    closeDetail();
-    const body = { type, top_k: 30 };
+    const moreEl = document.getElementById("load-more-wrap");
+    if (isLoadMore) {
+      moreEl.innerHTML = "<p class='muted'>読み込み中...</p>";
+    } else {
+      resultsEl.innerHTML = "<p class='muted'>検索中...</p>";
+      moreEl.innerHTML = "";
+      closeDetail();
+    }
+    const body = { type, top_k: currentTopK };
     const qEl = document.getElementById("q");
     if (type === "text" || type === "image") body.query = qEl.value;
     if (type === "similar") body.file_id = parseInt(qEl.value, 10);
     if (type === "dup") body.phash_threshold = parseInt(qEl.value, 10) || 6;
     try {
       const data = await api.post("/api/search", body);
-      resultsEl.innerHTML = (data.results || []).map((r) => `
+      const results = data.results || [];
+      resultsEl.innerHTML = results.map((r) => `
         <div class="thumb-cell" data-file-id="${r.file_id}">
           <img src="/api/thumbnail/${encodeURIComponent(r.content_hash)}" loading="lazy">
           <div class="score">${r.score != null ? r.score.toFixed(3) : ""}</div>
@@ -482,8 +497,24 @@ views.search = async (el) => {
       document.querySelectorAll(".thumb-cell").forEach((cell) => {
         cell.onclick = () => openDetail(cell, Number(cell.dataset.fileId));
       });
+      // top_kちょうどの件数が返った場合、続きがある可能性がある(件数未満ならそこで
+      // 尽きたということなので「次を読み込む」は出さない)。次を押すとtop_kを
+      // ページ分増やして検索をやり直す(オフセット/カーソルは持たず、毎回
+      // 全件を取り直して描画し直すだけなので、途中でデータが変化しても
+      // 不整合な一覧にはならない)。
+      moreEl.innerHTML = results.length >= currentTopK
+        ? `<button class="btn secondary" id="load-more">次の${PAGE_SIZE}件を読み込む</button>`
+        : "";
+      const loadMoreBtn = document.getElementById("load-more");
+      if (loadMoreBtn) {
+        loadMoreBtn.onclick = () => {
+          currentTopK += PAGE_SIZE;
+          doSearch(true);
+        };
+      }
     } catch (e) {
       resultsEl.innerHTML = `<p class="error-box">検索に失敗しました: ${e.detail || e}</p>`;
+      moreEl.innerHTML = "";
     }
   }
 
