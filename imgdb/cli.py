@@ -1,0 +1,421 @@
+"""imgdb CLIエントリポイント(詳細設計書10章)。対話的なプロンプトは一切使わない。"""
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import sys
+from pathlib import Path
+
+from imgdb.config import AppConfig, ConfigError, GpuNotAvailableError, load_config, resolve_config_path
+from imgdb.db.metadata import MetadataDB
+from imgdb.db.thumbnails import ThumbnailDB
+from imgdb.ops.lock import AlreadyRunningError, acquire_exclusive_lock
+
+
+def _print(obj, fmt: str) -> None:
+    if fmt == "json":
+        print(json.dumps(obj, ensure_ascii=False))
+    else:
+        if isinstance(obj, list):
+            for row in obj:
+                print(row)
+        else:
+            print(obj)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="imgdb")
+    p.add_argument("--config", type=Path, default=None)
+    p.add_argument("--verbose", action="store_true")
+    p.add_argument("--quiet", action="store_true")
+    p.add_argument("--version", action="store_true")
+    sub = p.add_subparsers(dest="command")
+
+    drives = sub.add_parser("drives").add_subparsers(dest="subcommand")
+    r = drives.add_parser("register")
+    r.add_argument("--path", required=True, type=Path)
+    r.add_argument("--label", required=True)
+    lst = drives.add_parser("list")
+    lst.add_argument("--format", choices=["table", "json"], default="table")
+
+    scan = sub.add_parser("scan")
+    scan.add_argument("--drive", required=True)
+    scan.add_argument("--full", action="store_true")
+
+    search = sub.add_parser("search").add_subparsers(dest="subcommand")
+    s_text = search.add_parser("text")
+    s_text.add_argument("query")
+    s_text.add_argument("--top-k", type=int, default=30)
+    s_text.add_argument("--after", default=None)
+    s_text.add_argument("--camera", default=None)
+    s_text.add_argument("--format", choices=["table", "json"], default="table")
+    s_image = search.add_parser("image")
+    s_image.add_argument("path", type=Path)
+    s_image.add_argument("--top-k", type=int, default=30)
+    s_image.add_argument("--format", choices=["table", "json"], default="table")
+    s_similar = search.add_parser("similar")
+    s_similar.add_argument("--file-id", type=int, required=True)
+    s_similar.add_argument("--top-k", type=int, default=30)
+    s_similar.add_argument("--format", choices=["table", "json"], default="table")
+    s_dup = search.add_parser("dup")
+    s_dup.add_argument("--phash-threshold", type=int, default=6)
+    s_dup.add_argument("--top-k", type=int, default=30)
+    s_dup.add_argument("--format", choices=["table", "json"], default="table")
+    s_meta = search.add_parser("meta")
+    s_meta.add_argument("--name", default=None)
+    s_meta.add_argument("--camera", default=None)
+    s_meta.add_argument("--after", default=None)
+    s_meta.add_argument("--before", default=None)
+    s_meta.add_argument("--drive-label", default=None)
+    s_meta.add_argument("--top-k", type=int, default=30)
+    s_meta.add_argument("--format", choices=["table", "json"], default="table")
+
+    export = sub.add_parser("export")
+    export.add_argument("--query-id", required=True)
+    export.add_argument("--out", required=True, type=Path)
+
+    maint = sub.add_parser("maintenance").add_subparsers(dest="subcommand")
+    maint.add_parser("check-consistency").add_argument("--format", choices=["table", "json"], default="table")
+    rm = maint.add_parser("review-missing")
+    rm.add_argument("--retention-days", type=int, default=None)
+    rm.add_argument("--format", choices=["table", "json"], default="table")
+    cd = maint.add_parser("confirm-delete")
+    cd.add_argument("--file-id", type=int, action="append", default=None)
+    cd.add_argument("--all-reviewed", action="store_true")
+    cd.add_argument("--yes", action="store_true")
+    maint.add_parser("gc-thumbnails")
+
+    backup = sub.add_parser("backup").add_subparsers(dest="subcommand")
+    br = backup.add_parser("run")
+    br.add_argument("--dest", type=Path, default=None)
+    br.add_argument("--tier", default="1")
+
+    index = sub.add_parser("index").add_subparsers(dest="subcommand")
+    index.add_parser("status").add_argument("--format", choices=["table", "json"], default="table")
+    im = index.add_parser("migrate")
+    im.add_argument("--to", required=True, choices=["hnsw", "ivf_pq"])
+
+    sub.add_parser("status").add_argument("--format", choices=["table", "json"], default="table")
+
+    config_sub = sub.add_parser("config").add_subparsers(dest="subcommand")
+    cv = config_sub.add_parser("validate")
+    cv.add_argument("--config", type=Path, default=None)
+    cv.add_argument("--format", choices=["table", "json"], default="table")
+    rs = config_sub.add_parser("relocate-ssd")
+    rs.add_argument("--dest", required=True, type=Path)
+
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
+                         format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+
+    if args.version:
+        print("imgdb 0.1.0")
+        return 0
+
+    if args.command == "config" and args.subcommand == "validate":
+        try:
+            config_path = resolve_config_path(args.config)
+            load_config(config_path)
+        except ConfigError as e:
+            print(json.dumps({"valid": False, "error": str(e)}) if args.format == "json" else str(e),
+                  file=sys.stderr)
+            return 2
+        _print({"valid": True} if args.format == "json" else "valid", args.format)
+        return 0
+
+    try:
+        config_path = resolve_config_path(args.config)
+        cfg = load_config(config_path)
+    except ConfigError as e:
+        print(str(e), file=sys.stderr)
+        return 2
+
+    try:
+        return dispatch(args, cfg, config_path)
+    except ConfigError as e:
+        print(str(e), file=sys.stderr)
+        return 2
+    except GpuNotAvailableError as e:
+        print(str(e), file=sys.stderr)
+        return 5
+    except AlreadyRunningError as e:
+        print(str(e), file=sys.stderr)
+        return 6
+
+
+def dispatch(args, cfg: AppConfig, config_path: Path) -> int:
+    if args.command == "drives":
+        return _cmd_drives(args, cfg)
+    if args.command == "scan":
+        from imgdb.scan.runner import run_scan
+
+        return run_scan(cfg, args.drive, args.full, args.quiet)
+    if args.command == "search":
+        return _cmd_search(args, cfg)
+    if args.command == "export":
+        return _cmd_export(args, cfg)
+    if args.command == "maintenance":
+        return _cmd_maintenance(args, cfg)
+    if args.command == "backup":
+        return _cmd_backup(args, cfg)
+    if args.command == "index":
+        return _cmd_index(args, cfg)
+    if args.command == "status":
+        return _cmd_status(args, cfg)
+    if args.command == "config" and args.subcommand == "relocate-ssd":
+        return _cmd_relocate(args, cfg, config_path)
+
+    print("使い方: imgdb --help", file=sys.stderr)
+    return 1
+
+
+def _cmd_drives(args, cfg: AppConfig) -> int:
+    from imgdb.ops.volume import get_volume_guid
+
+    with MetadataDB(cfg.metadata_db_path) as db:
+        if args.subcommand == "register":
+            guid = get_volume_guid(str(args.path))
+            if guid is None:
+                print(f"ドライブが見つかりません: {args.path}", file=sys.stderr)
+                return 2
+            import shutil
+
+            capacity = shutil.disk_usage(args.path).total
+            db.register_drive(guid, args.label, capacity)
+            return 0
+        if args.subcommand == "list":
+            rows = db.list_drives()
+            if args.format == "json":
+                _print({"drives": [r.__dict__ for r in rows]}, "json")
+            else:
+                for r in rows:
+                    print(f"{r.drive_id}\t{r.label}\t{r.volume_guid}\t{r.last_seen_at}")
+            return 0
+    return 1
+
+
+def _load_index(cfg: AppConfig, db: MetadataDB):
+    from imgdb.vectorindex.loader import load_backend_from_state
+
+    state = db.get_vector_index_state("main")
+    if state is None:
+        return None, 0
+    backend, dim = load_backend_from_state(cfg, state)
+    return backend, dim
+
+
+def _cmd_search(args, cfg: AppConfig) -> int:
+    from imgdb.search.meta_search import run_meta_search
+    from imgdb.search.phash_search import run_phash_search
+    from imgdb.search.query import SearchQuery
+    from imgdb.search.vector_search import embed_query_image, embed_query_text, run_vector_search
+    from imgdb.ui.html_export import save_query_cache
+
+    with MetadataDB(cfg.metadata_db_path) as db:
+        if args.subcommand == "meta":
+            filters = {"camera": args.camera, "date_from": args.after, "date_to": args.before,
+                       "drive_label": args.drive_label, "name_like": args.name}
+            q = SearchQuery(meta_filters=filters, top_k=args.top_k)
+            results = run_meta_search(q, db)
+        elif args.subcommand == "dup":
+            canonical_rows = db.conn.execute(
+                "SELECT phash FROM files WHERE canonical_file_id IS NULL AND phash IS NOT NULL LIMIT 1"
+            ).fetchall()
+            if not canonical_rows:
+                results = []
+            else:
+                q = SearchQuery(phash=canonical_rows[0]["phash"], top_k=args.top_k)
+                results = run_phash_search(q, db, max_distance=args.phash_threshold)
+        else:
+            try:
+                if args.subcommand == "text":
+                    vec = embed_query_text(args.query, cfg.clip)
+                    filters = {"date_from": args.after, "camera": args.camera}
+                elif args.subcommand == "image":
+                    vec = embed_query_image(args.path, cfg.clip)
+                    filters = None
+                elif args.subcommand == "similar":
+                    row = db.get_file(args.file_id)
+                    if row is None:
+                        print("file_idが見つかりません", file=sys.stderr)
+                        return 1
+                    index, _dim = _load_index(cfg, db)
+                    recon = None
+                    for ids, vectors in index.iter_reconstruct(index.count or 1):
+                        pos = list(ids).index(row.canonical_file_id or row.file_id)
+                        recon = vectors[pos]
+                        break
+                    vec = recon
+                    filters = None
+                else:
+                    print("不明なsearchサブコマンド", file=sys.stderr)
+                    return 1
+            except GpuNotAvailableError:
+                raise
+
+            index, _dim = _load_index(cfg, db)
+            if index is None:
+                results = []
+            else:
+                q = SearchQuery(vector=vec, meta_filters=filters, top_k=args.top_k)
+                results = run_vector_search(q, index, db)
+
+        if args.format == "json":
+            query_id = save_query_cache(cfg, results)
+            _print({"results": [r.to_json() for r in results], "count": len(results), "query_id": query_id}, "json")
+        else:
+            query_id = save_query_cache(cfg, results)
+            print(f"query_id={query_id}")
+            for r in results:
+                print(f"{r.file_id}\t{r.score}\t{r.rel_path}\t{r.drive_label}")
+    return 0
+
+
+def _cmd_export(args, cfg: AppConfig) -> int:
+    from imgdb.ui.html_export import QueryNotFoundError, export_html
+
+    try:
+        count = export_html(cfg, args.query_id, args.out)
+    except QueryNotFoundError as e:
+        print(str(e), file=sys.stderr)
+        return 1
+    print(f"{count}件を{args.out}へ出力しました")
+    return 0
+
+
+def _cmd_maintenance(args, cfg: AppConfig) -> int:
+    from imgdb.ops.maintenance import check_consistency, confirm_delete, gc_thumbnails, review_missing
+
+    with MetadataDB(cfg.metadata_db_path) as db, ThumbnailDB(cfg.thumbnails_db_path) as thumb_db:
+        if args.subcommand == "check-consistency":
+            result = check_consistency(db, thumb_db)
+            _print(result if args.format == "json" else str(result), args.format)
+            return 3 if result["orphaned_thumbnails"] or result["orphaned_metadata"] else 0
+
+        if args.subcommand == "review-missing":
+            retention = args.retention_days or cfg.lifecycle.missing_retention_days
+            rows = review_missing(db, retention)
+            if args.format == "json":
+                _print({"files": [r.__dict__ for r in rows]}, "json")
+            else:
+                for r in rows:
+                    print(f"{r.file_id}\t{r.rel_path}\t{r.missing_since}")
+            return 0
+
+        if args.subcommand == "confirm-delete":
+            if not args.file_id and not args.all_reviewed:
+                print("--file-id または --all-reviewed のいずれかが必要です", file=sys.stderr)
+                return 2
+            index, _dim = _load_index(cfg, db)
+            if args.yes:
+                with acquire_exclusive_lock(cfg.ssd_root):
+                    targets = confirm_delete(
+                        db, thumb_db, index, file_ids=args.file_id, all_reviewed=args.all_reviewed,
+                        retention_days=cfg.lifecycle.missing_retention_days, execute=True,
+                    )
+                    if index is not None:
+                        index.save(Path(db.get_vector_index_state("main")["index_file_path"]))
+            else:
+                targets = confirm_delete(
+                    db, thumb_db, index, file_ids=args.file_id, all_reviewed=args.all_reviewed,
+                    retention_days=cfg.lifecycle.missing_retention_days, execute=False,
+                )
+            if not targets:
+                return 1
+            print(f"{len(targets)}件 {'削除しました' if args.yes else '(dry-run、--yesで実行)'}")
+            return 0
+
+        if args.subcommand == "gc-thumbnails":
+            n = gc_thumbnails(db, thumb_db)
+            print(f"{n}件の孤立サムネイルを削除しました")
+            return 0
+    return 1
+
+
+def _cmd_backup(args, cfg: AppConfig) -> int:
+    from imgdb.ops.backup import run_backup
+
+    dest = args.dest or cfg.backup.dest
+    if dest is None:
+        print("--dest が未指定で、config.yamlのbackup.destも設定されていません", file=sys.stderr)
+        return 2
+    tier = int(args.tier) if args.tier in ("1", "2") else "all"
+    try:
+        result = run_backup(cfg, dest, tier)
+    except Exception as e:
+        print(f"バックアップに失敗しました: {e}", file=sys.stderr)
+        return 1
+    print(f"バックアップ完了: {result.dest} ({', '.join(result.files)})")
+    return 0
+
+
+def _cmd_index(args, cfg: AppConfig) -> int:
+    with MetadataDB(cfg.metadata_db_path) as db:
+        if args.subcommand == "status":
+            state = db.get_vector_index_state("main")
+            if state is None:
+                _print({"index_type": None, "vector_count": 0}, args.format)
+                return 0
+            obj = {"index_type": state["index_type"], "vector_count": state["vector_count"],
+                   "dim": state["dim"],
+                   "thresholds": {"flat_max_vectors": cfg.vector_index.thresholds.flat_max_vectors,
+                                  "hnsw_max_vectors": cfg.vector_index.thresholds.hnsw_max_vectors}}
+            _print(obj if args.format == "json" else str(obj), args.format)
+            return 0
+        if args.subcommand == "migrate":
+            from imgdb.vectorindex.migrate import IndexMigrationError, migrate
+
+            try:
+                with acquire_exclusive_lock(cfg.ssd_root):
+                    migrate(cfg, db, args.to)
+            except IndexMigrationError as e:
+                print(str(e), file=sys.stderr)
+                return 1
+            print(f"インデックスを{args.to}へ移行しました")
+            return 0
+    return 1
+
+
+def _cmd_status(args, cfg: AppConfig) -> int:
+    with MetadataDB(cfg.metadata_db_path) as db:
+        running = db.get_running_session()
+        state = db.get_vector_index_state("main")
+        obj = {
+            "drives_count": len(db.list_drives()),
+            "files_count": db.count_files(),
+            "index": {"type": state["index_type"] if state else None,
+                      "vector_count": state["vector_count"] if state else 0},
+            "running_session": dict(running) if running else None,
+        }
+        _print(obj if args.format == "json" else str(obj), args.format)
+    return 0
+
+
+def _cmd_relocate(args, cfg: AppConfig, config_path: Path) -> int:
+    from imgdb.ops.relocate import RelocationAborted, RelocationError, RelocationFailedError, relocate_ssd_root
+
+    try:
+        with acquire_exclusive_lock(cfg.ssd_root):
+            relocate_ssd_root(cfg, config_path, args.dest)
+    except RelocationError as e:
+        print(str(e), file=sys.stderr)
+        return 2
+    except RelocationFailedError as e:
+        print(str(e), file=sys.stderr)
+        return 1
+    except RelocationAborted as e:
+        print(str(e), file=sys.stderr)
+        return 3
+    print(f"SSDの保存先を {args.dest} へ変更しました")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

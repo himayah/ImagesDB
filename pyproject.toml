@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "imgdb"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = [
+    "pyyaml",
+    "pillow",
+    "imagehash",
+    "blake3",
+    "faiss-cpu",
+    "open_clip_torch",
+    "fastapi",
+    "uvicorn",
+    "pywebview",
+]
+
+[project.optional-dependencies]
+dev = ["pytest", "httpx"]
+
+[project.scripts]
+imgdb = "imgdb.cli:main"
+imgdb-gui = "imgdb_gui.app:main"
+
+[tool.setuptools.packages.find]
+include = ["imgdb*", "imgdb_gui*"]
+
+[tool.setuptools.package-data]
+imgdb = ["db/*.sql"]
+imgdb_gui = ["static/*", "static/**/*"]

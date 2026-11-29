@@ -1,0 +1,12 @@
+.venv/
+__pycache__/
+*.pyc
+*.egg-info/
+_smoke/
+*.db
+*.db-wal
+*.db-shm
+*.faiss
+*.faiss.bak
+vectors.wal
+imgdb.lock

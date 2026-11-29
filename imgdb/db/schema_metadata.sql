@@ -1,0 +1,86 @@
+-- metadata.db (詳細設計書 3章の確定DDL)
+PRAGMA journal_mode = WAL;
+
+CREATE TABLE IF NOT EXISTS drives (
+    drive_id        INTEGER PRIMARY KEY AUTOINCREMENT,
+    volume_guid     TEXT NOT NULL UNIQUE,
+    volume_serial   TEXT,
+    label           TEXT,
+    capacity_bytes  INTEGER,
+    first_seen_at   TEXT NOT NULL,
+    last_seen_at    TEXT,
+    notes           TEXT
+);
+
+CREATE TABLE IF NOT EXISTS files (
+    file_id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    drive_id         INTEGER NOT NULL REFERENCES drives(drive_id),
+    rel_path         TEXT NOT NULL,
+    file_name        TEXT NOT NULL,
+    ext              TEXT,
+    size_bytes       INTEGER NOT NULL,
+    mtime_utc        TEXT NOT NULL,
+    content_hash     TEXT NOT NULL,
+    canonical_file_id INTEGER REFERENCES files(file_id),
+    phash            TEXT,
+    width            INTEGER,
+    height           INTEGER,
+    exif_taken_at    TEXT,
+    exif_camera      TEXT,
+    exif_json        TEXT,
+    status           TEXT NOT NULL DEFAULT 'active',
+    missing_since    TEXT,
+    vector_synced    INTEGER NOT NULL DEFAULT 0,
+    created_at       TEXT NOT NULL,
+    updated_at       TEXT NOT NULL,
+    UNIQUE(drive_id, rel_path)
+);
+CREATE INDEX IF NOT EXISTS idx_files_content_hash  ON files(content_hash);
+CREATE INDEX IF NOT EXISTS idx_files_canonical     ON files(canonical_file_id);
+CREATE INDEX IF NOT EXISTS idx_files_mtime         ON files(mtime_utc);
+CREATE INDEX IF NOT EXISTS idx_files_exif_taken    ON files(exif_taken_at);
+CREATE INDEX IF NOT EXISTS idx_files_status        ON files(status);
+CREATE INDEX IF NOT EXISTS idx_files_missing_since ON files(missing_since) WHERE missing_since IS NOT NULL;
+
+CREATE VIRTUAL TABLE IF NOT EXISTS files_fts USING fts5(file_name, rel_path,
+    content='files', content_rowid='file_id');
+
+CREATE TRIGGER IF NOT EXISTS files_ai AFTER INSERT ON files BEGIN
+    INSERT INTO files_fts(rowid, file_name, rel_path)
+    VALUES (new.file_id, new.file_name, new.rel_path);
+END;
+CREATE TRIGGER IF NOT EXISTS files_ad AFTER DELETE ON files BEGIN
+    INSERT INTO files_fts(files_fts, rowid, file_name, rel_path)
+    VALUES ('delete', old.file_id, old.file_name, old.rel_path);
+END;
+CREATE TRIGGER IF NOT EXISTS files_au AFTER UPDATE ON files BEGIN
+    INSERT INTO files_fts(files_fts, rowid, file_name, rel_path)
+    VALUES ('delete', old.file_id, old.file_name, old.rel_path);
+    INSERT INTO files_fts(rowid, file_name, rel_path)
+    VALUES (new.file_id, new.file_name, new.rel_path);
+END;
+
+CREATE TABLE IF NOT EXISTS scan_sessions (
+    session_id    INTEGER PRIMARY KEY AUTOINCREMENT,
+    drive_id      INTEGER REFERENCES drives(drive_id),
+    scan_type     TEXT NOT NULL,
+    started_at    TEXT NOT NULL,
+    finished_at   TEXT,
+    status        TEXT NOT NULL DEFAULT 'running',
+    files_seen    INTEGER DEFAULT 0,
+    files_added   INTEGER DEFAULT 0,
+    files_updated INTEGER DEFAULT 0,
+    files_skipped INTEGER DEFAULT 0,
+    last_rel_path TEXT,
+    error_message TEXT
+);
+
+CREATE TABLE IF NOT EXISTS vector_index_state (
+    index_name             TEXT PRIMARY KEY,
+    index_type             TEXT NOT NULL,
+    vector_count            INTEGER NOT NULL DEFAULT 0,
+    dim                    INTEGER NOT NULL,
+    last_synced_vector_id  INTEGER NOT NULL DEFAULT 0,
+    index_file_path        TEXT NOT NULL,
+    updated_at             TEXT NOT NULL
+);

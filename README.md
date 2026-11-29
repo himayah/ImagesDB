@@ -3,8 +3,8 @@
 外付けHDDに保存された大量の画像ファイルを、**HDD切断後もサムネイル一覧から検索できるようにし**、**CLIP embeddingによる意味的な類似画像検索を行える**ようにするためのシステムの設計リポジトリです。
 
 > [!IMPORTANT]
-> **本リポジトリは現在「設計段階」です。実装コード(imgdbパッケージ本体)はまだ存在しません。**
-> 以下に掲載する設計書・仕様書はすべて、要件のヒアリングと技術検証(実機でのライブラリ動作確認・ベンチマーク測定を含む)を経て **[Claude Code](https://claude.com/claude-code)(AI)が作成**したものです。アーキテクチャ・DBスキーマ・モジュールインターフェース・CLI仕様などの設計判断は人間のレビュー・承認を受けていますが、文書そのものの執筆はAIによるものである旨を明記します。
+> **設計書に基づきPhase1実装(imgdbパッケージ・imgdb_gui)が完了し、試運転できる段階にあります。**
+> 以下に掲載する設計書・仕様書、および実装コードは、要件のヒアリングと技術検証(実機でのライブラリ動作確認・ベンチマーク測定を含む)を経て **[Claude Code](https://claude.com/claude-code)(AI)が作成**したものです。アーキテクチャ・DBスキーマ・モジュールインターフェース・CLI仕様などの設計判断は人間のレビュー・承認を受けていますが、文書・コードそのものの執筆はAIによるものである旨を明記します。
 
 ## 概要
 
@@ -22,9 +22,9 @@
 |---|---|
 | [ImageDB_Architecture_Proposal.md](./ImageDB_Architecture_Proposal.md) | 最初の構成案。要件整理、基本アーキテクチャ、既存OSS(rclip/immich/digiKam/Hydrus)との比較検討、大規模化に向けた見直し、規模・DB構築時間の見積もり |
 | [ImageDB_BasicDesign.md](./ImageDB_BasicDesign.md)(Rev.2) | 基本設計書。実機でのGPU/CUDA・ライブラリ検証結果、DBスキーマ、パイプライン構成、ベクトルインデックス運用方針(3段階構成)、バックアップ方針、受け入れ基準、段階的デリバリー計画、工数見積もり |
-| [ImageDB_DetailedDesign.md](./ImageDB_DetailedDesign.md)(Rev.8) | 詳細設計書。確定DDL、状態遷移、重複ファイル処理、モジュール別インターフェース定義、CLI仕様確定版(config探索順序・GPU利用不可時の挙動・進捗表示・JSON出力スキーマ・config validate・多重起動防止・SSD保存先の安全な移行(config relocate-ssd)・backup runの再実行安全性を含む)、テスト計画、Phase1実装順序 |
-| [ImageDB_CLI_Manual.md](./ImageDB_CLI_Manual.md)(Rev.6) | CLI取扱説明書。前提ハードウェア、導入手順、起動前設定、操作手順(SSD保存先の移行手順を含む)、エラー対処、環境への影響(Phase1実装完了後を想定) |
-| [ImageDB_GUI_Design.md](./ImageDB_GUI_Design.md)(Rev.3) | GUIラッパー設計書。FastAPI+pywebviewによるアーキテクチャ、画面構成、CLIとの連携方式(subprocess+JSON出力+DB直接参照、Job Objectによる子プロセス連動終了)、エラー表示、設定画面(SSD移行ウィザードを含む) |
+| [ImageDB_DetailedDesign.md](./ImageDB_DetailedDesign.md)(Rev.9) | 詳細設計書。確定DDL、状態遷移、重複ファイル処理、モジュール別インターフェース定義、CLI仕様確定版(config探索順序・GPU利用不可時の挙動・進捗表示・JSON出力スキーマ・config validate・多重起動防止・DB保存先の安全な移行(config relocate-ssd)・backup runの再実行安全性を含む)、テスト計画、Phase1実装順序 |
+| [ImageDB_CLI_Manual.md](./ImageDB_CLI_Manual.md)(Rev.6) | CLI取扱説明書。前提ハードウェア、導入手順、起動前設定、操作手順(DB保存先の移行手順を含む)、エラー対処、環境への影響(Phase1実装完了後を想定) |
+| [ImageDB_GUI_Design.md](./ImageDB_GUI_Design.md)(Rev.5) | GUIラッパー設計書。FastAPI+pywebviewによるアーキテクチャ、画面構成、CLIとの連携方式(subprocess+JSON出力+DB直接参照、Job Objectによる子プロセス連動終了)、エラー表示、設定画面(DB保存先の移行ウィザードを含む) |
 | [ImageDB_GUI_Manual.md](./ImageDB_GUI_Manual.md) | GUI取扱説明書。画面構成に基づく設計モックアップ画像付きで、画面遷移を追って操作手順を説明(実装前のため実機スクリーンショットではない) |
 
 いずれもMermaidによる図(ER図・状態遷移図・パイプライン図・ガントチャート等)を含みます。GitHub上やMermaid対応のMarkdownビューアでそのまま図として表示されます。
@@ -61,10 +61,10 @@
 - [x] 詳細設計(モジュールインターフェース・CLI仕様確定、技術者レビュー対応)
 - [x] CLI取扱説明書の作成(導入手順・操作手順・エラー対処。執筆過程で見つかった仕様の抜けは詳細設計書に反映済み)
 - [x] GUIラッパーアプリの設計(FastAPI+pywebview構成。設計過程で判明したCLI拡張は詳細設計書Rev.5に反映済み)
-- [ ] **Phase1実装(未着手)** — config/db基盤 → scan → pipeline → ベクトルインデックス/embedding統合 → search/CLI → 結合・受け入れテスト
+- [x] **Phase1実装** — config/db基盤・scan・pipeline・ベクトルインデックス/embedding統合・search/CLI・GUIラッパー(imgdb_gui)。結合テストは単体テスト+実機でのE2E動作確認まで実施。約160万枚の実データでの受け入れテスト(基本設計書15章)は未実施
 - [ ] Phase2以降(複数ドライブ対応、HNSW/IVF-PQ移行、バックアップ運用)
 
-実装着手の判断は、本リポジトリの設計書を人間が確認したうえで行います。
+実データでの試運転・受け入れテストを人間が行い、問題なければ本番運用へ移行します。
 
 ## ライセンス
 

@@ -1,0 +1,264 @@
+"""scanサブコマンドの実体(基本設計書4章・8章、詳細設計書8.3章・8.4章・10.2章)。"""
+from __future__ import annotations
+
+import logging
+import queue
+import sys
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+from imgdb.config import AppConfig, GpuNotAvailableError
+from imgdb.db.metadata import MetadataDB
+from imgdb.db.thumbnails import ThumbnailDB
+from imgdb.ops.lock import AlreadyRunningError, acquire_exclusive_lock
+from imgdb.pipeline import embedding, features
+from imgdb.pipeline.items import PipelineItem, RawItem
+from imgdb.pipeline.queues import SENTINEL, PipelineQueues
+from imgdb.pipeline.reader import read_and_hash
+from imgdb.pipeline.writer import Writer
+from imgdb.scan.diff import DiffResult, classify_after_hash, handle_diff
+from imgdb.scan.session import determine_scan_type
+from imgdb.scan.walker import walk_drive
+from imgdb.vectorindex import wal as vwal
+from imgdb.vectorindex.loader import load_active_backend
+
+logger = logging.getLogger("imgdb.scan")
+
+
+class DriveNotFoundError(Exception):
+    pass
+
+
+class ScanResult:
+    def __init__(self):
+        self.files_seen = 0
+        self.files_added = 0
+        self.files_updated = 0
+        self.files_skipped = 0
+        self.errors = 0
+
+
+def _detect_dim(model, device: str) -> int:
+    import torch
+
+    with torch.no_grad():
+        out = model.encode_image(torch.zeros(1, 3, 224, 224, device=device))
+    return out.shape[-1]
+
+
+def run_scan(cfg: AppConfig, drive_label: str, full: bool, quiet: bool) -> int:
+    """戻り値はCLI終了コード(0/3/4/5/6)。"""
+    import signal
+
+    if hasattr(signal, "SIGBREAK"):
+        # GUIラッパー(ImageDB_GUI_Design.md 6章)がCREATE_NEW_PROCESS_GROUPで起動した
+        # コンソール無しの子プロセスに対し、CTRL_BREAK_EVENTで「中断」を伝える手段。
+        # SIGINTと同じdefault_int_handler(KeyboardInterrupt)に割り当てることで、
+        # 対話シェルのCtrl+Cと完全に同じ安全な中断経路を使う。
+        signal.signal(signal.SIGBREAK, signal.default_int_handler)
+
+    db = MetadataDB(cfg.metadata_db_path)
+    try:
+        drive = db.get_drive_by_label(drive_label)
+        if drive is None:
+            print(f"ドライブが登録されていません: {drive_label}", file=sys.stderr)
+            return 2
+        root = db.resolve_drive_root(drive.volume_guid)
+        if root is None:
+            print(f"ドライブが見つかりません: {drive_label}(接続を確認してください)", file=sys.stderr)
+            return 4
+        db.touch_drive(drive.drive_id)
+
+        try:
+            with acquire_exclusive_lock(cfg.ssd_root):
+                return _run_scan_locked(cfg, db, drive.drive_id, root, full, quiet)
+        except AlreadyRunningError as e:
+            print(str(e), file=sys.stderr)
+            return 6
+    finally:
+        db.close()
+
+
+def _run_scan_locked(cfg: AppConfig, db: MetadataDB, drive_id: int, root: Path,
+                      full: bool, quiet: bool) -> int:
+    try:
+        model, preprocess, _tok = embedding.load_and_warmup(cfg.clip)
+    except GpuNotAvailableError as e:
+        print(str(e), file=sys.stderr)
+        return 5
+
+    dim = _detect_dim(model, cfg.clip.device)
+    # 現在アクティブなインデックス種別(flat/hnsw/ivf_pq)をそのまま使う。
+    # index migrate後のscanが誤って別のflatインデックスを作ってしまわないようにするため。
+    index, index_path = load_active_backend(cfg, db, dim)
+    import numpy as np
+
+    for file_id, vector in vwal.read_all(cfg.index_dir / "vectors.wal", dim):
+        index.add(np.array([file_id], dtype="int64"), vector.reshape(1, -1))
+
+    scan_type = determine_scan_type(db, drive_id, full)
+    session_id = db.start_scan_session(drive_id, scan_type)
+
+    # WAL再生分を即座に反映し、WALとスナップショットを同期させる
+    # (index自体はfaissオブジェクトでスレッド親和性を持たないため、ここで一度だけcheckpointする)
+    bootstrap_db = MetadataDB(cfg.metadata_db_path)
+    try:
+        Writer(cfg, bootstrap_db, None, index, index_path, session_id).checkpoint()
+    finally:
+        bootstrap_db.close()
+
+    queues = PipelineQueues(cfg.pipeline)
+    result = ScanResult()
+    error_lock = threading.Lock()
+
+    def on_feature_done(fut):
+        try:
+            item = fut.result()
+        except features.CorruptImageError as e:
+            logger.warning("corrupt image skipped: %s", e)
+            with error_lock:
+                result.errors += 1
+            return
+        except Exception:
+            logger.exception("feature extraction failed")
+            with error_lock:
+                result.errors += 1
+            return
+        queues.q_feature.put(item)
+
+    pool = ThreadPoolExecutor(max_workers=cfg.pipeline.feature_workers)
+
+    emb_thread = threading.Thread(
+        target=embedding.embedding_worker,
+        args=(queues.q_feature, queues.q_embedding, cfg.clip, model, preprocess),
+        daemon=True,
+    )
+    emb_thread.start()
+
+    writer_stop = threading.Event()
+    writer_abort = threading.Event()
+    writer_error: list[BaseException] = []
+
+    def writer_loop():
+        # DB接続はこのスレッド内で作る(sqlite3接続はスレッド間で共有できないため)
+        thumb_db = ThumbnailDB(cfg.thumbnails_db_path)
+        writer_db = MetadataDB(cfg.metadata_db_path)
+        writer = Writer(cfg, writer_db, thumb_db, index, index_path, session_id)
+        try:
+            while True:
+                try:
+                    item = queues.q_embedding.get(timeout=0.5)
+                except queue.Empty:
+                    if writer_abort.is_set() or writer_stop.is_set():
+                        return
+                    continue
+                if item is SENTINEL:
+                    return
+                try:
+                    writer.handle(item)
+                except BaseException as e:  # noqa: BLE001
+                    writer_error.append(e)
+                    return
+        finally:
+            try:
+                writer.checkpoint()  # 途中終了でも、それまでの進捗を必ず反映する
+            except BaseException:  # noqa: BLE001
+                logger.exception("final checkpoint failed")
+            thumb_db.close()
+            writer_db.close()
+
+    writer_thread = threading.Thread(target=writer_loop, daemon=True)
+    writer_thread.start()
+
+    last_progress = time.monotonic()
+    seen_rel_paths: set[str] = set()
+    aborted = False
+    try:
+        for rel_path, stat in walk_drive(root):
+            seen_rel_paths.add(rel_path)
+            existing = db.find_by_drive_and_path(drive_id, rel_path)
+            diff = handle_diff(existing, stat, db)  # missing->active復帰もここで処理される
+
+            if diff == DiffResult.UNCHANGED:
+                db.update_scan_counters(session_id, files_seen=1, files_skipped=1, last_rel_path=rel_path)
+                result.files_seen += 1
+                result.files_skipped += 1
+                _maybe_print_progress(cfg, drive_id, session_id, quiet, last_progress)
+                continue
+
+            raw = RawItem(path=root / rel_path, drive_id=drive_id, rel_path=rel_path, stat=stat)
+            try:
+                item = read_and_hash(raw, db)
+            except OSError as e:
+                logger.warning("read failed, skipped: %s", e)
+                result.errors += 1
+                continue
+
+            if diff == DiffResult.TOUCHED:
+                item.existing_file_id = existing.file_id
+                resolved = classify_after_hash(existing, item.content_hash)
+                if resolved == DiffResult.UNCHANGED:
+                    db.update_mtime_only(existing.file_id, stat)
+                    db.update_scan_counters(session_id, files_seen=1, files_skipped=1, last_rel_path=rel_path)
+                    result.files_seen += 1
+                    result.files_skipped += 1
+                    continue
+                # MODIFIED: canonical/skip_feature_extractionはread_and_hashが新content_hashで
+                # 既に正しく判定済み(重複チェックをやり直した結果)なのでそのまま使う
+
+            if item.skip_feature_extraction:
+                queues.q_embedding.put(item)
+                result.files_seen += 1
+                result.files_added += 1 if item.existing_file_id is None else 0
+                result.files_updated += 1 if item.existing_file_id is not None else 0
+                continue
+
+            fut = pool.submit(features.process, item, cfg.thumbnail)
+            fut.add_done_callback(on_feature_done)
+            result.files_seen += 1
+
+            last_progress = _maybe_print_progress(cfg, drive_id, session_id, quiet, last_progress)
+
+        pool.shutdown(wait=True)
+        queues.q_feature.put(SENTINEL)
+        emb_thread.join()
+        writer_stop.set()
+        writer_thread.join()
+
+        if writer_error:
+            raise writer_error[0]
+
+        missing_count = db.sweep_missing(drive_id, seen_rel_paths)
+        db.finish_scan_session(session_id, "completed")
+    except KeyboardInterrupt:
+        aborted = True
+        writer_abort.set()
+        pool.shutdown(wait=False, cancel_futures=True)
+        queues.q_feature.put(SENTINEL)
+        writer_thread.join(timeout=30)
+        db.finish_scan_session(session_id, "aborted")
+        print("\n中断しました。次回scanで差分から自動的に再開できます。", file=sys.stderr)
+    except BaseException as e:
+        writer_stop.set()
+        writer_thread.join(timeout=30)
+        db.finish_scan_session(session_id, "failed", error_message=str(e))
+        raise
+
+    if aborted:
+        return 1
+    if result.errors > 0:
+        return 3
+    return 0
+
+
+def _maybe_print_progress(cfg: AppConfig, drive_id: int, session_id: int, quiet: bool,
+                           last_progress: float) -> float:
+    if quiet:
+        return last_progress
+    now = time.monotonic()
+    if now - last_progress < 2.0:
+        return last_progress
+    print(f"[scan] session={session_id} ...", end="\r", file=sys.stderr)
+    return now
