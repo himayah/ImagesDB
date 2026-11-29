@@ -6,12 +6,23 @@
 from __future__ import annotations
 
 import argparse
+import os
 import socket
 import sys
 import threading
 from pathlib import Path
 
 import uvicorn
+
+# imgdb-guiはGUIサブシステムのexe(コンソール無し)として起動されるため、
+# sys.stdout/sys.stderrはNoneになる(通常のpythonw.exe起動と同じ)。uvicornの
+# ロギング初期化が内部でsys.stdout.isatty()を呼ぶなど、標準出力が存在する前提の
+# コードが随所にあるため、起動の最初にos.devnull相当のダミーストリームへ差し
+# 替えておく(モジュールのimport・uvicorn.Config()より前に行う必要がある)。
+if sys.stdout is None:
+    sys.stdout = open(os.devnull, "w", encoding="utf-8")
+if sys.stderr is None:
+    sys.stderr = open(os.devnull, "w", encoding="utf-8")
 
 
 def _find_free_port() -> int:
@@ -24,7 +35,56 @@ def _default_config_path() -> Path:
     return Path.home() / ".imgdb" / "config.yaml"
 
 
+def _show_fatal_error(message: str) -> None:
+    """imgdb-guiはコンソールを持たないGUIサブシステムのexeとして起動されるため
+    (pyproject.tomlのgui-scripts、黒いコマンドプロンプトウィンドウを出さないための
+    設計)、print()/input()によるエラー表示は使えない(sys.stdout/sys.stderrが
+    何にも繋がっておらず、書込みが単に失われるか例外になる)。Win32の
+    MessageBoxWは単独のプロセスからでも確実に表示できるため、これを使う。"""
+    import ctypes
+
+    try:
+        ctypes.windll.user32.MessageBoxW(None, message, "imgdb-gui", 0x10)  # MB_ICONERROR
+    except Exception:
+        pass
+
+
+def _write_crash_log(detail: str) -> Path:
+    """config.yamlの場所(_default_config_path())と同じ~/.imgdb/配下に書く。
+    致命的エラーはconfig読込より前に起きることもあるため、config解決の成否に
+    依存しない固定の場所にする。"""
+    import datetime
+
+    log_dir = Path.home() / ".imgdb"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    log_path = log_dir / "gui_crash.log"
+    with open(log_path, "a", encoding="utf-8") as f:
+        f.write(f"\n--- {datetime.datetime.now().isoformat()} ---\n{detail}\n")
+    return log_path
+
+
 def main() -> None:
+    """_main()を丸ごと囲み、どこで何が起きても(コンソールが無くても)利用者に
+    必ず気づかせる(ロバスト性の方針、詳細設計書9章)。GUIラッパー設計書で
+    「コンソール窓を出さない」設計へ変更したことに伴い新設した。"""
+    try:
+        _main()
+    except SystemExit:
+        raise
+    except BaseException:
+        import traceback
+
+        tb = traceback.format_exc()
+        try:
+            log_path = _write_crash_log(tb)
+            detail = f"詳細はログを参照してください: {log_path}"
+        except Exception:
+            detail = "詳細のログ書き出しにも失敗しました。"
+        _show_fatal_error(f"imgdb-guiで予期しないエラーが発生し、終了しました。\n{detail}")
+        raise
+
+
+def _main() -> None:
     parser = argparse.ArgumentParser(prog="imgdb-gui")
     parser.add_argument("--config", type=Path, default=None)
     args = parser.parse_args()
@@ -56,12 +116,10 @@ def main() -> None:
         # 起動に失敗してもこれまでは何も確認せずwebviewウィンドウを開いてしまい、
         # 真っ白な(サーバーに繋がらない)ウィンドウだけが表示されていた
         # (コードレビューで発覚)。ここで明確に失敗を伝えて終了する。
-        print(
-            f"[imgdb-gui] ローカルサーバーの起動に失敗しました(port={port})。"
-            "他のアプリがそのポートを使っている可能性があります。",
-            file=sys.stderr,
+        _show_fatal_error(
+            f"ローカルサーバーの起動に失敗しました(port={port})。\n"
+            "他のアプリがそのポートを使っている可能性があります。"
         )
-        input("[imgdb-gui] Press Enter to exit...")
         return
 
     import webview
@@ -97,16 +155,10 @@ def main() -> None:
 
     window.events.closing += on_closing
 
-    import os
-
-    try:
-        webview.start(debug=bool(os.environ.get("IMGDB_GUI_DEBUG")))
-    except BaseException:
-        import traceback
-
-        traceback.print_exc()
-        input("[imgdb-gui] webview crashed (see traceback above). Press Enter to exit...")
-        raise
+    # webview.start()が例外で終わった場合も、main()の外側のtry/exceptが
+    # クラッシュログ書き出し+MessageBoxWでの通知をまとめて行う(ここでの
+    # 個別のprint/inputは不要。コンソールが無いため元々機能しない)。
+    webview.start(debug=bool(os.environ.get("IMGDB_GUI_DEBUG")))
 
     server.should_exit = True
 

@@ -23,6 +23,8 @@ dev = ["pytest", "httpx"]
 
 [project.scripts]
 imgdb = "imgdb.cli:main"
+
+[project.gui-scripts]
 imgdb-gui = "imgdb_gui.app:main"
 
 [tool.setuptools.packages.find]
