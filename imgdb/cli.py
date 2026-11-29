@@ -335,6 +335,12 @@ def _cmd_search(args, cfg: AppConfig) -> int:
                     return 1
             except GpuNotAvailableError:
                 raise
+            except OSError as e:
+                # 画像が見つからない(FileNotFoundError)・画像として読み込めない
+                # (PIL.UnidentifiedImageError、いずれもOSErrorのサブクラス)場合、
+                # 未処理のトレースバックではなく分かりやすいメッセージを出す
+                print(f"画像を読み込めません: {e}", file=sys.stderr)
+                return 2
 
             index, _dim = _load_index(cfg, db)
             if index is None:
