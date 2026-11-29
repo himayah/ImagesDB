@@ -10,6 +10,7 @@
 """
 from __future__ import annotations
 
+import os
 import shutil
 from pathlib import Path
 from typing import Literal
@@ -265,6 +266,58 @@ def thumbnail(content_hash: str):
     if data is None:
         raise HTTPException(status_code=404)
     return Response(content=data, media_type="image/jpeg")
+
+
+@app.get("/api/files/{file_id}/detail")
+def file_detail(file_id: int):
+    """検索結果の詳細パネル用(GUIマニュアル4.4章)。進捗・サムネイルと同様、
+    読み取り専用のためCLIを経由せずmetadata.dbを直接参照する。"""
+    cfg = _require_cfg()
+    with MetadataDB(cfg.metadata_db_path) as db:
+        row = db.get_file(file_id)
+        if row is None:
+            raise HTTPException(status_code=404, detail="ファイルが見つかりません")
+        canonical_id = row.canonical_file_id or row.file_id
+        siblings = db.find_active_duplicates(canonical_id, exclude_file_id=file_id)
+        drive_labels = {d.drive_id: d.label for d in db.list_drives()}
+        return {
+            "file_id": row.file_id,
+            "rel_path": row.rel_path,
+            "drive_id": row.drive_id,
+            "drive_label": drive_labels.get(row.drive_id, ""),
+            "size_bytes": row.size_bytes,
+            "width": row.width,
+            "height": row.height,
+            "exif_taken_at": row.exif_taken_at,
+            "exif_camera": row.exif_camera,
+            "status": row.status,
+            "duplicates": [
+                {"file_id": s.file_id, "rel_path": s.rel_path, "drive_label": drive_labels.get(s.drive_id, "")}
+                for s in siblings
+            ],
+        }
+
+
+@app.post("/api/files/{file_id}/open")
+def open_file(file_id: int):
+    """「フルサイズを開く」(GUIマニュアル4.4章)。該当ドライブ/フォルダが接続されて
+    いる場合のみ、OS既定の画像ビューアで元ファイルを開く。元ファイルの変更・移動・
+    削除は一切行わない(読み取りのみ)。"""
+    cfg = _require_cfg()
+    with MetadataDB(cfg.metadata_db_path) as db:
+        row = db.get_file(file_id)
+        if row is None:
+            raise HTTPException(status_code=404, detail="ファイルが見つかりません")
+        drive = db.get_drive_by_id(row.drive_id)
+        root = db.resolve_drive_root(drive.volume_guid, drive.subpath) if drive else None
+    if root is None:
+        label = drive.label if drive else "対象のドライブ"
+        raise HTTPException(status_code=400, detail=f"「{label}」を接続してください")
+    full_path = root / row.rel_path
+    if not full_path.exists():
+        raise HTTPException(status_code=404, detail=f"ファイルが見つかりません: {full_path}")
+    os.startfile(str(full_path))  # noqa: S606 (Windows専用。既定の画像ビューアで開くだけ)
+    return {"ok": True}
 
 
 # --- メンテナンス ---

@@ -378,7 +378,10 @@ views.search = async (el) => {
       <div class="tab" data-t="meta">メタデータ</div>
     </div>
     <div class="card" id="search-form"></div>
-    <div class="grid" id="search-results"></div>`;
+    <div style="display:flex; gap:16px; align-items:flex-start;">
+      <div class="grid" id="search-results" style="flex:1"></div>
+      <div class="card" id="search-detail" style="width:320px; display:none; flex-shrink:0;"></div>
+    </div>`;
 
   let type = "text";
   const formEl = document.getElementById("search-form");
@@ -398,9 +401,53 @@ views.search = async (el) => {
     document.getElementById("go").onclick = doSearch;
   }
 
+  function closeDetail() {
+    const panel = document.getElementById("search-detail");
+    panel.style.display = "none";
+    panel.innerHTML = "";
+    document.querySelectorAll(".thumb-cell.selected").forEach((c) => c.classList.remove("selected"));
+  }
+
+  async function openDetail(cell, fileId) {
+    document.querySelectorAll(".thumb-cell.selected").forEach((c) => c.classList.remove("selected"));
+    cell.classList.add("selected");
+    const panel = document.getElementById("search-detail");
+    panel.style.display = "";
+    panel.innerHTML = "<p class='muted'>読み込み中...</p>";
+    try {
+      const d = await api.get(`/api/files/${fileId}/detail`);
+      const dupHtml = d.duplicates.length
+        ? `<h3>重複しているファイル</h3><ul>${d.duplicates.map((x) =>
+            `<li>${x.rel_path}<br><span class="muted">${x.drive_label}</span></li>`).join("")}</ul>`
+        : "<p class='muted'>他に重複はありません</p>";
+      panel.innerHTML = `
+        <h2>ファイル情報</h2>
+        <p>${d.rel_path}<br><span class="muted">${d.drive_label}</span></p>
+        <table>
+          <tr><td>撮影日時</td><td>${d.exif_taken_at || "-"}</td></tr>
+          <tr><td>カメラ</td><td>${d.exif_camera || "-"}</td></tr>
+          <tr><td>サイズ</td><td>${fmtBytes(d.size_bytes)}${d.width && d.height ? ` (${d.width}x${d.height})` : ""}</td></tr>
+        </table>
+        <div style="margin-top:12px"><button class="btn" id="open-full">フルサイズを開く</button></div>
+        <div id="open-full-result" class="muted"></div>
+        ${dupHtml}`;
+      document.getElementById("open-full").onclick = async () => {
+        try {
+          await api.post(`/api/files/${fileId}/open`, {});
+        } catch (e) {
+          document.getElementById("open-full-result").textContent =
+            "開けませんでした: " + (e.detail || e);
+        }
+      };
+    } catch (e) {
+      panel.innerHTML = `<p class="error-box">詳細の取得に失敗しました: ${e.detail || e}</p>`;
+    }
+  }
+
   async function doSearch() {
     const resultsEl = document.getElementById("search-results");
     resultsEl.innerHTML = "<p class='muted'>検索中...</p>";
+    closeDetail();
     const body = { type, top_k: 30 };
     const qEl = document.getElementById("q");
     if (type === "text" || type === "image") body.query = qEl.value;
@@ -409,11 +456,14 @@ views.search = async (el) => {
     try {
       const data = await api.post("/api/search", body);
       resultsEl.innerHTML = (data.results || []).map((r) => `
-        <div class="thumb-cell">
+        <div class="thumb-cell" data-file-id="${r.file_id}">
           <img src="/api/thumbnail/${encodeURIComponent(r.content_hash)}" loading="lazy">
           <div class="score">${r.score != null ? r.score.toFixed(3) : ""}</div>
-          <div class="meta">${r.rel_path}<br>${r.drive_label}${r.duplicate_count ? " (重複" + r.duplicate_count + ")" : ""}</div>
+          <div class="meta">${r.rel_path}<br>${r.drive_label}${r.duplicate_count ? " (重複" + r.duplicate_count + ")" : ""}${r.exif_taken_at ? "<br>" + r.exif_taken_at.slice(0, 10) : ""}</div>
         </div>`).join("") || "<p class='muted'>結果がありません</p>";
+      document.querySelectorAll(".thumb-cell").forEach((cell) => {
+        cell.onclick = () => openDetail(cell, Number(cell.dataset.fileId));
+      });
     } catch (e) {
       resultsEl.innerHTML = `<p class="error-box">検索に失敗しました: ${e.detail || e}</p>`;
     }

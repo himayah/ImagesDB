@@ -39,6 +39,8 @@ label { font-size: 13px; display: block; margin: 8px 0 4px; }
 .thumb-cell img { width: 160px; height: 160px; object-fit: cover; border-radius: 6px; background: #ddd; }
 .thumb-cell .meta { font-size: 11px; color: #555; word-break: break-all; }
 .thumb-cell .score { font-size: 11px; color: #2563eb; font-weight: 600; }
+.thumb-cell img { border: 3px solid transparent; box-sizing: border-box; }
+.thumb-cell.selected img { border-color: #2563eb; }
 
 .tabs { display: flex; gap: 6px; margin-bottom: 10px; }
 .tab { padding: 6px 12px; border-radius: 6px; cursor: pointer; background: #e5e7eb; font-size: 13px; }
