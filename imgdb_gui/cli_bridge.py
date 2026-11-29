@@ -13,10 +13,15 @@ CREATE_NO_WINDOW = 0x08000000
 
 
 def run_cli_json(args: list[str], config_path: Path) -> tuple[int, dict | None, str]:
-    """戻り値: (終了コード, JSON(あれば), 標準エラー出力)。"""
+    """戻り値: (終了コード, JSON(あれば), 標準エラー出力)。
+    encoding="utf-8"を明示する: imgdb.cli側は常にUTF-8で標準出力/標準エラー出力へ
+    書き込むため(cli.py main()参照)、ここで明示しないとPythonはOSのANSIコードページ
+    (日本語環境ではcp932)でデコードしようとし、ファイル名にcp932で表現できない文字が
+    含まれているだけでUnicodeDecodeErrorになる。"""
     command = [python_executable(), "-m", "imgdb.cli", "--config", str(config_path), *args]
     proc = subprocess.run(
-        command, capture_output=True, text=True, creationflags=CREATE_NO_WINDOW, env=python_env()
+        command, capture_output=True, text=True, encoding="utf-8",
+        creationflags=CREATE_NO_WINDOW, env=python_env()
     )
     data = None
     if proc.stdout.strip():

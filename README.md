@@ -22,7 +22,7 @@
 |---|---|
 | [ImageDB_Architecture_Proposal.md](./ImageDB_Architecture_Proposal.md) | 最初の構成案。要件整理、基本アーキテクチャ、既存OSS(rclip/immich/digiKam/Hydrus)との比較検討、大規模化に向けた見直し、規模・DB構築時間の見積もり |
 | [ImageDB_BasicDesign.md](./ImageDB_BasicDesign.md)(Rev.2) | 基本設計書。実機でのGPU/CUDA・ライブラリ検証結果、DBスキーマ、パイプライン構成、ベクトルインデックス運用方針(3段階構成)、バックアップ方針、受け入れ基準、段階的デリバリー計画、工数見積もり |
-| [ImageDB_DetailedDesign.md](./ImageDB_DetailedDesign.md)(Rev.13) | 詳細設計書。確定DDL、状態遷移、重複ファイル処理、モジュール別インターフェース定義、CLI仕様確定版(config探索順序・GPU利用不可時の挙動・進捗表示・JSON出力スキーマ・config validate・多重起動防止・DB保存先の安全な移行(config relocate-ssd)・backup runの再実行安全性・フォルダ単位のスキャン対象・drives rename/delete を含む)、テスト計画、Phase1実装順序 |
+| [ImageDB_DetailedDesign.md](./ImageDB_DetailedDesign.md)(Rev.14) | 詳細設計書。確定DDL、状態遷移、重複ファイル処理、モジュール別インターフェース定義、CLI仕様確定版(config探索順序・GPU利用不可時の挙動・進捗表示・JSON出力スキーマ・config validate・多重起動防止・DB保存先の安全な移行(config relocate-ssd)・backup runの再実行安全性・フォルダ単位のスキャン対象・drives rename/delete を含む)、テスト計画、Phase1実装順序 |
 | [ImageDB_CLI_Manual.md](./ImageDB_CLI_Manual.md)(Rev.10) | CLI取扱説明書。前提ハードウェア、導入手順、起動前設定、操作手順(DB保存先の移行手順を含む)、エラー対処、環境への影響(Phase1実装完了後を想定) |
 | [ImageDB_GUI_Design.md](./ImageDB_GUI_Design.md)(Rev.8) | GUIラッパー設計書。FastAPI+pywebviewによるアーキテクチャ、画面構成、CLIとの連携方式(subprocess+JSON出力+DB直接参照、Job Objectによる子プロセス連動終了)、エラー表示、設定画面(DB保存先の移行ウィザードを含む) |
 | [ImageDB_GUI_Manual.md](./ImageDB_GUI_Manual.md) | GUI取扱説明書。画面構成に基づく設計モックアップ画像付きで、画面遷移を追って操作手順を説明(実装前のため実機スクリーンショットではない) |

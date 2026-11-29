@@ -96,6 +96,7 @@ class JobManager:
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
             text=True,
+            encoding="utf-8",  # imgdb.cli側は常にUTF-8で書き込む(cli.py main()参照)
             env=python_env(),
         )
         job_handle = _create_job_object()

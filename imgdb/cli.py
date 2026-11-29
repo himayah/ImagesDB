@@ -117,6 +117,17 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    # 標準出力/標準エラー出力の文字コードを常にUTF-8にする。標準出力が実際の
+    # コンソールではなくパイプ/キャプチャに繋がれている場合(GUIラッパーが
+    # subprocess.run(capture_output=True)で起動する場合は常にこれに該当する)、
+    # Pythonは既定でOSのANSIコードページ(日本語環境ではcp932)を使おうとするため、
+    # ファイル名にcp932で表現できない文字(ドイツ語のウムラウト、キリル文字等)が
+    # 含まれているだけでUnicodeEncodeErrorが発生し、--format jsonの出力全体が
+    # 壊れてGUI側に「検索に失敗しました」として表示されてしまう(実際にはGUI・CLI
+    # どちらのバグでもなく、検索結果自体は正しく得られていた)。
+    sys.stdout.reconfigure(encoding="utf-8")
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+
     parser = build_parser()
     args = parser.parse_args(argv)
 
