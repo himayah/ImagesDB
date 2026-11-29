@@ -3,13 +3,15 @@ PRAGMA journal_mode = WAL;
 
 CREATE TABLE IF NOT EXISTS drives (
     drive_id        INTEGER PRIMARY KEY AUTOINCREMENT,
-    volume_guid     TEXT NOT NULL UNIQUE,
+    volume_guid     TEXT NOT NULL,
+    subpath         TEXT NOT NULL DEFAULT '',
     volume_serial   TEXT,
     label           TEXT,
     capacity_bytes  INTEGER,
     first_seen_at   TEXT NOT NULL,
     last_seen_at    TEXT,
-    notes           TEXT
+    notes           TEXT,
+    UNIQUE(volume_guid, subpath)
 );
 
 CREATE TABLE IF NOT EXISTS files (

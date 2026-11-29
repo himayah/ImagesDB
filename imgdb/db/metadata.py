@@ -44,6 +44,7 @@ class FileRecord:
 class DriveRecord:
     drive_id: int
     volume_guid: str
+    subpath: str
     volume_serial: str | None
     label: str | None
     capacity_bytes: int | None
@@ -69,6 +70,49 @@ class MetadataDB:
             self.conn.execute("ALTER TABLE scan_sessions ADD COLUMN files_total INTEGER")
         except sqlite3.OperationalError:
             pass  # 既に存在する(新規作成したDBではCREATE TABLE側で既に定義済み)
+        self._migrate_drives_subpath()
+
+    def _migrate_drives_subpath(self) -> None:
+        """【フォルダ指定スキャン対応で追加】drives.subpathが無い旧スキーマのDB(試運転中に
+        既に作られたもの)を、volume_guid単体のUNIQUE制約からUNIQUE(volume_guid, subpath)へ
+        作り直す。SQLiteはUNIQUE制約の変更をALTER TABLEでサポートしないためテーブル再構築
+        が必要。単純に`drives`をRENAMEすると、SQLiteが`files.drive_id`等のREFERENCES先の
+        テーブル名まで自動で「drives_old_migration」へ書き換えてしまい、そのテーブルを
+        DROPした時点でFOREIGN KEY制約違反になる(旧名で動作確認済みの既知の挙動)。
+        これを避けるため、先に新スキーマのテーブルを別名(drives_v2)で作ってデータを
+        コピーし、`drives`(旧テーブル。一度もRENAMEしていないので他テーブルのREFERENCES
+        テキストは常に素の"drives"のまま)をDROPしてから、drives_v2をdrivesへRENAMEする
+        (このRENAMEは「drives_v2を参照する他テーブル」を探すが、そもそも存在しないため
+        files側のREFERENCESテキストは最初から最後まで一切書き換わらない)。"""
+        cols = [r["name"] for r in self.conn.execute("PRAGMA table_info(drives)").fetchall()]
+        if "subpath" in cols:
+            return
+        self.conn.execute("PRAGMA foreign_keys = OFF")
+        try:
+            self.conn.executescript(
+                """
+                CREATE TABLE drives_v2 (
+                    drive_id        INTEGER PRIMARY KEY AUTOINCREMENT,
+                    volume_guid     TEXT NOT NULL,
+                    subpath         TEXT NOT NULL DEFAULT '',
+                    volume_serial   TEXT,
+                    label           TEXT,
+                    capacity_bytes  INTEGER,
+                    first_seen_at   TEXT NOT NULL,
+                    last_seen_at    TEXT,
+                    notes           TEXT,
+                    UNIQUE(volume_guid, subpath)
+                );
+                INSERT INTO drives_v2 (drive_id, volume_guid, subpath, volume_serial, label,
+                                        capacity_bytes, first_seen_at, last_seen_at, notes)
+                  SELECT drive_id, volume_guid, '', volume_serial, label,
+                         capacity_bytes, first_seen_at, last_seen_at, notes FROM drives;
+                DROP TABLE drives;
+                ALTER TABLE drives_v2 RENAME TO drives;
+                """
+            )
+        finally:
+            self.conn.execute("PRAGMA foreign_keys = ON")
 
     def close(self) -> None:
         self.conn.close()
@@ -80,27 +124,36 @@ class MetadataDB:
         self.close()
 
     # --- drives ---
-    def register_drive(self, volume_guid: str, label: str, capacity_bytes: int) -> int:
+    def register_drive(self, volume_guid: str, label: str, capacity_bytes: int, subpath: str = "") -> int:
+        """subpath=''はドライブ全体、それ以外はボリュームルートからの相対パス
+        (rel_pathと同じ'/'正規化)。同じ(volume_guid, subpath)の組で再登録した場合は
+        既存行をupdateする(フォルダ対応前からの既存の挙動をそのまま拡張)。"""
         now = _now()
-        cur = self.conn.execute(
-            "INSERT INTO drives(volume_guid, label, capacity_bytes, first_seen_at, last_seen_at) "
-            "VALUES (?, ?, ?, ?, ?) "
-            "ON CONFLICT(volume_guid) DO UPDATE SET label=excluded.label, "
+        self.conn.execute(
+            "INSERT INTO drives(volume_guid, subpath, label, capacity_bytes, first_seen_at, last_seen_at) "
+            "VALUES (?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(volume_guid, subpath) DO UPDATE SET label=excluded.label, "
             "capacity_bytes=excluded.capacity_bytes, last_seen_at=excluded.last_seen_at",
-            (volume_guid, label, capacity_bytes, now, now),
+            (volume_guid, subpath, label, capacity_bytes, now, now),
         )
-        row = self.conn.execute("SELECT drive_id FROM drives WHERE volume_guid = ?", (volume_guid,)).fetchone()
+        row = self.conn.execute(
+            "SELECT drive_id FROM drives WHERE volume_guid = ? AND subpath = ?", (volume_guid, subpath)
+        ).fetchone()
         return row["drive_id"]
 
     def touch_drive(self, drive_id: int) -> None:
         self.conn.execute("UPDATE drives SET last_seen_at = ? WHERE drive_id = ?", (_now(), drive_id))
 
-    def resolve_drive_root(self, volume_guid: str) -> Path | None:
+    def resolve_drive_root(self, volume_guid: str, subpath: str = "") -> Path | None:
         from imgdb.ops.volume import list_mounted_drives
 
         for letter, guid in list_mounted_drives().items():
             if guid == volume_guid:
-                return Path(letter + "\\")
+                root = Path(letter + "\\")
+                if not subpath:
+                    return root
+                target = root / subpath
+                return target if target.is_dir() else None
         return None
 
     def list_drives(self) -> list[DriveRecord]:
@@ -110,6 +163,34 @@ class MetadataDB:
     def get_drive_by_label(self, label: str) -> DriveRecord | None:
         row = self.conn.execute("SELECT * FROM drives WHERE label = ?", (label,)).fetchone()
         return DriveRecord(**{k: row[k] for k in row.keys()}) if row else None
+
+    def get_drive_by_id(self, drive_id: int) -> DriveRecord | None:
+        row = self.conn.execute("SELECT * FROM drives WHERE drive_id = ?", (drive_id,)).fetchone()
+        return DriveRecord(**{k: row[k] for k in row.keys()}) if row else None
+
+    def rename_drive(self, drive_id: int, new_label: str) -> None:
+        """new_labelが他のdrive_idで既に使われていれば拒否する(DBレベルのUNIQUE制約は
+        張らず、アプリ層でチェックする。既存DBへのALTER TABLEが不要で済み、分かりやすい
+        エラーメッセージも出せるため)。"""
+        existing = self.get_drive_by_label(new_label)
+        if existing is not None and existing.drive_id != drive_id:
+            raise ValueError(f"ラベル「{new_label}」は既にドライブID {existing.drive_id} で使われています")
+        if self.get_drive_by_id(drive_id) is None:
+            raise ValueError(f"ドライブID {drive_id} は登録されていません")
+        self.conn.execute("UPDATE drives SET label = ? WHERE drive_id = ?", (new_label, drive_id))
+
+    def list_file_ids_by_drive(self, drive_id: int) -> list[int]:
+        """statusを問わず、そのドライブに属する全file_idを返す(ドライブ削除用)。"""
+        rows = self.conn.execute("SELECT file_id FROM files WHERE drive_id = ?", (drive_id,)).fetchall()
+        return [r["file_id"] for r in rows]
+
+    def purge_drive(self, drive_id: int) -> None:
+        """ドライブ登録そのものを削除する。呼び出し前にfiles側の個々の行は
+        (サムネイル・ベクトル削除やcanonical昇格を伴うため)_delete_file()で
+        処理済みであることを前提とし、ここでは残った行・参照を物理的に削除するだけ。"""
+        self.conn.execute("DELETE FROM files WHERE drive_id = ?", (drive_id,))
+        self.conn.execute("DELETE FROM scan_sessions WHERE drive_id = ?", (drive_id,))
+        self.conn.execute("DELETE FROM drives WHERE drive_id = ?", (drive_id,))
 
     # --- files ---
     def find_by_content_hash(self, content_hash: str) -> list[FileRecord]:

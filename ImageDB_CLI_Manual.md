@@ -1,9 +1,9 @@
-# imgdb CLI 取扱説明書(Rev.8)
+# imgdb CLI 取扱説明書(Rev.9)
 
 外付けHDD画像管理・類似検索システム「imgdb」の、CLI(コマンドラインツール)としての取扱説明書です。
 
 > [!NOTE]
-> 本書は[基本設計書](./ImageDB_BasicDesign.md)(Rev.2)・[詳細設計書](./ImageDB_DetailedDesign.md)(Rev.12)で確定した仕様に基づいて作成したマニュアルです。Phase1実装(imgdb本体)は完了しています。実際の挙動(エラーメッセージの文言、出力フォーマットの細部など)に差異が見つかった場合は本書を実機に合わせて更新してください。
+> 本書は[基本設計書](./ImageDB_BasicDesign.md)(Rev.2)・[詳細設計書](./ImageDB_DetailedDesign.md)(Rev.13)で確定した仕様に基づいて作成したマニュアルです。Phase1実装(imgdb本体)は完了しています。実際の挙動(エラーメッセージの文言、出力フォーマットの細部など)に差異が見つかった場合は本書を実機に合わせて更新してください。
 >
 > **Rev.2での変更**: Rev.1執筆時に見つかった3つの未決事項(config.yamlの探索順序、GPU/CUDA利用不可時の挙動、長時間実行コマンドの進捗表示形式)は、詳細設計書Rev.4で仕様として確定しました。本書もそれに合わせて該当箇所(3.3章・4.1章・5.2章・7章)を更新しています。
 >
@@ -18,6 +18,8 @@
 > **Rev.7での変更**: Phase1実装を試運転したところ2つの実装上の欠陥が見つかり、解決しました。(1) `config validate`サブコマンドが`--config`を独自に再定義していたため、GUIの流儀(`imgdb --config <path> config validate`)で呼び出すとargparseの仕様により親の`--config`値が上書きされ、検証対象が別のconfig.yamlになってしまう欠陥(3.2章の例を修正)。(2) `scan`の進捗表示が対象ファイルの総数を把握していなかったため、GUIのプログレスバーが全く動かず件数のみの表示になっていた欠陥。`scan_sessions.files_total`を追加し、1行進捗表示・GUIのバーグラフともに進捗率(%)を表示できるようにしました(詳細設計書Rev.10、本書5.2章)。(3) GUIの「中断」ボタンがスキャンを全く停止できない欠陥。Python 3.12のWindows版venv特有の中継プロセスが挟まることでCTRL_BREAK_EVENTが実際にスキャンを実行しているプロセスまで届いていなかったため、中継無しの直接起動に修正しました(詳細設計書Rev.11)。
 >
 > **Rev.8での変更**: 「対象ファイル数の計測に時間がかかる環境では、計測が終わるまでスキャンの開始そのものが待たされる」という指摘を受け、計測をスキャン本体とは別スレッドで並行して行うよう変更しました(詳細設計書Rev.12)。これにより計測の遅さがスキャン開始の遅さに直結することはなくなりましたが、計測が終わるまでの間は進捗率(%)の分母(対象ファイル総数)が暫定値のまま増え続け、進捗率が一時的に下がって見えることがあります。本書5.2章を更新しています。
+>
+> **Rev.9での変更**: 「ドライブ全体しか登録できない」「登録後の表示名を変更できない」「登録を削除できない」という3点の要望により、詳細設計書Rev.13で`drives register --path`がドライブのルートだけでなく任意のフォルダも受け付けるようになり、`drives rename`・`drives delete`コマンドが追加されました。`scan`にも`--drive-id`(表示名の変更に影響されない内部ID指定)が追加されています。本書5.1章・5.2章・7章・8.5章を更新しています。
 
 ---
 
@@ -264,14 +266,33 @@ flowchart LR
 ### 5.1 ドライブ管理
 
 ```powershell
-# 新しいドライブを登録する
+# 新しいドライブ(ルート全体)を登録する
 imgdb drives register --path D:\ --label "HDD-01"
 
-# 登録済みドライブの一覧を見る
+# フォルダ単位で登録することもできる(配下を再帰的にスキャン対象にする)【Rev.9で追加】
+imgdb drives register --path D:\Photos\2024 --label "2024年の写真"
+
+# 登録済みドライブ/フォルダの一覧を見る(1列目がdrive_id)
 imgdb drives list
 
 # 他のプログラム(GUIラッパー等)から読み込みたい場合はJSON形式でも出力できる
 imgdb drives list --format json
+```
+
+表示名(ラベル)は後から変更できる。`--drive-id`には`drives list`の1列目に表示されるIDを指定する(ラベルは変更されうるため、識別には常にこの内部IDを使う)。
+
+```powershell
+imgdb drives rename --drive-id 1 --label "2024年の写真(整理後)"
+```
+
+登録を削除すると、そのドライブ/フォルダからスキャンした分のメタデータ・サムネイル・類似検索用データがDBから完全に削除される(元画像のファイルそのものは一切削除されない)。既定はdry-run(件数だけ表示し何も変更しない)で、`--yes`を付けて初めて実行される。元に戻せないため、`--yes`を付ける前に必ず件数を確認すること。
+
+```powershell
+# まずは何件削除されるかを確認する(dry-run、何も変更しない)
+imgdb drives delete --drive-id 1
+
+# 確認した上で実際に削除する
+imgdb drives delete --drive-id 1 --yes
 ```
 
 ### 5.2 スキャン(画像の取り込み)
@@ -279,7 +300,12 @@ imgdb drives list --format json
 ```powershell
 # 登録済みラベルを指定してスキャン
 imgdb scan --drive HDD-01
+
+# drive_idを指定することもできる(ラベルが変更されても影響を受けない)【Rev.9で追加】
+imgdb scan --drive-id 1
 ```
+
+`--drive`と`--drive-id`はどちらか一方だけを指定する(両方指定するとエラー)。
 
 - 初回はフルスキャン、2回目以降は自動的に差分(増分)スキャンになる(基本設計書8章)
 - 明示的にフルスキャンし直したい場合は `--full` を付ける
@@ -413,7 +439,9 @@ GUIラッパーから行う場合は、設定画面のウィザードで移行�
 | SSD/HDDの空き容量が不足している | (OSのI/Oエラー、終了コード1) | 空き容量を確保してから再実行する。スキャンは途中から再開可能 |
 | GPUが認識されない/CUDAが使えない状態で`scan`や`search text/image/similar`を実行した | `GpuNotAvailableError` / 終了コード5(詳細設計書9章) | `python -c "import torch; print(torch.cuda.is_available())"`で`False`なら2.5節の手順をやり直す。GPUを使わずそのまま(低速で)動かしたい場合は、config.yamlの`model.clip.device`を`"cuda"`から`"cpu"`に変更する(その場合はエラーにならず、警告ログのみで続行される) |
 | `confirm-delete`で`--file-id`も`--all-reviewed`も指定しなかった | 終了コード2 | いずれか一方を指定して再実行する |
-| 既に同じSSD(`ssd_root`)に対して`scan`/`index migrate`/`maintenance confirm-delete --yes`/`config relocate-ssd`のいずれかが実行中だった(多重起動) | `AlreadyRunningError` / 終了コード6(詳細設計書8.7章・9章・**Rev.4で追加**) | 実行中のジョブが終わるまで待って再実行する。ロックはOSが自動管理するため、前回の実行が正常終了・強制終了のいずれであっても、プロセスが終了した時点で既に解放されている。`imgdb.lock`ファイル自体を手動で削除する必要はない(8.5章)。このエラーが出続ける場合は、タスクマネージャで本当に別のimgdbプロセスが動いていないか確認する |
+| `drives rename`で指定した`--drive-id`が登録されていない、または新しいラベルが別のdrive_idで既に使われている**【Rev.9で追加】** | 終了コード2 | `drives list`で正しいdrive_idを確認する。ラベル重複の場合は別の表示名を指定する |
+| `drives delete`/`scan --drive-id`で指定した`--drive-id`が登録されていない**【Rev.9で追加】** | 終了コード2 | `drives list`で正しいdrive_idを確認する |
+| 既に同じSSD(`ssd_root`)に対して`scan`/`index migrate`/`maintenance confirm-delete --yes`/`config relocate-ssd`/`drives delete --yes`**【Rev.9で追加】**のいずれかが実行中だった(多重起動) | `AlreadyRunningError` / 終了コード6(詳細設計書8.7章・9章・**Rev.4で追加**) | 実行中のジョブが終わるまで待って再実行する。ロックはOSが自動管理するため、前回の実行が正常終了・強制終了のいずれであっても、プロセスが終了した時点で既に解放されている。`imgdb.lock`ファイル自体を手動で削除する必要はない(8.5章)。このエラーが出続ける場合は、タスクマネージャで本当に別のimgdbプロセスが動いていないか確認する |
 | `config relocate-ssd`の移行先フォルダが空でない、または空き容量が不足している | `RelocationError` / 終了コード2(詳細設計書8.7章・9章・**Rev.5で追加**) | 空のフォルダを指定し直す、または空き容量を確保してから再実行する。移行元・移行先のいずれも変更されていない |
 | `config relocate-ssd`のコピーまたは整合性検証に失敗した | `RelocationError` / 終了コード1(**Rev.5で追加**) | ログを確認する。移行元は無傷のまま残っているため、問題を解消してから同じ`--dest`で再実行すればよい(移行先に残った不完全なコピーは自動的に消去されてからやり直される) |
 | `config relocate-ssd`を二段階の`Ctrl+C`で利用者自身が中断した | 終了コード3(5.9章・**Rev.5で追加**) | 中断は安全に行われており、移行元は無傷。再開はできないため、やり直す場合は同じコマンドを再実行する(最初から) |
@@ -448,8 +476,8 @@ GUIラッパーから行う場合は、設定画面のウィザードで移行�
 
 ### 8.5 多重起動の防止【Rev.4で追加】
 
-`imgdb scan`・`imgdb index migrate`・`imgdb maintenance confirm-delete --yes`・`imgdb config relocate-ssd`(**Rev.5で追加**)は、同一のSSD(`ssd_root`)に対して同時に1つしか実行できない(詳細設計書8.7章)。これらのコマンドを実行すると`<ssd_root>\imgdb.lock`という空のロック用ファイルが(無ければ)作られ、どのプロセスがロックを保持しているかをOSが管理する。既に他のimgdbプロセスが実行中の状態で上記コマンドを実行すると、待たされることなく即座に`AlreadyRunningError`(終了コード6、7章)で終了する。
+`imgdb scan`・`imgdb index migrate`・`imgdb maintenance confirm-delete --yes`・`imgdb config relocate-ssd`(**Rev.5で追加**)・`imgdb drives delete --yes`(**Rev.9で追加**)は、同一のSSD(`ssd_root`)に対して同時に1つしか実行できない(詳細設計書8.7章)。これらのコマンドを実行すると`<ssd_root>\imgdb.lock`という空のロック用ファイルが(無ければ)作られ、どのプロセスがロックを保持しているかをOSが管理する。既に他のimgdbプロセスが実行中の状態で上記コマンドを実行すると、待たされることなく即座に`AlreadyRunningError`(終了コード6、7章)で終了する。
 
 このロックはOSのファイルハンドルに紐づくものであり、ファイルの「存在」そのものがロックではない。そのため、プロセスがどのように終了しても(正常終了・`Ctrl+C`・タスクマネージャでの強制終了・クラッシュ・電源断)、OSがプロセス終了時に必ず解放する。**`imgdb.lock`ファイル自体を手動で削除したり、ロックを解除する操作を行う必要は一切無い**(削除しても解決しない場合は、本当に他のimgdbプロセスがまだ動いていないかタスクマネージャで確認すること)。
 
-なお、`imgdb backup run`・`maintenance gc-thumbnails`/`check-consistency`/`review-missing`・`drives register`/`list`はこのロックの対象外であり、`scan`実行中でも従来通り並行して実行できる(5.6章、詳細設計書12.2章)。
+なお、`imgdb backup run`・`maintenance gc-thumbnails`/`check-consistency`/`review-missing`・`drives register`/`list`/`rename`・`drives delete`のdry-run(--yes無し)はこのロックの対象外であり、`scan`実行中でも従来通り並行して実行できる(5.6章、詳細設計書12.2章)。

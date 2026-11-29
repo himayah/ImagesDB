@@ -26,12 +26,23 @@ function toast(msg, kind = "") {
   setTimeout(() => el.remove(), 6000);
 }
 
-function showModal(message, { confirmLabel = "OK", cancelLabel = "キャンセル", onConfirm, confirmOnly = false } = {}) {
+function escapeAttr(s) {
+  return String(s).replace(/&/g, "&amp;").replace(/"/g, "&quot;");
+}
+
+// inputDefaultを指定すると入力欄付きモーダルになり、onConfirmにその入力値が渡される
+// (表示名変更など、確認だけでなく値の入力も求める操作で使う)。
+function showModal(message, { confirmLabel = "OK", cancelLabel = "キャンセル", onConfirm, confirmOnly = false,
+                                inputDefault = null } = {}) {
   const area = document.getElementById("modal-area");
+  const inputHtml = inputDefault !== null
+    ? `<div style="margin-top:8px"><input id="modal-input" style="width:100%" value="${escapeAttr(inputDefault)}"></div>`
+    : "";
   area.innerHTML = `
     <div class="modal-overlay">
       <div class="modal-box">
         <div>${message}</div>
+        ${inputHtml}
         <div class="actions">
           ${confirmOnly ? "" : `<button class="btn secondary" id="modal-cancel">${cancelLabel}</button>`}
           <button class="btn" id="modal-confirm">${confirmLabel}</button>
@@ -39,7 +50,12 @@ function showModal(message, { confirmLabel = "OK", cancelLabel = "キャンセ�
       </div>
     </div>`;
   const close = () => { area.innerHTML = ""; };
-  document.getElementById("modal-confirm").onclick = () => { close(); if (onConfirm) onConfirm(); };
+  document.getElementById("modal-confirm").onclick = () => {
+    const inputEl = document.getElementById("modal-input");
+    const value = inputEl ? inputEl.value : undefined;
+    close();
+    if (onConfirm) onConfirm(value);
+  };
   const cancelBtn = document.getElementById("modal-cancel");
   if (cancelBtn) cancelBtn.onclick = close;
 }
@@ -168,20 +184,29 @@ views.dashboard = async (el) => {
 
 views.drives = async (el) => {
   const data = await api.get("/api/drives");
-  const rows = (data.drives || []).map((d) =>
-    `<tr><td>${d.label}</td><td>${d.volume_guid}</td><td>${d.last_seen_at || "-"}</td></tr>`
+  const drives = data.drives || [];
+  const rows = drives.map((d) => `
+    <tr>
+      <td>${d.label}</td>
+      <td>${d.subpath ? d.subpath : "(ドライブ全体)"}</td>
+      <td>${d.last_seen_at || "-"}</td>
+      <td>
+        <button class="btn secondary drive-rename" data-id="${d.drive_id}" data-label="${escapeAttr(d.label)}">表示名を変更</button>
+        <button class="btn danger drive-delete" data-id="${d.drive_id}" data-label="${escapeAttr(d.label)}">削除</button>
+      </td>
+    </tr>`
   ).join("");
   el.innerHTML = `
     <h1>ドライブ管理</h1>
     <div class="card">
-      <table><thead><tr><th>ラベル</th><th>ボリュームGUID</th><th>最終確認</th></tr></thead>
-      <tbody>${rows || "<tr><td colspan=3 class='muted'>登録済みドライブがありません</td></tr>"}</tbody></table>
+      <table><thead><tr><th>ラベル</th><th>対象</th><th>最終確認</th><th>操作</th></tr></thead>
+      <tbody>${rows || "<tr><td colspan=4 class='muted'>登録済みドライブ/フォルダがありません</td></tr>"}</tbody></table>
     </div>
     <div class="card">
-      <h2>ドライブを追加</h2>
-      <label>フォルダ(ドライブのルート、例: D:\\)</label>
+      <h2>ドライブ/フォルダを追加</h2>
+      <label>フォルダ(ドライブのルート、または任意のフォルダ。配下を再帰的にスキャン対象にする)</label>
       <div style="display:flex; gap:8px;">
-        <input id="drive-path" style="flex:1" placeholder="D:\\">
+        <input id="drive-path" style="flex:1" placeholder="D:\\ または D:\\Photos\\2024">
         <button class="btn secondary" id="pick-drive-path">選択</button>
       </div>
       <label>ラベル</label>
@@ -195,19 +220,69 @@ views.drives = async (el) => {
     if (!path || !label) { toast("フォルダとラベルを入力してください", "warn"); return; }
     try {
       await api.post("/api/drives/register", { path, label });
-      toast("ドライブを登録しました");
+      toast("登録しました");
       render("drives");
     } catch (e) {
       toast("登録に失敗しました: " + (e.detail || e), "error");
     }
   };
+
+  document.querySelectorAll(".drive-rename").forEach((btn) => {
+    btn.onclick = () => {
+      const driveId = Number(btn.dataset.id);
+      showModal(`新しい表示名を入力してください(「${btn.dataset.label}」)`, {
+        confirmLabel: "変更する",
+        inputDefault: btn.dataset.label,
+        onConfirm: async (newLabel) => {
+          if (!newLabel || newLabel === btn.dataset.label) return;
+          try {
+            await api.post("/api/drives/rename", { drive_id: driveId, label: newLabel });
+            toast("表示名を変更しました");
+            render("drives");
+          } catch (e) {
+            toast("変更に失敗しました: " + (e.detail || e), "error");
+          }
+        },
+      });
+    };
+  });
+
+  document.querySelectorAll(".drive-delete").forEach((btn) => {
+    btn.onclick = async () => {
+      const driveId = Number(btn.dataset.id);
+      let fileCount = "?";
+      try {
+        const preview = await api.get(`/api/drives/${driveId}/delete-preview`);
+        fileCount = preview.file_count;
+      } catch (e) { /* 件数取得に失敗しても確認自体は出す */ }
+      showModal(
+        `「${btn.dataset.label}」を削除します。これまでスキャンしたデータ(${fileCount}件のファイル分の` +
+        `メタデータ・サムネイル・類似検索用データ)がDBから削除されます(元画像のファイルそのものは` +
+        `削除されません)。元に戻せません。削除しますか?`,
+        {
+          confirmLabel: "削除する",
+          onConfirm: async () => {
+            try {
+              await api.post("/api/drives/delete", { drive_id: driveId });
+              toast("削除しました");
+              render("drives");
+            } catch (e) {
+              toast("削除に失敗しました: " + (e.detail || e), "error");
+            }
+          },
+        }
+      );
+    };
+  });
 };
 
 // --- スキャン ---
 
 views.scan = async (el) => {
   const drivesData = await api.get("/api/drives");
-  const options = (drivesData.drives || []).map((d) => `<option value="${d.label}">${d.label}</option>`).join("");
+  const options = (drivesData.drives || [])
+    .map((d) => `<option value="${d.drive_id}">${d.label}${d.subpath ? ` (${d.subpath})` : ""}</option>`)
+    .join("");
   el.innerHTML = `
     <h1>スキャン</h1>
     <div class="card">
@@ -233,11 +308,11 @@ views.scan = async (el) => {
   }
 
   document.getElementById("scan-start").onclick = async () => {
-    const drive_label = document.getElementById("scan-drive").value;
+    const drive_id = Number(document.getElementById("scan-drive").value);
     const full = document.getElementById("scan-full").checked;
-    if (!drive_label) { toast("ドライブを選択してください", "warn"); return; }
+    if (!drive_id) { toast("ドライブを選択してください", "warn"); return; }
     try {
-      const { job_id } = await api.post("/api/scan", { drive_label, full });
+      const { job_id } = await api.post("/api/scan", { drive_id, full });
       currentJobId = job_id;
       startPolling();
     } catch (e) {

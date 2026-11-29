@@ -38,9 +38,18 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--label", required=True)
     lst = drives.add_parser("list")
     lst.add_argument("--format", choices=["table", "json"], default="table")
+    rn = drives.add_parser("rename")
+    rn.add_argument("--drive-id", required=True, type=int)
+    rn.add_argument("--label", required=True)
+    dl = drives.add_parser("delete")
+    dl.add_argument("--drive-id", required=True, type=int)
+    dl.add_argument("--yes", action="store_true")
+    dl.add_argument("--format", choices=["table", "json"], default="table")
 
     scan = sub.add_parser("scan")
-    scan.add_argument("--drive", required=True)
+    scan_target = scan.add_mutually_exclusive_group(required=True)
+    scan_target.add_argument("--drive")
+    scan_target.add_argument("--drive-id", type=int)
     scan.add_argument("--full", action="store_true")
 
     search = sub.add_parser("search").add_subparsers(dest="subcommand")
@@ -156,7 +165,7 @@ def dispatch(args, cfg: AppConfig, config_path: Path) -> int:
     if args.command == "scan":
         from imgdb.scan.runner import run_scan
 
-        return run_scan(cfg, args.drive, args.full, args.quiet)
+        return run_scan(cfg, args.drive, args.drive_id, args.full, args.quiet)
     if args.command == "search":
         return _cmd_search(args, cfg)
     if args.command == "export":
@@ -177,28 +186,95 @@ def dispatch(args, cfg: AppConfig, config_path: Path) -> int:
 
 
 def _cmd_drives(args, cfg: AppConfig) -> int:
-    from imgdb.ops.volume import get_volume_guid
-
     with MetadataDB(cfg.metadata_db_path) as db:
         if args.subcommand == "register":
-            guid = get_volume_guid(str(args.path))
-            if guid is None:
-                print(f"ドライブが見つかりません: {args.path}", file=sys.stderr)
-                return 2
-            import shutil
-
-            capacity = shutil.disk_usage(args.path).total
-            db.register_drive(guid, args.label, capacity)
-            return 0
+            return _cmd_drives_register(args, db)
         if args.subcommand == "list":
             rows = db.list_drives()
             if args.format == "json":
                 _print({"drives": [r.__dict__ for r in rows]}, "json")
             else:
                 for r in rows:
-                    print(f"{r.drive_id}\t{r.label}\t{r.volume_guid}\t{r.last_seen_at}")
+                    target = r.subpath or "(ドライブ全体)"
+                    print(f"{r.drive_id}\t{r.label}\t{target}\t{r.volume_guid}\t{r.last_seen_at}")
             return 0
+        if args.subcommand == "rename":
+            try:
+                db.rename_drive(args.drive_id, args.label)
+            except ValueError as e:
+                print(str(e), file=sys.stderr)
+                return 2
+            return 0
+        if args.subcommand == "delete":
+            return _cmd_drives_delete(args, cfg, db)
     return 1
+
+
+def _cmd_drives_register(args, db: MetadataDB) -> int:
+    """--pathはドライブのルート(例: D:\\)でも、その配下の任意のフォルダでもよい。
+    ルートでない場合は、そのフォルダが属するドライブのvolume_guidと、ルートからの
+    相対パス(subpath、rel_pathと同じ'/'正規化)を求めて保存する(詳細設計書Rev.13)。"""
+    import shutil
+
+    from imgdb.ops.volume import get_volume_guid
+
+    path: Path = args.path
+    if not path.is_dir():
+        print(f"フォルダが見つかりません: {path}", file=sys.stderr)
+        return 2
+
+    guid = get_volume_guid(str(path))
+    subpath = ""
+    if guid is None:
+        drive_letter = path.drive
+        if not drive_letter:
+            print(f"ドライブが見つかりません: {path}", file=sys.stderr)
+            return 2
+        guid = get_volume_guid(drive_letter + "\\")
+        if guid is None:
+            print(f"ドライブが見つかりません: {path}", file=sys.stderr)
+            return 2
+        root = Path(drive_letter + "\\").resolve()
+        try:
+            subpath = path.resolve().relative_to(root).as_posix()
+        except ValueError:
+            print(f"フォルダがドライブの配下にありません: {path}", file=sys.stderr)
+            return 2
+
+    capacity = shutil.disk_usage(path).total
+    db.register_drive(guid, args.label, capacity, subpath=subpath)
+    return 0
+
+
+def _cmd_drives_delete(args, cfg: AppConfig, db: MetadataDB) -> int:
+    """--yes無し(既定)はdry-run。既存のmaintenance confirm-deleteと同じ方針
+    (詳細設計書Rev.13)。個々のファイルの削除は既存のops/maintenance.pyの
+    _delete_file()にそのまま委譲し、他ドライブの重複ファイルが参照していた
+    canonical行は資産ロスト防止のため自動的に昇格される。"""
+    from imgdb.ops.maintenance import delete_drive
+
+    if db.get_drive_by_id(args.drive_id) is None:
+        print(f"ドライブID {args.drive_id} は登録されていません", file=sys.stderr)
+        return 2
+
+    with ThumbnailDB(cfg.thumbnails_db_path) as thumb_db:
+        index, _dim = _load_index(cfg, db)
+        if args.yes:
+            try:
+                with acquire_exclusive_lock(cfg.ssd_root):
+                    result = delete_drive(db, thumb_db, index, args.drive_id, execute=True)
+                    if index is not None:
+                        index.save(Path(db.get_vector_index_state("main")["index_file_path"]))
+            except AlreadyRunningError as e:
+                print(str(e), file=sys.stderr)
+                return 6
+        else:
+            result = delete_drive(db, thumb_db, index, args.drive_id, execute=False)
+    if args.format == "json":
+        _print({"file_count": result["file_count"], "executed": args.yes}, "json")
+    else:
+        print(f"{result['file_count']}件 {'削除しました' if args.yes else '(dry-run、--yesで実行)'}")
+    return 0
 
 
 def _load_index(cfg: AppConfig, db: MetadataDB):

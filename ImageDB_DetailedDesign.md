@@ -1,6 +1,6 @@
-# 外付けHDD画像管理・類似検索システム 詳細設計書(Rev.12)
+# 外付けHDD画像管理・類似検索システム 詳細設計書(Rev.13)
 
-基本設計書(Rev.2)承認を受けて確定した詳細設計に対し、技術者レビューで指摘された実装阻害要因・リソース浪費要因を解消。Rev.3では「外部ツールを含めて一貫してCLIとして動作するか」という観点での点検結果を反映。Rev.4では、CLI取扱説明書(ImageDB_CLI_Manual.md)の執筆過程で見つかった3つの未決事項を確定。Rev.5では、GUIラッパー設計書(ImageDB_GUI_Design.md)の設計過程で判明した、CLIの構造化出力(JSON)不足とconfig検証コマンドの欠落を解消。Rev.6では、「強制終了からの再開性・外部ツール利用時のゴミの残留」という観点での点検結果を反映し、多重起動防止の欠落を解消。Rev.7では、SSD未調達のまま試運転を開始し後からSSDを調達した場合の「DB保存先(`ssd_root`)の安全な変更手段」が欠落していることが判明し、これを解消した。Rev.8では、「長時間処理全般について、中断・再開の安全性と、再開できない場合の警告の有無」を点検し、`backup run`の再実行に関する欠陥を解消した。Rev.9では、Phase1実装(imgdbパッケージ)に着手した結果判明した、GUIから書込み系サブプロセスへ「Ctrl+Cと同義の中断信号」を配送する具体的な仕組みを記録した。Rev.10では、試運転でGUIの進捗バーが全く動かないという報告を受けて調査した結果判明した、`scan`の進捗表示が対象ファイルの総数を把握しておらず件数(進行度合いが分からない絶対数)しか出せない、という設計上の抜けを解消した。Rev.11では、試運転でGUIの「中断」ボタンがスキャンを全く止められないという報告を受けて調査した結果判明した、Rev.9で確定した`CTRL_BREAK_EVENT`方式が実機(Python 3.12のvenv環境)では実際には届いていなかったという実装上の欠陥を解消した。Rev.12では、Rev.10で追加した対象ファイル数の計測(scan開始直後に一度ツリー全体を数える)が、計測が終わるまでスキャン本体の開始を待たせてしまうという使い勝手上の問題が見つかり、計測を別スレッドでバックグラウンド化した。
+基本設計書(Rev.2)承認を受けて確定した詳細設計に対し、技術者レビューで指摘された実装阻害要因・リソース浪費要因を解消。Rev.3では「外部ツールを含めて一貫してCLIとして動作するか」という観点での点検結果を反映。Rev.4では、CLI取扱説明書(ImageDB_CLI_Manual.md)の執筆過程で見つかった3つの未決事項を確定。Rev.5では、GUIラッパー設計書(ImageDB_GUI_Design.md)の設計過程で判明した、CLIの構造化出力(JSON)不足とconfig検証コマンドの欠落を解消。Rev.6では、「強制終了からの再開性・外部ツール利用時のゴミの残留」という観点での点検結果を反映し、多重起動防止の欠落を解消。Rev.7では、SSD未調達のまま試運転を開始し後からSSDを調達した場合の「DB保存先(`ssd_root`)の安全な変更手段」が欠落していることが判明し、これを解消した。Rev.8では、「長時間処理全般について、中断・再開の安全性と、再開できない場合の警告の有無」を点検し、`backup run`の再実行に関する欠陥を解消した。Rev.9では、Phase1実装(imgdbパッケージ)に着手した結果判明した、GUIから書込み系サブプロセスへ「Ctrl+Cと同義の中断信号」を配送する具体的な仕組みを記録した。Rev.10では、試運転でGUIの進捗バーが全く動かないという報告を受けて調査した結果判明した、`scan`の進捗表示が対象ファイルの総数を把握しておらず件数(進行度合いが分からない絶対数)しか出せない、という設計上の抜けを解消した。Rev.11では、試運転でGUIの「中断」ボタンがスキャンを全く止められないという報告を受けて調査した結果判明した、Rev.9で確定した`CTRL_BREAK_EVENT`方式が実機(Python 3.12のvenv環境)では実際には届いていなかったという実装上の欠陥を解消した。Rev.12では、Rev.10で追加した対象ファイル数の計測(scan開始直後に一度ツリー全体を数える)が、計測が終わるまでスキャン本体の開始を待たせてしまうという使い勝手上の問題が見つかり、計測を別スレッドでバックグラウンド化した。Rev.13では、ドライブ全体しか登録できない・登録後の表示名を変更できない・登録を削除できない、という3点の要望を受け、スキャン対象をドライブ配下の任意のフォルダまで拡張し、表示名の変更(`drives rename`)・登録と関連データの削除(`drives delete`)を追加した。
 
 ---
 
@@ -53,6 +53,12 @@ Rev.9に続き、試運転中のGUIで「スキャン画面にもともとある
 Rev.10に続き、「試すためにGUIの『中断』ボタンを押したがスキャンが止まらない」という報告を受けて調査したところ、Rev.9で確定した`CTRL_BREAK_EVENT`方式そのものに欠陥が見つかった。原因はPython 3.12のWindows版venvの仕組みにある: `.venv\Scripts\python.exe`は実体のインタプリタではなく、実体(`pyvenv.cfg`の`home`が指す素のPythonインストール)をもう1段子プロセスとして起動するだけの小さな中継バイナリ(venvlauncher)になっている。`subprocess.Popen([sys.executable, "-m", "imgdb.cli", ...])`のように`sys.executable`(常にこの中継バイナリのパスを指す)で起動すると、GUIから見た「直接の子プロセス」は中継バイナリであり、実際に`imgdb.cli`を実行してSIGBREAKハンドラ(Rev.9)を登録しているのは中継バイナリがさらに起動した孫プロセスになる。GUI側のJobManagerは`CREATE_NEW_PROCESS_GROUP`で直接の子プロセス(=中継バイナリ)を起動して`CTRL_BREAK_EVENT`をそこへ送るが、孫プロセスは`CREATE_NEW_PROCESS_GROUP`の対象ではないため信号が届かない。実機のプロセスツリーを確認し、`中断`ボタン操作後も中継バイナリ・孫プロセスのいずれも終了しないことを確認して特定した。`sys._base_executable`(中継バイナリを介さない実体のpython.exeパス。Python 3.11以降で常に利用可能)を直接起動し、`__PYVENV_LAUNCHER__`環境変数(venvlauncher自身が内部で使っているのと同じ、venvのsite-packagesを有効化させる仕組み)を渡すことで、中継無しの直接起動に変更し解決した(`imgdb_gui/pyexec.py`)。これにより`scan`以外の書込み系コマンド(`backup run`・`index migrate`・`maintenance confirm-delete`・`config relocate-ssd`)や、読み取り専用コマンドのsubprocess起動(6章)も同様に中継無しになる。
 
 Rev.11に続き、「対象ファイル数の計測に時間がかかる環境では、計測が終わるまでスキャンそのものの開始が待たされてしまい、画面が止まって見える」という指摘を受けた。Rev.10時点の実装は、計測(`walk_drive`をもう一度辿る)をスキャン本体の処理より前に、同じスレッドで完了させてから処理を始める構成になっており、計測に時間がかかる実データでは起動直後の待ち時間として利用者に見えてしまっていた。計測を別スレッドにし、スキャン本体の処理と並行して進めるよう変更した(`imgdb/scan/walker.py`の`count_files_background()`)。計測スレッドは数え終わるまでの間、約1秒ごとに`scan_sessions.files_total`を更新するため、スキャン開始直後は分母(files_total)が無い「計測しています」表示になり、その後は暫定的な(まだ数え終わっていない)総数で進捗率が表示され、計測が進むにつれて分母が増え、進捗率が一時的に下がって見えることがある(10.2章)。計測スレッドは、スキャン本体が中断・完了・失敗したいずれの場合も停止を指示される(ただし継続中でも daemon スレッドのためプロセス終了時には後始末不要)。
+
+Rev.12に続き、試運転を進める中で「ドライブ全体しか登録できず、フォルダ単位で指定できない」「登録後にラベル(表示名)を変更できない」「登録を削除できない」という3点の要望があった。調査の結果、`drives`テーブルは`volume_guid`に単純なUNIQUE制約があり、同一ボリューム上の複数フォルダを別登録として持てない構造だったこと、`label`がGUI(`<select>`の値)・CLI(`--drive <label>`)・検索結果表示のいずれでも「識別キー」として直接使われており、`drive_id`(既に存在する内部識別子)がGUI層では一度も使われていなかったこと、`get_volume_guid()`(Win32 `GetVolumeNameForVolumeMountPointW`)はボリュームのマウントポイント(ドライブ文字のルート)でなければ失敗し、任意のサブフォルダでは使えないこと、が判明した。Rev.13で以下を解消した。
+
+- **フォルダ単位のスキャン対象**: `drives`に`subpath`(ボリュームルートからの相対パス、空文字=ドライブ全体)を追加し、一意制約を`UNIQUE(volume_guid)`から`UNIQUE(volume_guid, subpath)`に変更した(→3章)。`drives register --path`に渡されたパスがボリュームのルートでない場合、そのパスが属するドライブのルートのvolume_guidと、ルートからの相対パスを求めて保存する(詳細は10.1章)。
+- **表示名の変更**: `drives rename --drive-id <id> --label <new-label>`を追加した(→10.1章)。`drive_id`は新設の識別子ではなく、既存の内部キーをそのまま使う。GUIが`scan`を起動する際も(`<select>`の値・`/api/scan`のボディを含め)`drive_id`を使うよう変更し、表示名の変更が内部参照に影響しないようにした(→9章)。DBレベルのUNIQUE制約は張らず、重複ラベルの拒否はアプリ層(`MetadataDB.rename_drive`)で行う。
+- **登録の削除**: `drives delete --drive-id <id> --yes`(既定はdry-run)を追加した(→10.1章)。個々のファイルの削除は既存の`ops/maintenance.py`の`_delete_file()`(資産ロスト防止ロジックを含む)にそのまま委譲し、その後`files`・`scan_sessions`・`drives`の当該行を物理的に削除する(「DBから削除する」という要望を文字通り満たすのと、`PRAGMA foreign_keys=ON`下でのFK制約を満たすため、既存の個別ファイル削除(status='deleted'の論理削除)とは異なり物理削除にしている)。他ドライブの重複ファイルが削除対象ドライブのcanonical行を参照していた場合も、`_delete_file()`の既存ロジックがそのまま資産ロストを防ぐ。
 
 **本書は設計書であり、Phase1のimgdbパッケージ(CLI)は実装済み。imgdb_gui(GUIラッパー)も試運転可能な段階まで実装済み。**
 
@@ -732,9 +738,11 @@ imgdb = "imgdb.cli:main"
 
 | コマンド | 主な引数 | 終了コード |
 |---|---|---|
-| drives register | --path, --label | 0=成功, 2=パス不正 |
+| drives register | --path(ドライブのルート、または任意のフォルダ**【Rev.13】**), --label | 0=成功, 2=パス不正 |
 | drives list ◆ | --format table\|json | 0 |
-| scan --drive &lt;label&gt; | --full(明示フルスキャン), --quiet(進捗1行表示を抑制) | 0=成功, 3=一部スキップあり, 4=ドライブ未接続, 5=GPU利用不可【Rev.4】, **6=他の書込み操作が実行中【Rev.6】** |
+| **drives rename【Rev.13で追加】** | --drive-id, --label(新しい表示名) | 0=成功, 2=drive_id未登録またはラベル重複 |
+| **drives delete【Rev.13で追加】** | --drive-id, --yes(無指定ならdry-runで対象件数のみ表示), --format table\|json(dry-run・実行結果の件数表示用) | 0=成功(dry-run含む), 2=drive_id未登録, **6=--yes指定時のみ、他の書込み操作が実行中** |
+| scan --drive &lt;label&gt; または --drive-id &lt;id&gt;**【Rev.13】** | --full(明示フルスキャン), --quiet(進捗1行表示を抑制) | 0=成功, 3=一部スキップあり, 4=ドライブ/フォルダ未接続, 5=GPU利用不可【Rev.4】, **6=他の書込み操作が実行中【Rev.6】** |
 | search text/image/similar/dup/meta ◆ | --top-k, --after, --camera, --phash-threshold, --format table\|json | 0, 1, **5=GPU利用不可(text/image/similarのみ。dup/metaはCLIP不使用のため対象外)【Rev.4】** |
 | export --query-id --out | (検索結果のHTML出力。**生成されたHTMLをブラウザで開く行為自体は人間が行うものであり、CLI一貫性の対象外とする**【Rev.3で明記】) | 0, 1 |
 | maintenance check-consistency ◆ | --format table\|json | 0=問題なし, 3=問題検出(ログ参照) |
@@ -747,7 +755,7 @@ imgdb = "imgdb.cli:main"
 | **config validate【Rev.5で追加】** ◆ | --config(省略時は10.0.1章の探索順序)、--format table\|json | **0=有効, 2=ConfigError(詳細をメッセージ表示)** |
 | **config relocate-ssd --dest &lt;path&gt;【Rev.7で追加】** | --dest(移行先フォルダ) | 0=成功(切替完了), 1=コピー失敗または整合性検証失敗【RelocationError、destはそのまま残り移行元は無傷】, 2=移行先が不正(空でない/空き容量不足)【RelocationError】, 3=利用者が中断(二段階Ctrl+Cガード、移行元は無傷・次回は最初から), **6=他の書込み操作が実行中【Rev.6】** |
 
-> **[Rev.6 追加]** 終了コード6(`AlreadyRunningError`、8.7章のops/lock.py)は、`scan`/`index migrate`/`maintenance confirm-delete --yes`/`config relocate-ssd`が同一`ssd_root`に対して多重起動された場合に、処理を一切開始せず即座に返す。`backup run`・`maintenance gc-thumbnails`/`check-consistency`/`review-missing`・`drives register`/`list`はこの対象外であり、`scan`実行中に実行しても従来通りブロックされない(8.7章・12.2章)。
+> **[Rev.6 追加]** 終了コード6(`AlreadyRunningError`、8.7章のops/lock.py)は、`scan`/`index migrate`/`maintenance confirm-delete --yes`/`config relocate-ssd`が同一`ssd_root`に対して多重起動された場合に、処理を一切開始せず即座に返す。`backup run`・`maintenance gc-thumbnails`/`check-consistency`/`review-missing`・`drives register`/`list`はこの対象外であり、`scan`実行中に実行しても従来通りブロックされない(8.7章・12.2章)。**【Rev.13追加】** `drives delete --yes`もこのロックを取る(faissインデックスへの一括書込みを他操作と同時に行わないため)。`drives rename`・`drives delete`のdry-run(--yes無し)はDB書込みを一切行わないためロック対象外。
 >
 > **[Rev.7 追加]** `config relocate-ssd`の終了コード1〜3はいずれも「移行元データは無傷」という点で共通する。1と2はコピー自体が始まらない、または始まってもconfig.yamlを切り替える前に止まるケース、3は利用者自身が明示的に(二段階Ctrl+Cガードを経て)中断したケースである。中断・失敗後にdestへ残った不完全なコピーは、同じ`--dest`で再実行すれば自動的に消去されて最初からやり直される(8.7章のops/relocate.py)。
 
@@ -905,4 +913,4 @@ flowchart LR
 
 ## 14. 次のステップ
 
-本詳細設計書(Rev.12)の内容に基づき、Phase1の実装(上記①〜⑥)は完了している。残るは⑦結合テスト・受け入れテスト(実データでの試運転)。
+本詳細設計書(Rev.13)の内容に基づき、Phase1の実装(上記①〜⑥)は完了している。残るは⑦結合テスト・受け入れテスト(実データでの試運転)。

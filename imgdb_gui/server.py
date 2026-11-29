@@ -124,10 +124,55 @@ def register_drive(body: RegisterDriveBody):
     return {"ok": True}
 
 
+class RenameDriveBody(BaseModel):
+    drive_id: int
+    label: str
+
+
+@app.post("/api/drives/rename")
+def rename_drive(body: RenameDriveBody):
+    _require_cfg()
+    rc, _data, err = run_cli_json(
+        ["drives", "rename", "--drive-id", str(body.drive_id), "--label", body.label], _config_path()
+    )
+    if rc != 0:
+        raise HTTPException(status_code=400, detail=err)
+    return {"ok": True}
+
+
+@app.get("/api/drives/{drive_id}/delete-preview")
+def drive_delete_preview(drive_id: int):
+    """削除確認ダイアログに表示する件数だけを返す(dry-run。何も変更しない)。"""
+    _require_cfg()
+    rc, data, err = run_cli_json(
+        ["drives", "delete", "--drive-id", str(drive_id), "--format", "json"], _config_path()
+    )
+    if rc != 0:
+        raise HTTPException(status_code=400, detail=err)
+    return data
+
+
+class DeleteDriveBody(BaseModel):
+    drive_id: int
+
+
+@app.post("/api/drives/delete")
+def delete_drive_route(body: DeleteDriveBody):
+    """件数がさほど多くないdry-runと同じ処理の延長であり、長時間ジョブではないため、
+    scan等とは異なりjob_manager(非同期ジョブ)は使わずrun_cli_jsonで同期的に呼ぶ。"""
+    _require_cfg()
+    rc, _data, err = run_cli_json(
+        ["drives", "delete", "--drive-id", str(body.drive_id), "--yes"], _config_path()
+    )
+    if rc != 0:
+        raise HTTPException(status_code=400, detail=err)
+    return {"ok": True}
+
+
 # --- スキャン ---
 
 class ScanBody(BaseModel):
-    drive_label: str
+    drive_id: int
     full: bool = False
 
 
@@ -138,7 +183,7 @@ _last_scan_job_id: str | None = None
 def start_scan(body: ScanBody):
     global _last_scan_job_id
     _require_cfg()
-    args = ["scan", "--drive", body.drive_label]
+    args = ["scan", "--drive-id", str(body.drive_id)]
     if body.full:
         args.append("--full")
     job_id = job_manager.start(args, _config_path())

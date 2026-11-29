@@ -32,6 +32,23 @@ def _delete_file(db: MetadataDB, thumb_db: ThumbnailDB, index: VectorIndexBacken
     db.set_status(file_id, "deleted")
 
 
+def delete_drive(db: MetadataDB, thumb_db: ThumbnailDB, index: VectorIndexBackend, drive_id: int,
+                  execute: bool) -> dict:
+    """ドライブ/フォルダの登録を取り消し、そのドライブからスキャンされたデータを
+    DBから完全に削除する(詳細設計書Rev.13)。execute=False(既定)はdry-runで
+    対象件数だけを返す。個々のファイルの削除は_delete_file()にそのまま委譲する:
+    他ドライブの重複ファイルがこのドライブのcanonical行を参照していた場合、
+    _delete_file()が資産ロスト防止のため自動的にcanonicalを昇格させる
+    (Rev.2 Critical-2と同じ経路をそのまま再利用する)。"""
+    file_ids = db.list_file_ids_by_drive(drive_id)
+    if not execute:
+        return {"file_count": len(file_ids)}
+    for file_id in file_ids:
+        _delete_file(db, thumb_db, index, file_id)
+    db.purge_drive(drive_id)
+    return {"file_count": len(file_ids)}
+
+
 def confirm_delete(db: MetadataDB, thumb_db: ThumbnailDB, index: VectorIndexBackend, *,
                     file_ids: list[int] | None, all_reviewed: bool, retention_days: int,
                     execute: bool) -> list[int]:

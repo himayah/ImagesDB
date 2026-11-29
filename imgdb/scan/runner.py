@@ -48,8 +48,9 @@ def _detect_dim(model, device: str) -> int:
     return out.shape[-1]
 
 
-def run_scan(cfg: AppConfig, drive_label: str, full: bool, quiet: bool) -> int:
-    """戻り値はCLI終了コード(0/3/4/5/6)。"""
+def run_scan(cfg: AppConfig, drive_label: str | None, drive_id: int | None, full: bool, quiet: bool) -> int:
+    """戻り値はCLI終了コード(0/3/4/5/6)。drive_label/drive_idのどちらか一方を指定する
+    (GUIラッパー設計書Rev.7: GUIは表示名の変更に影響されないdrive_idを使う)。"""
     import signal
 
     if hasattr(signal, "SIGBREAK"):
@@ -61,13 +62,15 @@ def run_scan(cfg: AppConfig, drive_label: str, full: bool, quiet: bool) -> int:
 
     db = MetadataDB(cfg.metadata_db_path)
     try:
-        drive = db.get_drive_by_label(drive_label)
+        drive = db.get_drive_by_id(drive_id) if drive_id is not None else db.get_drive_by_label(drive_label)
+        display = drive_label if drive_id is None else f"id={drive_id}"
         if drive is None:
-            print(f"ドライブが登録されていません: {drive_label}", file=sys.stderr)
+            print(f"ドライブ/フォルダが登録されていません: {display}", file=sys.stderr)
             return 2
-        root = db.resolve_drive_root(drive.volume_guid)
+        root = db.resolve_drive_root(drive.volume_guid, drive.subpath)
         if root is None:
-            print(f"ドライブが見つかりません: {drive_label}(接続を確認してください)", file=sys.stderr)
+            print(f"ドライブ/フォルダが見つかりません: {drive.label}(接続・フォルダの存在を確認してください)",
+                  file=sys.stderr)
             return 4
         db.touch_drive(drive.drive_id)
 

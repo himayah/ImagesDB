@@ -1,9 +1,9 @@
-# 外付けHDD画像管理・類似検索システム GUIラッパー設計書(Rev.6)
+# 外付けHDD画像管理・類似検索システム GUIラッパー設計書(Rev.7)
 
 imgdb CLIをラップするデスクトップGUIアプリケーションの設計書です。
 
 > [!NOTE]
-> 本書は[基本設計書](./ImageDB_BasicDesign.md)(Rev.2)・[詳細設計書](./ImageDB_DetailedDesign.md)(Rev.12)・[CLI取扱説明書](./ImageDB_CLI_Manual.md)(Rev.7)で確定した仕様を前提にした設計です。imgdb CLI本体(Phase1)・本GUI(imgdb_gui)ともに実装済みで、試運転できる段階にあります。
+> 本書は[基本設計書](./ImageDB_BasicDesign.md)(Rev.2)・[詳細設計書](./ImageDB_DetailedDesign.md)(Rev.13)・[CLI取扱説明書](./ImageDB_CLI_Manual.md)(Rev.9)で確定した仕様を前提にした設計です。imgdb CLI本体(Phase1)・本GUI(imgdb_gui)ともに実装済みで、試運転できる段階にあります。
 >
 > 本書の初版執筆時、GUI対応のためにCLI側に小さな拡張(12章)が必要であることが判明し、**詳細設計書Rev.5で解決済み**です(`--format json`の対象拡大、`imgdb config validate`コマンドの追加)。12章は対応状況を示す記録として残しています。
 >
@@ -16,6 +16,8 @@ imgdb CLIをラップするデスクトップGUIアプリケーションの設�
 > **Rev.5での変更**: Phase1実装(imgdb_gui)に着手した結果、「サブプロセスへ中断信号を送る」(5.3章・9.2章)を実現する具体的な手段がWindowsでは自明でないことが判明しました。コンソールを持たないサブプロセス(3章、`CREATE_NO_WINDOW`)には通常の`Ctrl+C`を外部から送る標準的な方法が無いため、`CREATE_NEW_PROCESS_GROUP`で起動したうえで`CTRL_BREAK_EVENT`を送る方式に確定しました(詳細設計書Rev.9・9章)。CLI側が`SIGBREAK`を`Ctrl+C`と同じ経路に割り当てているため、本書が既に記述していた「CLIのCtrl+Cと同義」という振る舞い自体に変更はありません。
 >
 > **Rev.6での変更**: 試運転で「中断」ボタンを押してもスキャンが全く止まらないという報告を受けて調査したところ、Rev.5で確定した`CTRL_BREAK_EVENT`方式は、Python 3.12のWindows版venv特有の中継プロセス(venvlauncher)が間に挟まることで、実際にSIGBREAKハンドラを持つプロセスまで信号が届いていなかったことが判明しました(詳細設計書Rev.11)。`imgdb_gui/jobs.py`・`imgdb_gui/cli_bridge.py`がサブプロセスを起動する際の実体Pythonの解決方法を修正し(`imgdb_gui/pyexec.py`新設)、中継プロセスを挟まない直接起動に変更しました。3章の「subprocess起動」・9.2章の中断手段そのものの設計(CREATE_NEW_PROCESS_GROUP+CTRL_BREAK_EVENT)自体に変更はなく、起動時に使うPythonインタプリタの解決方法だけが変わります。
+>
+> **Rev.7での変更**: 「ドライブ全体しか登録できない」「登録後の表示名を変更できない」「登録を削除できない」という要望により、詳細設計書Rev.13で`drives register`がフォルダ指定にも対応し、`drives rename`・`drives delete`が追加されました。ドライブ管理画面(5.2章)に表示名変更・削除ボタンを追加し、スキャン画面(5.3章)の`POST /api/scan`は`drive_label`ではなく`drive_id`を送るように変更しました(表示名の変更が内部参照に影響しないようにするため、ラベルではなく既存の内部ID(`drive_id`)を使う)。
 
 ---
 
@@ -53,7 +55,7 @@ Phase1のCLIサブコマンド全てをGUIから操作可能にする。
 
 | CLIサブコマンド | GUIでの扱い |
 |---|---|
-| drives register / list | ○ ドライブ管理画面 |
+| drives register / list / rename / delete【Rev.7で拡張】 | ○ ドライブ管理画面 |
 | scan | ○ スキャン画面(進捗表示付き) |
 | search text/image/similar/dup/meta | ○ 検索画面(サムネイルグリッド) |
 | export | △ GUI自体がグリッド表示を提供するため、HTML出力は「エクスポート」ボタンとして任意機能に留める |
@@ -124,9 +126,11 @@ flowchart LR
 
 登録ドライブ数、総ファイル数、インデックス種別・件数(Flat/HNSW/IVF-PQ、基本設計書13章)、最終スキャン日時をカード表示。実行中のスキャンがあれば進捗バーをここにも表示する。
 
-### 5.2 ドライブ管理
+### 5.2 ドライブ管理【Rev.7で拡張】
 
-登録済みドライブの一覧(ラベル・ボリュームGUID・最終確認日時・容量)。「ドライブを追加」ボタン→フォルダ選択ダイアログ→ラベル入力→`drives register`を実行。
+登録済みドライブ/フォルダの一覧(ラベル・対象(ドライブ全体、またはフォルダのsubpath)・最終確認日時)。「ドライブ/フォルダを追加」ボタン→フォルダ選択ダイアログ(ドライブのルートでも任意のフォルダでもよい)→ラベル入力→`drives register`を実行。
+
+各行に「表示名を変更」「削除」ボタンを持つ。「表示名を変更」は入力欄付き確認モーダル(7章の確認モーダルを拡張)で新しい表示名を受け取り、`drive_id`を指定して`drives rename`を実行する(表示名の変更はラベルのみに影響し、`scan`等の内部参照は`drive_id`を使うため影響を受けない、詳細設計書Rev.13・9章)。「削除」は確認前に`drives delete`のdry-run(件数取得のみ)を呼び、「X件のファイル分のデータが削除されます(元画像は削除されません)」と件数を示した上で確認を求め、確認後に`drives delete --yes`を実行する。
 
 ### 5.3 スキャン
 
@@ -139,7 +143,7 @@ sequenceDiagram
     participant DB as metadata.db
 
     U->>FE: ドライブ選択→「スキャン開始」
-    FE->>BE: POST /api/scan {drive_label}
+    FE->>BE: POST /api/scan {drive_id}
     BE->>CLI: subprocess起動(非同期)
     BE-->>FE: job_id を返す
     loop 1~2秒ごと
