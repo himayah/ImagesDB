@@ -14,6 +14,8 @@ from pathlib import Path
 
 import uvicorn
 
+from imgdb.i18n import set_lang, t
+
 # imgdb-guiはGUIサブシステムのexe(コンソール無し)として起動されるため、
 # sys.stdout/sys.stderrはNoneになる(通常のpythonw.exe起動と同じ)。uvicornの
 # ロギング初期化が内部でsys.stdout.isatty()を呼ぶなど、標準出力が存在する前提の
@@ -77,17 +79,20 @@ def main() -> None:
         tb = traceback.format_exc()
         try:
             log_path = _write_crash_log(tb)
-            detail = f"詳細はログを参照してください: {log_path}"
+            detail = t("gui_see_log_for_details", log_path=log_path)
         except Exception:
-            detail = "詳細のログ書き出しにも失敗しました。"
-        _show_fatal_error(f"imgdb-guiで予期しないエラーが発生し、終了しました。\n{detail}")
+            detail = t("gui_crash_log_write_failed")
+        _show_fatal_error(t("gui_unexpected_error", detail=detail))
         raise
 
 
 def _main() -> None:
     parser = argparse.ArgumentParser(prog="imgdb-gui")
     parser.add_argument("--config", type=Path, default=None)
+    parser.add_argument("--lang", choices=["en", "ja"], default="en",
+                         help="UI/message language (default: en)")
     args = parser.parse_args()
+    set_lang(args.lang)
 
     config_path = args.config or _default_config_path()
 
@@ -116,10 +121,7 @@ def _main() -> None:
         # 起動に失敗してもこれまでは何も確認せずwebviewウィンドウを開いてしまい、
         # 真っ白な(サーバーに繋がらない)ウィンドウだけが表示されていた
         # (コードレビューで発覚)。ここで明確に失敗を伝えて終了する。
-        _show_fatal_error(
-            f"ローカルサーバーの起動に失敗しました(port={port})。\n"
-            "他のアプリがそのポートを使っている可能性があります。"
-        )
+        _show_fatal_error(t("gui_server_start_failed", port=port))
         return
 
     import webview

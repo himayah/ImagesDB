@@ -11,6 +11,7 @@ import time
 from pathlib import Path
 
 from imgdb.config import AppConfig, write_config
+from imgdb.i18n import t
 
 MARKER_IN_PROGRESS = ".imgdb_relocating"
 MARKER_VERIFIED = ".imgdb_relocated_ok"
@@ -47,20 +48,16 @@ def _validate_dest(cfg: AppConfig, dest: Path) -> None:
     # 問題だと伝わらない、コードレビューで発覚)。先に明示的にチェックして分かりやすい
     # メッセージを出す
     if dest.resolve() == cfg.ssd_root.resolve():
-        raise RelocationError("移行先が現在のDB保存先と同じです。別のフォルダを指定してください。")
+        raise RelocationError(t("relocate_dest_same_as_source"))
     dest.mkdir(parents=True, exist_ok=True)
     existing = {p.name for p in dest.iterdir()}
     allowed = {MARKER_IN_PROGRESS, MARKER_VERIFIED, PROGRESS_FILE, *_DATA_SUBDIRS}
     if existing and not existing.issubset(allowed):
-        raise RelocationError(
-            f"移行先フォルダが空ではありません: {dest}。空のフォルダを指定してください。"
-        )
+        raise RelocationError(t("relocate_dest_not_empty", dest=dest))
     source_size = sum(_dir_size(cfg.ssd_root / d) for d in _DATA_SUBDIRS)
     free_space = shutil.disk_usage(dest).free
     if free_space < source_size:
-        raise RelocationError(
-            f"移行先の空き容量が不足しています(必要: {source_size}バイト、空き: {free_space}バイト)。"
-        )
+        raise RelocationError(t("relocate_insufficient_space", need=source_size, free=free_space))
 
 
 class _InterruptGuard:
@@ -96,11 +93,7 @@ class _InterruptGuard:
             self.aborted = True
             return
         self._first_press_at = now
-        print(
-            "\n中断すると次回は最初からコピーをやり直すことになります。"
-            "本当に中断する場合は10秒以内にもう一度Ctrl+Cを押してください。",
-            file=sys.stderr,
-        )
+        print("\n" + t("relocate_interrupt_warning"), file=sys.stderr)
 
 
 def _copy_tree_with_progress(cfg: AppConfig, dest: Path, guard: _InterruptGuard) -> None:
@@ -119,7 +112,7 @@ def _copy_tree_with_progress(cfg: AppConfig, dest: Path, guard: _InterruptGuard)
     last_write = 0.0
     for src_file in files:
         if guard.aborted:
-            raise RelocationAborted("利用者による中断")
+            raise RelocationAborted(t("relocate_user_aborted"))
         rel = src_file.relative_to(cfg.ssd_root)
         dest_file = dest / rel
         dest_file.parent.mkdir(parents=True, exist_ok=True)
@@ -145,7 +138,7 @@ def _verify(cfg: AppConfig, dest: Path) -> None:
         try:
             row = conn.execute("PRAGMA integrity_check").fetchone()
             if row[0] != "ok":
-                raise RelocationFailedError(f"{name} の整合性検証に失敗しました: {row[0]}")
+                raise RelocationFailedError(t("relocate_integrity_check_failed", name=name, result=row[0]))
         finally:
             conn.close()
 
@@ -168,9 +161,7 @@ def _verify(cfg: AppConfig, dest: Path) -> None:
         dest_meta_conn.close()
 
     if expected != actual:
-        raise RelocationFailedError(
-            f"ベクトル件数が一致しません(移行元: {expected}, 移行先: {actual})"
-        )
+        raise RelocationFailedError(t("relocate_vector_count_mismatch", expected=expected, actual=actual))
 
 
 def relocate_ssd_root(cfg: AppConfig, config_path: Path, dest: Path) -> None:

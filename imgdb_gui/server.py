@@ -21,6 +21,7 @@ from pydantic import BaseModel
 
 from imgdb.db.metadata import MetadataDB
 from imgdb.db.thumbnails import ThumbnailDB
+from imgdb.i18n import get_lang, t
 from imgdb_gui.cli_bridge import run_cli_json
 from imgdb_gui.jobs import job_manager
 from imgdb_gui.state import get_state
@@ -35,7 +36,7 @@ def _config_path() -> Path:
 def _require_cfg():
     st = get_state()
     if st.cfg is None:
-        raise HTTPException(status_code=409, detail=st.config_error or "設定が未完了です")
+        raise HTTPException(status_code=409, detail=st.config_error or t("gui_setup_incomplete"))
     return st.cfg
 
 
@@ -45,7 +46,7 @@ def _require_cfg():
 def bootstrap():
     st = get_state()
     return {"has_config": st.cfg is not None, "config_error": st.config_error,
-            "config_path": str(st.config_path)}
+            "config_path": str(st.config_path), "lang": get_lang()}
 
 
 @app.get("/api/config")
@@ -219,7 +220,7 @@ def scan_progress(job_id: str):
 def cancel_job(job_id: str):
     ok = job_manager.cancel(job_id)
     if not ok:
-        raise HTTPException(status_code=404, detail="ジョブが見つからないか既に終了しています")
+        raise HTTPException(status_code=404, detail=t("gui_job_not_found"))
     return {"ok": True}
 
 
@@ -276,7 +277,7 @@ def file_detail(file_id: int):
     with MetadataDB(cfg.metadata_db_path) as db:
         row = db.get_file(file_id)
         if row is None:
-            raise HTTPException(status_code=404, detail="ファイルが見つかりません")
+            raise HTTPException(status_code=404, detail=t("gui_file_not_found"))
         canonical_id = row.canonical_file_id or row.file_id
         siblings = db.find_active_duplicates(canonical_id, exclude_file_id=file_id)
         drive_labels = {d.drive_id: d.label for d in db.list_drives()}
@@ -306,15 +307,15 @@ def _resolve_original_file(cfg, file_id: int) -> tuple[Path, str]:
     with MetadataDB(cfg.metadata_db_path) as db:
         row = db.get_file(file_id)
         if row is None:
-            raise HTTPException(status_code=404, detail="ファイルが見つかりません")
+            raise HTTPException(status_code=404, detail=t("gui_file_not_found"))
         drive = db.get_drive_by_id(row.drive_id)
         root = db.resolve_drive_root(drive.volume_guid, drive.subpath) if drive else None
     if root is None:
-        label = drive.label if drive else "対象のドライブ"
-        raise HTTPException(status_code=400, detail=f"「{label}」を接続してください")
+        label = drive.label if drive else t("gui_target_drive_default")
+        raise HTTPException(status_code=400, detail=t("gui_connect_drive", label=label))
     full_path = root / row.rel_path
     if not full_path.exists():
-        raise HTTPException(status_code=404, detail=f"ファイルが見つかりません: {full_path}")
+        raise HTTPException(status_code=404, detail=t("gui_file_not_found_path", path=full_path))
     return full_path, row.file_name
 
 
@@ -330,7 +331,7 @@ def open_file(file_id: int):
     except OSError as e:
         # 拡張子に対応する既定のアプリが無い等(例: WinError 1155)。未処理の500では
         # なく、理由が分かるメッセージを返す
-        raise HTTPException(status_code=500, detail=f"開けませんでした: {e}")
+        raise HTTPException(status_code=500, detail=t("gui_open_failed", error=e))
     return {"ok": True}
 
 

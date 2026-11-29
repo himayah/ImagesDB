@@ -1,0 +1,215 @@
+# imgdb GUI Manual (Rev.18)
+
+[Japanese version](./ImageDB_GUI_Manual.md)
+
+Manual for the GUI wrapper application (imgdb-gui) of the external HDD image management / similarity search system.
+
+> [!NOTE]
+> **The screenshots in this manual are from an actual capture of the English-language UI (`--lang en`, the default), registered and scanned with dummy test data (solid-color shapes).** They are not the user's own actual photo collection. The DB-storage migration wizard (§4.7.1) and the sidebar's "Exit" button (§5) have no screenshots, so they are described in text only.
+>
+> This document is a manual assuming **Phase 1 implementation is complete**, based on the specifications finalized in the [Basic Design Document](./ImageDB_BasicDesign_EN.md) (Rev.5), the [Detailed Design Document](./ImageDB_DetailedDesign_EN.md) (Rev.21), the [CLI Manual](./ImageDB_CLI_Manual_EN.md) (Rev.14), and the [GUI Wrapper Design Document](./ImageDB_GUI_Design_EN.md) (Rev.17). See the "Change Log" at the end for past discussion history and the background of each decision.
+
+---
+
+## Table of Contents
+
+1. [Prerequisites](#1-prerequisites)
+2. [Installation / Preparation Before Launch](#2-installation--preparation-before-launch)
+3. [How to Launch](#3-how-to-launch)
+4. [Screens and Operation](#4-screens-and-operation)
+5. [How to Exit](#5-how-to-exit)
+6. [Reading Error Displays](#6-reading-error-displays)
+7. [Impact on the Environment from Installation/Use](#7-impact-on-the-environment-from-installationuse)
+
+---
+
+## 1. Prerequisites
+
+imgdb-gui is **an application that wraps the imgdb CLI**, and assumes the CLI itself has already been set up. The hardware requirements (GPU, RAM, external HDD/SSD, etc.) and the steps to install torch/torchvision, etc. on Windows are identical to chapters 1-3 of the [CLI Manual](./ImageDB_CLI_Manual_EN.md). This document covers only the parts specific to the GUI.
+
+## 2. Installation / Preparation Before Launch
+
+Add the GUI's packages to the same Python virtual environment where the CLI setup (CLI Manual §2, §3) was already completed (GUI Wrapper Design Document §4, §10).
+
+```powershell
+.venv\Scripts\Activate.ps1
+pip install -c scripts\constraints.txt fastapi uvicorn pywebview
+pip install -e .   # assumes the imgdb-gui entry point has been added to pyproject.toml
+```
+
+config.yaml (the one created in CLI Manual §3.2) is also read by the GUI. Either register drives beforehand with the CLI (CLI Manual §3.4), or do it from the screen the first time the GUI launches (§4.2).
+
+## 3. How to Launch
+
+With the virtual environment activated, launch with the following command.
+
+```powershell
+imgdb-gui
+```
+
+Three files are provided at the repository root: `run_imgdb_gui.bat` (default, English), `run_imgdb_gui_en.bat` (explicitly English), and `run_imgdb_gui_ja.bat` (Japanese). Double-click any one of them and `imgdb-gui` launches. `imgdb-gui` never shows a black command-prompt window (same as an ordinary Windows application). The batch file's own window also closes right after launching.
+
+A local web server (a free port on 127.0.0.1, never exposed externally) starts, and a pywebview window opens automatically. There is no browser address bar, etc. — it looks like an ordinary Windows application (GUI Wrapper Design Document §3). If the local server itself fails to start (e.g. another app is using the same port), or an unexpected error occurs during startup, an error dialog is shown and the app exits instead of leaving a blank window. Details are recorded in `%USERPROFILE%\.imgdb\gui_crash.log`.
+
+- `--config <path>`: Specifies which config.yaml to use explicitly (if omitted, uses the default path decided at GUI install time; unlike the CLI, it does not search the current directory — GUI Wrapper Design Document §6). This default path is used no matter which launch batch file you use
+- `--lang {en,ja}`: Switches the language of the screen and error messages (default `en`). English is the default so it works out of the box even on an English-language Windows install; `--lang ja` is passed, giving Japanese display, only when launched via `run_imgdb_gui_ja.bat`. The CLI subprocesses the GUI launches behind the scenes inherit the same language, so CLI-originated messages shown in error dialogs also match the screen's language (GUI Wrapper Design Document §6, §10)
+- If config.yaml is not found, you are automatically guided to the Settings screen (§4.7)
+
+## 4. Screens and Operation
+
+The left-hand side navigation switches between eight screens (GUI Wrapper Design Document §5). The explanation below follows the basic flow of use.
+
+```mermaid
+flowchart LR
+    A[4.1 Dashboard] --> B[4.2 Drives]
+    B --> C[4.3 Scan]
+    C --> D[4.4 Search]
+    D -.as needed.-> E[4.5 Maintenance]
+    D -.as needed.-> F[4.6 Backup]
+    A -.first time only.-> G[4.7 Settings]
+    A -.as needed.-> H[4.8 Info]
+```
+
+### 4.1 Dashboard
+
+The screen shown right after launch. At a glance, you can see the number of registered drives, total file count, and the index type and count. If a scan is running, a progress bar is also shown here. **There is currently no display of the last scan time, or a history of past scans, backups, etc.**
+
+![Dashboard](./images/gui_screenshots_en/01_dashboard.png)
+
+### 4.2 Drives
+
+Clicking "Drives" in the sidebar shows a list of registered drives/folders (label, target, last-seen time) — equivalent to the CLI's `drives list` (CLI Manual §3.4). Rows do not carry a connection-status badge (connected/not connected); that is only determined the moment a `scan` is run (§4.3).
+
+![Drives](./images/gui_screenshots_en/02_drives_list.png)
+
+Clicking "+ Add drive/folder" opens a dialog for folder selection and label entry (equivalent to the CLI's `drives register`). The folder can be either a drive root or any folder (everything under it becomes a scan target recursively). Clicking "Register" applies the registration, adds a new row to the list, and closes the dialog.
+
+![Add a drive/folder](./images/gui_screenshots_en/03_drives_add.png)
+
+Clicking "Rename" on a row opens a confirmation modal with an input field pre-filled with the current display name. Enter a new display name and click "Rename" to apply it. The display name can be changed freely at any time and does not affect internal GUI behavior such as which scan target is selected (internally it is managed by a separate identifier — drive_id — from the display name).
+
+Clicking "Delete" on a row first retrieves the number of scanned files for that drive/folder, then shows a confirmation: "Data for this many files will be deleted (the original images are not deleted). This cannot be undone." Clicking "Delete" completely removes the registration itself, along with the metadata, thumbnails, and similarity-search data scanned so far, from the database. **The original image files on the external HDD are never deleted.**
+
+### 4.3 Scan
+
+On the "Scan" screen, choose a target from the registered drives and click "Start scan" (equivalent to the CLI's `imgdb scan --drive <label>`). The "Full scan" checkbox is always shown unchecked (it is never checked automatically, whether this is the first scan or not); running without checking it automatically performs a differential (incremental) scan. Check it if you want to explicitly force a full scan (Basic Design Document §8).
+
+![Scan screen, before starting](./images/gui_screenshots_en/04_scan_idle.png)
+
+Clicking "Start scan" switches the same screen to a progress-bar display, and the scan itself starts right away (counting the target file count proceeds in parallel in the background, so you are never kept waiting for the count to finish — Detailed Design §10.2). While the count isn't finished yet, "Counting total files..." is shown; once the count has progressed somewhat, "progress (actually processed since this run started/resumed) + skipped (already scanned before resume, so only a quick check was needed) / total target count (%)" is updated in real time by polling the same `scan_sessions` table as the CLI's one-line progress (CLI Manual §5.2, GUI Wrapper Design Document §5.3). While the count isn't finished, the total target count (the denominator of the progress percentage) keeps increasing provisionally, so the percentage may temporarily appear to decrease — this is not abnormal. If the target-file count itself is interrupted or fails for some reason, the display reverts to "Counting total files..." (the progress percentage never gets stuck at 100% while the scan is actually still running). Pressing "Cancel" stops it safely, the same as the CLI's `Ctrl+C`; the next scan resumes incrementally from where it left off. Also, if you come back to this screen after viewing another one, the buttons and progress display are automatically restored if a scan is still running in the background.
+
+![Scan screen, running](./images/gui_screenshots_en/05_scan_running.png)
+
+### 4.4 Search
+
+The "Search" screen switches between search methods via tabs (Text/Image/Similar/Duplicates/Metadata). In the initial state, only the query input field and a hint are shown.
+
+![Search screen, before input](./images/gui_screenshots_en/06_search_input.png)
+
+Enter a keyword and click "Search" (equivalent to the CLI's `imgdb search text ... --format json`) and the results are shown as a grid of thumbnails. Each thumbnail has a score (similarity) overlaid as a badge, with the file name, storage drive, and capture date below it. If there are zero matching results, only "No results" is shown (this is a normal outcome, not an error). If instead "Search failed" is shown, it means the CLI command itself failed to run for some reason (e.g. the image file specified for `search image` doesn't exist/can't be read, or the GPU isn't available). The specific reason follows the message, so check there.
+
+A single search shows up to 30 results. If there are more matches, a "Load 30 more" button is shown below the result grid; clicking it reloads with the next 30 included (and can be clicked repeatedly). If there are fewer than 30 matching results, this button is not shown.
+
+**Text search assumes English keywords as the baseline.** Since the default CLIP model's (ViT-B-32/laion2b_s34b_b79k) text encoder was built from English-centric training data, an English keyword like "beach" gives the expected results, while a Japanese keyword like "ビーチ" tends to produce results almost unrelated to the image content (because the Japanese text gets split into byte fragments that were not treated as meaningful units during training). This is a known limitation stemming from model choice, not a bug. If search results in Japanese are poor, try an English keyword instead. This note is always shown on the text-search screen.
+
+![Search results](./images/gui_screenshots_en/07_search_results.png)
+
+Clicking a thumbnail opens a detail panel on the right. The selected image is highlighted with a border. In addition to file info (capture date, size, camera), the panel also shows a list of other locations if the same content is duplicated in multiple places (directly reflecting the canonical/duplicate mechanism in Detailed Design §5). Clicking "Open full size" opens the original file in the default image viewer if the target drive is connected. Clicking "Download" likewise saves the original file as-is if the target drive is connected (it behaves as an ordinary browser/WebView download). If the drive is not connected in either case, guidance to "Please connect {drive label}" is shown. If thumbnails are clicked in quick succession, the panel always shows information for the last-clicked image.
+
+![Search result detail panel](./images/gui_screenshots_en/08_search_detail.png)
+
+### 4.5 Maintenance
+
+The "Maintenance" screen shows a list of files not seen for 90+ days (equivalent to the CLI's `maintenance review-missing`, read-only). Select targets with checkboxes and click "Confirm delete selected." The "Run consistency check" and "Delete orphaned thumbnails" buttons in the top right correspond to `maintenance check-consistency` and `maintenance gc-thumbnails`, respectively.
+
+![Maintenance screen](./images/gui_screenshots_en/09_maintenance.png)
+
+Clicking "Confirm delete selected" shows a confirmation dialog in place of an interactive y/n prompt (corresponding to the design where the CLI's `confirm-delete` defaults to a dry run). Review the content and click "Delete N item(s)" to actually transition them to the deleted state for the first time. Cancelling leaves everything unchanged.
+
+![Delete confirmation dialog](./images/gui_screenshots_en/10_maintenance_confirm.png)
+
+### 4.6 Backup
+
+Choose a backup destination folder and a Tier (1: required — metadata.db + index / 2, all: also includes the thumbnail DB), then click "Run backup" (equivalent to the CLI's `imgdb backup run`). It's fine to click this even while a scan is running (a safe online backup via SQLite's `VACUUM INTO` mechanism, Detailed Design §8.7). While running, "Running..." is shown; once it completes, that indicator disappears and the result is reported via a toast notification. **There is currently no feature to persistently show the last run's time and result on screen.**
+
+![Backup screen](./images/gui_screenshots_en/11_backup.png)
+
+### 4.7 Settings
+
+The screen for editing config.yaml. **Only the "DB storage folder" item is currently form-editable**; other items such as the CLIP model, GPU usage, vector-index thresholds, and missing-file retention period cannot be edited from this screen — edit config.yaml directly if a change is needed. Clicking "Save and validate" writes the input back to config.yaml and simultaneously performs validation equivalent to `imgdb config validate`, showing the result ("The configuration is valid" or the details of a `ConfigError`) as text below the button. **There is no separate button for validation only, and no feature to highlight an invalid item with a red outline.**
+
+![Settings screen](./images/gui_screenshots_en/12_settings.png)
+
+### 4.7.1 Changing the DB Storage Location (Moving It)
+
+> No mockup image exists for this feature yet. The description below is based on the specification in GUI Wrapper Design Document §9.2.
+
+Used when you started a trial run without an SSD on hand (using an internal drive, etc.) and later obtained an SSD for DB storage. Clicking "Migrate storage location" next to the "DB storage folder" item on the Settings screen opens the wizard.
+
+1. The current storage location and the total size of the data stored there are shown
+2. "Select destination folder" opens a folder-picker dialog. If the chosen folder's free space is insufficient, a warning is shown on the spot and "Start migration" becomes unclickable
+3. Clicking "Start migration" shows a progress bar (copied / total), just like on the Scan screen
+4. On completion, a message is shown: "The DB storage location has been changed. After checking its contents, delete the old folder (the previous path) manually." **There is no need to close and reopen the window** — subsequent screens automatically reference the new storage location
+5. Pressing "Cancel" partway through shows a confirmation: "Aborting means the copy will start over from scratch next time. Abort?" It is only actually aborted if "Abort" is chosen. **Since the copy doesn't support resuming, if it is aborted or fails, running the wizard again next time means copying everything from scratch.** The source data, however, always remains intact
+
+### 4.8 Info
+
+> No mockup image exists for this screen (it was added after the screenshots were last updated).
+
+The names, versions, and license types of the Python packages imgdb actually uses (the full set of libraries used for CLIP inference, vector search, the GUI display, etc.) are as follows (the same content as `imgdb licenses` in CLI Manual §5.10). Package names are linked to their homepage/repository. A package whose license type is not recorded in its metadata in a machine-readable form is shown as "Unknown (needs review)"; one estimated from the first line of its full license text is shown as "(estimated)" — both indicate that the package's own distribution needs to be checked directly. This is the one screen that can be shown even with config.yaml unset or unvalidated.
+
+## 5. How to Exit
+
+Pressing the "×" in the top-right of the window, or the "Exit" button at the bottom of the sidebar, terminates the GUI process (both go through the same confirmation flow). If a job is running (a scan, a backup, etc.), a confirmation is shown: "Exiting will abort it. Continue?" Choosing to continue sends a cancel signal to the subprocess, which is safely cancelled just as in CLI Manual §6 (it can resume automatically via an incremental scan next time). If no job is running, it exits immediately without confirmation.
+
+Even if the GUI terminates suddenly without going through the confirmation dialog above — a force-kill from Task Manager, a PC crash, etc. — a running subprocess such as a scan is automatically terminated along with it by the OS (GUI Wrapper Design Document §3). There is no need to manually find and terminate the process. After restarting the GUI, the dashboard is shown reflecting the same resumability guarantee as CLI Manual §6 (the next scan automatically resumes from the diff).
+
+## 6. Reading Error Displays
+
+Shows the CLI's exit code as a dialog or toast notification (GUI Wrapper Design Document §8).
+
+| Exit code | Display |
+|---|---|
+| 0 | Success toast notification |
+| 1 | Error dialog + log excerpt |
+| 2 | On the Settings screen, error details shown as text below the save button (no field-level red-outline display); elsewhere, a dialog |
+| 3 | Warning toast + "Open log" button |
+| 4 | "Drive not found" dialog + retry button |
+| 5 | "GPU not available" dialog (guides to the check command in CLI Manual §2.5) |
+| 6 | "Another operation is already running" dialog + retry button |
+
+The exact wording and behavior pair up with the table in CLI Manual §7. Exit code 6 can appear when a scan or similar is started in very quick succession, or when the same operation is attempted from the GUI while the CLI is being run directly from a terminal at the same time. Since this is simply the CLI's own concurrency-prevention mechanism at work (CLI Manual §8.5), there is no problem if you wait a bit and retry. There is no need to manually touch a file like `imgdb.lock`.
+
+As a display that only appears for "Migrate storage location" (§4.7.1): an error dialog appears inside the wizard if the destination folder is invalid or the copy/verification fails; a notification "Aborted (the source data is safe)" appears if the user aborts via the wizard's own confirmation dialog. In neither case is the source data ever damaged — just run the wizard again from the beginning.
+
+## 7. Impact on the Environment from Installation/Use
+
+In addition to the CLI-only case (CLI Manual §8), the following are GUI-specific impacts.
+
+- Disk: roughly tens of MB for adding fastapi/uvicorn/pywebview (contained within the virtual environment)
+- Network: communicates only over the local loopback (127.0.0.1); never exposed externally
+- Process: one local web server runs internally while the GUI is running (it terminates when the window closes)
+- Impact on the original images, DB, and index is the same as the CLI (read-only access; all writes go through a CLI subprocess)
+
+## Change Log
+
+This section records what changed in each revision and why; refer to the body text from §1 onward for the current specification. Until now, this document had written the background of each revision directly into the body text on every revision; this is the first time (Rev.9) it has been given a version number, and the past changes that can be inferred from the existing text have been retroactively organized as Rev.1-8.
+
+- **Rev.1**: Initial version (a manual written as a design mockup based on the GUI Wrapper Design Document's screen layout).
+- **Rev.2**: Updated §3 (How to Launch) since `run_imgdb_gui.bat` was added to the repository root.
+- **Rev.3**: Added §4.7.1, describing how to change (move) the storage location when a trial run was started without an SSD on hand and an SSD was obtained later (corresponding to the migration wizard added to the GUI Wrapper Design Document).
+- **Rev.4**: Updated §5 since an explicit "Exit" button was added to the bottom of the sidebar, based on the actual feel of operating it during trial runs.
+- **Rev.5**: Investigated a trial-run report that the Scan screen's progress bar didn't move at all, and found that `scan_sessions` held no total target-file count and so couldn't compute a percentage; updated §4.3 to match the addition of `files_total`. At the same time, a separate implementation bug — "the progress display and cancel button aren't restored after viewing another screen and coming back to the Scan screen" — was also found and resolved.
+- **Rev.6**: Investigated a report that "the scan doesn't stop even when I press Cancel," and found that a Python 3.12 venv-specific relay process was in the way, preventing CTRL_BREAK_EVENT from actually reaching the process running the scan; fixed with a direct launch bypassing the relay. The "can be safely cancelled" statements in §4.3 and §5 now actually hold true thanks to this fix. In addition, in response to the feedback "in an environment where counting the target-file count takes a long time, starting the scan itself gets delayed," updated §4.3 to reflect that counting was changed to run in the background in parallel with the scan itself.
+- **Rev.7**: Updated §4.2 to reflect that, following requests "only a whole drive can be registered," "the display name can't be changed," and "a registration can't be removed," the Drives screen gained folder-specific addition, renaming, and deletion.
+- **Rev.8**: Investigated a report that "clicking a thumbnail doesn't open the detail panel and doesn't show a border either," and found that the feature described in §4.4 had not actually been implemented; implemented it. Following that, in response to a question about whether the "Search failed" display also appears when there are zero matching results, found and resolved a defect where an invalid path given to `search image` produced an unhandled error display as-is, and a defect where any search method failed if the file name contained a character not representable in the ANSI code page of a Japanese-language environment; documented the difference in §4.4.
+- **Rev.9**: Gave this document a version number for the first time, consolidating the revision history that had been written throughout the body text into this Change Log section and tidying the body to describe only the current specification. In doing so, it turned out the body was referencing the [GUI Wrapper Design Document](./ImageDB_GUI_Design.md) as two different, contradictory versions (Rev.5 and Rev.8) at once; unified it to Rev.9. The opening note had read as if the mockups were pre-implementation, so it was corrected to state that implementation and trial runs were already complete and only the images were not yet updated. Also added a note to §4.4 about Japanese keyword search results being markedly worse than English ones (confirmed to be a known limitation stemming from the default CLIP model's English-centric tokenizer).
+- **Rev.10**: In response to a comment that "the screenshots are not up to date," replaced the 12 design-mockup images with screenshots from an actual build (captured via Playwright with dummy test data registered and scanned; the user's own real data was not used). The migration wizard and the "Exit" button's confirmation dialog had no images to begin with and were out of scope for this replacement. Updated the opening note from "design mockup" to state that these are captures from an actual build.
+- **Rev.11**: Investigated reports that "a black command-prompt window remains after launch" and "can't that black window's process also be terminated when the GUI exits," and found the cause was that `imgdb-gui.exe` had been built as a console-subsystem exe; resolved it by changing it to a GUI-subsystem exe (GUI Wrapper Design Document Rev.10). Updated §3 accordingly, noting that startup-failure error display is now a dialog plus a log file (`gui_crash.log`).
+- **Rev.12**: Investigated a report that "after repeatedly stopping and resuming, the target-file count seemed to break — the scan kept running even after progress reached 100%," and resolved a defect where the counting thread stopped without reflecting the latest count on termination or an exceptional exit (Detailed Design Rev.18, GUI Wrapper Design Document Rev.11). Updated the progress display on the Scan screen (§4.3) accordingly, breaking it into three figures: "progress (actually processed since this run started/resumed)," "skipped (already scanned before resume, so only a quick check was needed)," and "total target count."
+- **Rev.13**: Added a description of the new "Info" screen (§4.8, GUI Wrapper Design Document Rev.12), added in response to the request "I want to see the names, versions, and license types of the external tools in use." Updated the left-navigation screen count from 7 to 8.
+- **Rev.14**: Added a description to §4.4 of the "Load 30 more" button (GUI Wrapper Design Document Rev.13), added in response to feedback that "search results only go up to 30 and there's no way to see more."
+- **Rev.15**: Added a description to §4.4 of the "Download" button (GUI Wrapper Design Document Rev.14), added in response to the request "I'd like not just to open the full-size image but also a button to download the original file."
+- **Rev.16**: Added a description to §4.4 of the persistently shown note (GUI Wrapper Design Document Rev.15) on the text-search tab, added in response to the request "please add a note on the text search screen that search keywords should generally be in English."
+- **Rev.17**: Upon re-checking against the implementation, corrected places where the body text had been written ahead of the actual implementation: noted that the dashboard (§4.1) has no feature to show the last scan time or run history; noted that the Scan screen's (§4.3) "Full scan" checkbox is never checked automatically, even on the first scan; noted that the Backup screen (§4.6) has no feature to persistently show the last result; noted that the Settings screen (§4.7) only form-edits the "DB storage folder," with "validate" and "save" being a single button and no red-outline display for an invalid item; and updated the exit-code-2 display content in §6 to match (GUI Wrapper Design Document Rev.16).
+- **Rev.18**: In response to the request "please make it work out of the box even on an English-language Windows install," updated §3 to reflect the addition of a display-language switch (`--lang {en,ja}`, default `en`) to the GUI. Reflected that the launch batch files are now three: `run_imgdb_gui.bat` (default = English), `run_imgdb_gui_en.bat`, and `run_imgdb_gui_ja.bat` (GUI Wrapper Design Document Rev.17). **This manual is itself the English version: the screenshots (§4) show the English UI (`--lang en`, the default). The Japanese-language screenshots are collected in the separate [Japanese version](./ImageDB_GUI_Manual.md) of this manual.**

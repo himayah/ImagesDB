@@ -17,7 +17,7 @@ def _make_cfg(tmp_path):
 
 def test_validate_dest_rejects_same_path_as_source(tmp_path):
     cfg = _make_cfg(tmp_path)
-    with pytest.raises(RelocationError, match="移行先が現在のDB保存先と同じ"):
+    with pytest.raises(RelocationError, match="same as the current DB storage location"):
         _validate_dest(cfg, cfg.ssd_root)
 
 

@@ -7,6 +7,8 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator
 
+from imgdb.i18n import t
+
 
 class AlreadyRunningError(Exception):
     pass
@@ -29,9 +31,7 @@ def acquire_exclusive_lock(ssd_root: Path) -> Iterator[None]:
         try:
             msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
         except OSError as e:
-            raise AlreadyRunningError(
-                f"既に他のimgdbプロセスが同じssd_root({ssd_root})に対して実行中です。"
-            ) from e
+            raise AlreadyRunningError(t("already_running", ssd_root=ssd_root)) from e
         try:
             yield
         finally:

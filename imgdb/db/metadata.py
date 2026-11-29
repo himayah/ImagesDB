@@ -7,6 +7,8 @@ from dataclasses import dataclass
 from importlib import resources
 from pathlib import Path
 
+from imgdb.i18n import t
+
 
 def _now() -> str:
     return dt.datetime.now(dt.timezone.utc).isoformat()
@@ -174,9 +176,9 @@ class MetadataDB:
         エラーメッセージも出せるため)。"""
         existing = self.get_drive_by_label(new_label)
         if existing is not None and existing.drive_id != drive_id:
-            raise ValueError(f"ラベル「{new_label}」は既にドライブID {existing.drive_id} で使われています")
+            raise ValueError(t("drive_label_already_used", label=new_label, drive_id=existing.drive_id))
         if self.get_drive_by_id(drive_id) is None:
-            raise ValueError(f"ドライブID {drive_id} は登録されていません")
+            raise ValueError(t("drive_id_not_registered", drive_id=drive_id))
         self.conn.execute("UPDATE drives SET label = ? WHERE drive_id = ?", (new_label, drive_id))
 
     def list_file_ids_by_drive(self, drive_id: int) -> list[int]:

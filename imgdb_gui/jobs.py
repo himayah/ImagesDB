@@ -18,6 +18,7 @@ import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from imgdb.i18n import get_lang
 from imgdb_gui.pyexec import python_env, python_executable
 
 CREATE_NEW_PROCESS_GROUP = 0x00000200
@@ -101,7 +102,8 @@ class JobManager:
 
     def start(self, imgdb_args: list[str], config_path: Path) -> str:
         self._cleanup_finished()
-        command = [python_executable(), "-m", "imgdb.cli", "--config", str(config_path), *imgdb_args]
+        command = [python_executable(), "-m", "imgdb.cli", "--config", str(config_path),
+                   "--lang", get_lang(), *imgdb_args]
         job_id = uuid.uuid4().hex[:12]
         proc = subprocess.Popen(
             command,

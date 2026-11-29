@@ -12,6 +12,7 @@ from pathlib import Path
 from imgdb.config import AppConfig, GpuNotAvailableError
 from imgdb.db.metadata import MetadataDB
 from imgdb.db.thumbnails import ThumbnailDB
+from imgdb.i18n import t
 from imgdb.ops.lock import AlreadyRunningError, acquire_exclusive_lock
 from imgdb.pipeline import embedding, features
 from imgdb.pipeline.items import PipelineItem, RawItem
@@ -57,12 +58,11 @@ def run_scan(cfg: AppConfig, drive_label: str | None, drive_id: int | None, full
         drive = db.get_drive_by_id(drive_id) if drive_id is not None else db.get_drive_by_label(drive_label)
         display = drive_label if drive_id is None else f"id={drive_id}"
         if drive is None:
-            print(f"ドライブ/フォルダが登録されていません: {display}", file=sys.stderr)
+            print(t("scan_drive_not_registered", display=display), file=sys.stderr)
             return 2
         root = db.resolve_drive_root(drive.volume_guid, drive.subpath)
         if root is None:
-            print(f"ドライブ/フォルダが見つかりません: {drive.label}(接続・フォルダの存在を確認してください)",
-                  file=sys.stderr)
+            print(t("scan_drive_not_found", label=drive.label), file=sys.stderr)
             return 4
         db.touch_drive(drive.drive_id)
 
@@ -257,9 +257,10 @@ def _run_scan_locked(cfg: AppConfig, db: MetadataDB, drive_id: int, root: Path,
             # missing_countを使わずに捨てるのは不自然なので、完了時の要約として
             # 表示する(コードレビューで見つかった未使用変数の指摘を兼ねて解消)
             print(
-                f"\n[scan] 完了: {result.files_seen}件処理(追加{result.files_added}"
-                f"/更新{result.files_updated}/スキップ{result.files_skipped}"
-                f"/見つからなくなった{missing_count}件)",
+                "\n[scan] " + t(
+                    "scan_done_summary", n=result.files_seen, added=result.files_added,
+                    updated=result.files_updated, skipped=result.files_skipped, missing=missing_count,
+                ),
                 file=sys.stderr,
             )
     except KeyboardInterrupt:
@@ -270,7 +271,7 @@ def _run_scan_locked(cfg: AppConfig, db: MetadataDB, drive_id: int, root: Path,
         queues.q_feature.put(SENTINEL)
         writer_thread.join(timeout=30)
         db.finish_scan_session(session_id, "aborted")
-        print("\n中断しました。次回scanで差分から自動的に再開できます。", file=sys.stderr)
+        print("\n" + t("scan_aborted"), file=sys.stderr)
     except BaseException as e:
         count_stop.set()
         writer_stop.set()
@@ -297,5 +298,5 @@ def _maybe_print_progress(quiet: bool, last_progress: float, db: MetadataDB, ses
         pct = f"{min(100.0, 100.0 * files_seen / files_total):.1f}%"
         print(f"[scan] {files_seen}/{files_total} ({pct})", end="\r", file=sys.stderr)
     else:
-        print(f"[scan] {files_seen} 件処理(対象ファイル数を計測しています...)", end="\r", file=sys.stderr)
+        print(f"[scan] {t('scan_progress_counting', n=files_seen)}", end="\r", file=sys.stderr)
     return now

@@ -1,5 +1,7 @@
 # 外付けHDD画像管理・類似検索システム 構成案 / 規模見積もり
 
+[English version](./ImageDB_Architecture_Proposal_EN.md)
+
 サムネイルキャッシュ + 特徴量DBによる類似画像検索の仕組み検討
 
 ---

@@ -15,6 +15,8 @@ from typing import Literal
 
 import yaml
 
+from imgdb.i18n import t
+
 
 class ConfigError(Exception):
     pass
@@ -145,17 +147,14 @@ def resolve_config_path(explicit: Path | None) -> Path:
     cwd_config = Path.cwd() / "config.yaml"
     if cwd_config.exists():
         return cwd_config
-    raise ConfigError(
-        "config.yamlの場所が決定できません。--configを指定するか、IMGDB_CONFIG環境変数を"
-        "設定するか、config.yamlのあるディレクトリで実行してください。"
-    )
+    raise ConfigError(t("config_path_undetermined"))
 
 
 def _require(d: dict, path: str):
     cur = d
     for key in path.split("."):
         if not isinstance(cur, dict) or key not in cur:
-            raise ConfigError(f"config.yamlに必須項目 '{path}' がありません")
+            raise ConfigError(t("config_missing_required", path=path))
         cur = cur[key]
     return cur
 
@@ -165,21 +164,18 @@ def load_config(path: Path) -> AppConfig:
     torch/open_clipをimportする前に呼ぶこと(基本設計7章)。
     検証エラー時はConfigErrorを発生させる(詳細設計書11章)。"""
     if not path.exists():
-        raise ConfigError(f"config.yamlが見つかりません: {path}")
+        raise ConfigError(t("config_yaml_not_found", path=path))
     with open(path, encoding="utf-8") as f:
         raw = yaml.safe_load(f) or {}
 
     ssd_root = Path(_require(raw, "paths.ssd_root"))
     if not ssd_root.exists():
-        raise ConfigError(
-            f"paths.ssd_root が存在しません: {ssd_root}。"
-            "フォルダを作成してから再実行してください。"
-        )
+        raise ConfigError(t("config_ssd_root_missing", path=ssd_root))
 
     clip_raw = raw.get("model", {}).get("clip", {})
     clip = ClipConfig(**{**ClipConfig().__dict__, **clip_raw})
     if clip.device not in ("cuda", "cpu"):
-        raise ConfigError(f"model.clip.device は 'cuda' か 'cpu' である必要があります: {clip.device}")
+        raise ConfigError(t("config_clip_device_invalid", device=clip.device))
 
     thumb_raw = raw.get("thumbnail", {})
     thumbnail = ThumbnailConfig(**{**ThumbnailConfig().__dict__, **thumb_raw})
@@ -187,7 +183,7 @@ def load_config(path: Path) -> AppConfig:
         # imgdb_gui/server.pyの/api/thumbnail/{content_hash}はmedia_type="image/jpeg"を
         # 固定で返すため、他の形式(png等)に変更すると実際のバイト列と不整合になる
         # (コードレビューで発覚)。将来他形式に対応する場合はそちら側も直す必要がある
-        raise ConfigError(f"thumbnail.format は現在 'jpeg' のみ対応しています: {thumbnail.format}")
+        raise ConfigError(t("config_thumbnail_format_invalid", format=thumbnail.format))
 
     vi_raw = dict(raw.get("vector_index", {}))
     thresholds_raw = vi_raw.pop("thresholds", {})
@@ -198,17 +194,17 @@ def load_config(path: Path) -> AppConfig:
         **{**VectorIndexConfig().__dict__, **vi_raw, "thresholds": thresholds, "checkpoint": checkpoint}
     )
     if not (thresholds.flat_max_vectors < thresholds.hnsw_max_vectors):
-        raise ConfigError("vector_index.thresholds.flat_max_vectors は hnsw_max_vectors より小さい必要があります")
+        raise ConfigError(t("config_thresholds_order"))
     if vector_index.migrate_chunk_size <= 0:
-        raise ConfigError("vector_index.migrate_chunk_size は正の整数である必要があります")
+        raise ConfigError(t("config_migrate_chunk_size_invalid"))
     if not (0 < checkpoint.growth_ratio <= 1):
-        raise ConfigError("vector_index.checkpoint.growth_ratio は0より大きく1以下である必要があります")
+        raise ConfigError(t("config_growth_ratio_invalid"))
 
     hashing = HashingConfig(**{**HashingConfig().__dict__, **raw.get("hashing", {})})
 
     lifecycle = LifecycleConfig(**{**LifecycleConfig().__dict__, **raw.get("lifecycle", {})})
     if lifecycle.missing_retention_days <= 0:
-        raise ConfigError("lifecycle.missing_retention_days は正の整数である必要があります")
+        raise ConfigError(t("config_retention_days_invalid"))
 
     backup_raw = raw.get("backup", {}) or {}
     backup_dest = backup_raw.get("dest")
@@ -218,7 +214,7 @@ def load_config(path: Path) -> AppConfig:
     pipeline = PipelineConfig(**{**PipelineConfig().__dict__, **pipeline_raw})
     for qname, qsize in pipeline.queue_sizes.items():
         if not isinstance(qsize, int) or qsize <= 0:
-            raise ConfigError(f"pipeline.queue_sizes.{qname} は正の整数である必要があります")
+            raise ConfigError(t("config_queue_size_invalid", qname=qname))
 
     cfg = AppConfig(
         ssd_root=ssd_root, clip=clip, thumbnail=thumbnail, vector_index=vector_index,
@@ -280,15 +276,10 @@ def load_clip_model(cfg: ClipConfig):
     import open_clip
 
     if cfg.device == "cuda" and not torch.cuda.is_available():
-        raise GpuNotAvailableError(
-            "device='cuda' が指定されていますが、CUDAが利用できません。"
-            "'python -c \"import torch; print(torch.cuda.is_available())\"' で確認してください。"
-        )
+        raise GpuNotAvailableError(t("gpu_not_available"))
     if cfg.device == "cpu":
         import logging
-        logging.getLogger("imgdb.config").warning(
-            "model.clip.device='cpu' が指定されています。GPUを使わないため処理が著しく遅くなります。"
-        )
+        logging.getLogger("imgdb.config").warning(t("cpu_device_warning"))
 
     # model.clip.name/pretrainedの妥当性チェックはload_config()では行わない
     # (open_clip/torchのimportはそもそもCLIPを使わないコマンド(drives list等)
@@ -298,10 +289,7 @@ def load_clip_model(cfg: ClipConfig):
     # open_clip内部の分かりにくい例外のまま、scan/search実行中に初めて失敗する
     # (コードレビューで発覚)
     if (cfg.name, cfg.pretrained) not in open_clip.list_pretrained():
-        raise ConfigError(
-            f"model.clip.name/pretrained の組み合わせが無効です: {cfg.name!r}, {cfg.pretrained!r}。"
-            "open_clip.list_pretrained() に含まれる組み合わせを指定してください。"
-        )
+        raise ConfigError(t("clip_model_invalid", name=cfg.name, pretrained=cfg.pretrained))
 
     model, _, preprocess = open_clip.create_model_and_transforms(cfg.name, pretrained=cfg.pretrained)
     tokenizer = open_clip.get_tokenizer(cfg.name)

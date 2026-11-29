@@ -1,5 +1,7 @@
 # imgdb — 外付けHDD画像管理・類似検索システム
 
+[English version](./README_EN.md)
+
 外付けHDDに保存された大量の画像ファイルを、**HDD切断後もサムネイル一覧から検索できるようにし**、**CLIP embeddingによる意味的な類似画像検索を行える**ようにするためのシステムの設計リポジトリです。
 
 > [!IMPORTANT]
@@ -21,13 +23,13 @@
 | ドキュメント | 内容 |
 |---|---|
 | [ImageDB_Architecture_Proposal.md](./ImageDB_Architecture_Proposal.md) | 最初の構成案。要件整理、基本アーキテクチャ、既存OSS(rclip/immich/digiKam/Hydrus)との比較検討、大規模化に向けた見直し、規模・DB構築時間の見積もり |
-| [ImageDB_BasicDesign.md](./ImageDB_BasicDesign.md)(Rev.4) | 基本設計書。実機でのGPU/CUDA・ライブラリ検証結果、DBスキーマ、パイプライン構成、ベクトルインデックス運用方針(3段階構成)、バックアップ方針、受け入れ基準、段階的デリバリー計画、工数見積もり。巻末に変更履歴あり |
-| [ImageDB_DetailedDesign.md](./ImageDB_DetailedDesign.md)(Rev.20) | 詳細設計書。確定DDL、状態遷移、重複ファイル処理、モジュール別インターフェース定義、CLI仕様確定版(config探索順序・GPU利用不可時の挙動・進捗表示・JSON出力スキーマ・config validate・多重起動防止・DB保存先の安全な移行(config relocate-ssd)・backup runの再実行安全性・フォルダ単位のスキャン対象・drives rename/delete を含む)、テスト計画、Phase1実装順序。巻末に変更履歴あり |
-| [ImageDB_CLI_Manual.md](./ImageDB_CLI_Manual.md)(Rev.13) | CLI取扱説明書。前提ハードウェア、導入手順、起動前設定、操作手順(DB保存先の移行手順を含む)、エラー対処、環境への影響(Phase1実装完了後を想定)。巻末に変更履歴あり |
-| [ImageDB_GUI_Design.md](./ImageDB_GUI_Design.md)(Rev.16) | GUIラッパー設計書。FastAPI+pywebviewによるアーキテクチャ、画面構成、CLIとの連携方式(subprocess+JSON出力+DB直接参照、Job Objectによる子プロセス連動終了)、エラー表示、設定画面(DB保存先の移行ウィザードを含む)。巻末に変更履歴あり |
-| [ImageDB_GUI_Manual.md](./ImageDB_GUI_Manual.md)(Rev.17) | GUI取扱説明書。実機のスクリーンショット付きで、画面遷移を追って操作手順を説明。巻末に変更履歴あり |
+| [ImageDB_BasicDesign.md](./ImageDB_BasicDesign.md)(Rev.5) | 基本設計書。実機でのGPU/CUDA・ライブラリ検証結果、DBスキーマ、パイプライン構成、ベクトルインデックス運用方針(3段階構成)、バックアップ方針、受け入れ基準、段階的デリバリー計画、工数見積もり。巻末に変更履歴あり |
+| [ImageDB_DetailedDesign.md](./ImageDB_DetailedDesign.md)(Rev.21) | 詳細設計書。確定DDL、状態遷移、重複ファイル処理、モジュール別インターフェース定義、CLI仕様確定版(config探索順序・GPU利用不可時の挙動・進捗表示・JSON出力スキーマ・config validate・多重起動防止・DB保存先の安全な移行(config relocate-ssd)・backup runの再実行安全性・フォルダ単位のスキャン対象・drives rename/delete を含む)、テスト計画、Phase1実装順序。巻末に変更履歴あり |
+| [ImageDB_CLI_Manual.md](./ImageDB_CLI_Manual.md)(Rev.14) | CLI取扱説明書。前提ハードウェア、導入手順、起動前設定、操作手順(DB保存先の移行手順を含む)、エラー対処、環境への影響(Phase1実装完了後を想定)。巻末に変更履歴あり |
+| [ImageDB_GUI_Design.md](./ImageDB_GUI_Design.md)(Rev.17) | GUIラッパー設計書。FastAPI+pywebviewによるアーキテクチャ、画面構成、CLIとの連携方式(subprocess+JSON出力+DB直接参照、Job Objectによる子プロセス連動終了)、エラー表示、設定画面(DB保存先の移行ウィザードを含む)。巻末に変更履歴あり |
+| [ImageDB_GUI_Manual.md](./ImageDB_GUI_Manual.md)(Rev.18) | GUI取扱説明書。実機のスクリーンショット付きで、画面遷移を追って操作手順を説明。巻末に変更履歴あり |
 
-いずれもMermaidによる図(ER図・状態遷移図・パイプライン図・ガントチャート等)を含みます。GitHub上やMermaid対応のMarkdownビューアでそのまま図として表示されます。
+いずれもMermaidによる図(ER図・状態遷移図・パイプライン図・ガントチャート等)を含みます。GitHub上やMermaid対応のMarkdownビューアでそのまま図として表示されます。各ドキュメントには英語版(ファイル名に`_EN`を付加、例: `ImageDB_BasicDesign_EN.md`)も用意しています。英語版の一覧は[README_EN.md](./README_EN.md)を参照してください。
 
 ## 設計上の主な特徴
 
@@ -38,6 +40,7 @@
 - **一貫したCLI**: 対話的な確認プロンプトは一切使わず、「一覧表示コマンド」と「明示フラグ付きの実行コマンド」を分離することで、対話シェルからの操作とタスクスケジューラ等からの無人実行が同じ挙動になるよう設計している
 - **クラッシュ耐性**: `Ctrl+C`・タスクマネージャでの強制終了・クラッシュ・電源断など、プロセスがどの時点で終了しても中途半端な状態を残さず、次回実行時に未処理分だけを安全に再開できる(チェックポイント+WAL、OSレベルの排他ロックによる多重起動防止。ロックはOSが自動解放するため手動でのゴミ掃除は発生しない)
 - **段階的デリバリー**: 複数ドライブ対応やANNインデックスなど大規模向けの複雑さは最初から全部作らず、まず現状データ(約160万枚・単一ドライブ)でCLIP類似検索の実用性を検証するMVP(Phase1)から着手する計画
+- **英語/日本語の表示切替**: CLI・GUIともに`--lang {en,ja}`(既定`en`)で表示言語を切り替えられる。英語版Windows環境でもそのまま動作するよう英語を既定とし、GUIは起動用バッチファイル(`run_imgdb_gui_en.bat`/`run_imgdb_gui_ja.bat`)で言語を選ぶ
 
 ## 想定技術スタック
 

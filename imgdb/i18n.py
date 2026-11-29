@@ -1,0 +1,330 @@
+"""User-facing message translation (English default, Japanese via --lang ja).
+
+Only strings a user actually sees (CLI stdout/stderr, exception messages
+surfaced to the user, GUI dialogs) go through this catalog. Internal
+comments/docstrings stay Japanese, matching the rest of this codebase's
+internal documentation language; they are never shown to a user.
+
+The active language is a single process-wide value set once, right after
+argument parsing, via set_lang(). Both the CLI (imgdb/cli.py) and the GUI
+backend (imgdb_gui/app.py) call set_lang() at startup; everything else
+(including imgdb_gui/server.py's request handlers) just calls t() and picks
+up whatever was set, with no extra plumbing.
+"""
+from __future__ import annotations
+
+SUPPORTED_LANGS = ("en", "ja")
+
+_LANG = "en"
+
+
+def set_lang(lang: str | None) -> None:
+    global _LANG
+    _LANG = lang if lang in SUPPORTED_LANGS else "en"
+
+
+def get_lang() -> str:
+    return _LANG
+
+
+_MESSAGES: dict[str, dict[str, str]] = {
+    # --- cli.py ---
+    "usage_hint": {
+        "en": "Usage: imgdb --help",
+        "ja": "使い方: imgdb --help",
+    },
+    "drives_target_whole": {
+        "en": "(entire drive)",
+        "ja": "(ドライブ全体)",
+    },
+    "folder_not_found": {
+        "en": "Folder not found: {path}",
+        "ja": "フォルダが見つかりません: {path}",
+    },
+    "drive_not_found": {
+        "en": "Drive not found: {path}",
+        "ja": "ドライブが見つかりません: {path}",
+    },
+    "folder_not_under_drive": {
+        "en": "Folder is not under the drive: {path}",
+        "ja": "フォルダがドライブの配下にありません: {path}",
+    },
+    "drive_id_not_registered": {
+        "en": "Drive ID {drive_id} is not registered",
+        "ja": "ドライブID {drive_id} は登録されていません",
+    },
+    "delete_result_done": {
+        "en": "{n} item(s) deleted",
+        "ja": "{n}件 削除しました",
+    },
+    "delete_result_dryrun": {
+        "en": "{n} item(s) (dry-run; use --yes to execute)",
+        "ja": "{n}件 (dry-run、--yesで実行)",
+    },
+    "image_read_failed": {
+        "en": "Cannot read image: {error}",
+        "ja": "画像を読み込めません: {error}",
+    },
+    "file_id_not_found": {
+        "en": "file_id not found",
+        "ja": "file_idが見つかりません",
+    },
+    "unknown_search_subcommand": {
+        "en": "Unknown search subcommand",
+        "ja": "不明なsearchサブコマンド",
+    },
+    "export_done": {
+        "en": "Exported {count} item(s) to {out}",
+        "ja": "{count}件を{out}へ出力しました",
+    },
+    "confirm_delete_need_arg": {
+        "en": "Either --file-id or --all-reviewed is required",
+        "ja": "--file-id または --all-reviewed のいずれかが必要です",
+    },
+    "gc_thumbnails_done": {
+        "en": "Deleted {n} orphaned thumbnail(s)",
+        "ja": "{n}件の孤立サムネイルを削除しました",
+    },
+    "backup_dest_missing": {
+        "en": "--dest was not given, and config.yaml's backup.dest is not set either",
+        "ja": "--dest が未指定で、config.yamlのbackup.destも設定されていません",
+    },
+    "backup_failed": {
+        "en": "Backup failed: {error}",
+        "ja": "バックアップに失敗しました: {error}",
+    },
+    "backup_done": {
+        "en": "Backup complete: {dest} ({files})",
+        "ja": "バックアップ完了: {dest} ({files})",
+    },
+    "index_migrate_done": {
+        "en": "Migrated index to {to}",
+        "ja": "インデックスを{to}へ移行しました",
+    },
+    "relocate_done": {
+        "en": "Changed the DB storage location to {dest}",
+        "ja": "SSDの保存先を {dest} へ変更しました",
+    },
+    "license_estimated_suffix": {
+        "en": " (estimated)",
+        "ja": "(推定)",
+    },
+
+    # --- scan/runner.py ---
+    "scan_drive_not_registered": {
+        "en": "Drive/folder not registered: {display}",
+        "ja": "ドライブ/フォルダが登録されていません: {display}",
+    },
+    "scan_drive_not_found": {
+        "en": "Drive/folder not found: {label} (check that it is connected and the folder exists)",
+        "ja": "ドライブ/フォルダが見つかりません: {label}(接続・フォルダの存在を確認してください)",
+    },
+    "scan_aborted": {
+        "en": "Aborted. The next scan will automatically resume from the diff.",
+        "ja": "中断しました。次回scanで差分から自動的に再開できます。",
+    },
+    "scan_done_summary": {
+        "en": "Done: {n} processed (added {added} / updated {updated} / skipped {skipped}"
+              " / missing {missing})",
+        "ja": "完了: {n}件処理(追加{added}/更新{updated}/スキップ{skipped}"
+              "/見つからなくなった{missing}件)",
+    },
+    "scan_progress_counting": {
+        "en": "{n} processed (counting total files...)",
+        "ja": "{n} 件処理(対象ファイル数を計測しています...)",
+    },
+
+    # --- ops/relocate.py ---
+    "relocate_dest_same_as_source": {
+        "en": "The destination is the same as the current DB storage location."
+              " Specify a different folder.",
+        "ja": "移行先が現在のDB保存先と同じです。別のフォルダを指定してください。",
+    },
+    "relocate_dest_not_empty": {
+        "en": "The destination folder is not empty: {dest}. Specify an empty folder.",
+        "ja": "移行先フォルダが空ではありません: {dest}。空のフォルダを指定してください。",
+    },
+    "relocate_insufficient_space": {
+        "en": "Not enough free space at the destination (needed: {need} bytes, free: {free} bytes).",
+        "ja": "移行先の空き容量が不足しています(必要: {need}バイト、空き: {free}バイト)。",
+    },
+    "relocate_interrupt_warning": {
+        "en": "Aborting now means the copy will start over from scratch next time."
+              " If you really want to abort, press Ctrl+C again within 10 seconds.",
+        "ja": "中断すると次回は最初からコピーをやり直すことになります。"
+              "本当に中断する場合は10秒以内にもう一度Ctrl+Cを押してください。",
+    },
+    "relocate_user_aborted": {
+        "en": "Aborted by user",
+        "ja": "利用者による中断",
+    },
+    "relocate_integrity_check_failed": {
+        "en": "{name} failed integrity verification: {result}",
+        "ja": "{name} の整合性検証に失敗しました: {result}",
+    },
+    "relocate_vector_count_mismatch": {
+        "en": "Vector counts do not match (source: {expected}, destination: {actual})",
+        "ja": "ベクトル件数が一致しません(移行元: {expected}, 移行先: {actual})",
+    },
+
+    # --- ops/licenses.py ---
+    "license_unknown": {
+        "en": "Unknown (no machine-readable license info in package metadata)",
+        "ja": "不明(パッケージのメタデータに機械可読なライセンス表記なし)",
+    },
+
+    # --- ops/lock.py ---
+    "already_running": {
+        "en": "Another imgdb process is already running against the same ssd_root ({ssd_root}).",
+        "ja": "既に他のimgdbプロセスが同じssd_root({ssd_root})に対して実行中です。",
+    },
+
+    # --- vectorindex/migrate.py ---
+    "migrate_no_index": {
+        "en": "There is no index to migrate (run scan first)",
+        "ja": "移行対象のインデックスがありません(先にscanを実行してください)",
+    },
+    "migrate_unsupported_target": {
+        "en": "Unsupported migration target: {to_type}",
+        "ja": "未対応の移行先です: {to_type}",
+    },
+    "migrate_count_mismatch": {
+        "en": "Post-migration count does not match (before: {old}, after: {new})."
+              " The old index was not modified.",
+        "ja": "移行後の件数が一致しません(移行前: {old}, 移行後: {new})。"
+              "旧インデックスは変更していません。",
+    },
+
+    # --- db/metadata.py ---
+    "drive_label_already_used": {
+        "en": 'Label "{label}" is already used by drive ID {drive_id}',
+        "ja": "ラベル「{label}」は既にドライブID {drive_id} で使われています",
+    },
+
+    # --- config.py ---
+    "config_path_undetermined": {
+        "en": "Cannot determine the location of config.yaml. Specify --config, set the"
+              " IMGDB_CONFIG environment variable, or run from the directory containing config.yaml.",
+        "ja": "config.yamlの場所が決定できません。--configを指定するか、IMGDB_CONFIG環境変数を"
+              "設定するか、config.yamlのあるディレクトリで実行してください。",
+    },
+    "config_missing_required": {
+        "en": "config.yaml is missing the required item '{path}'",
+        "ja": "config.yamlに必須項目 '{path}' がありません",
+    },
+    "config_yaml_not_found": {
+        "en": "config.yaml not found: {path}",
+        "ja": "config.yamlが見つかりません: {path}",
+    },
+    "config_ssd_root_missing": {
+        "en": "paths.ssd_root does not exist: {path}. Create the folder and try again.",
+        "ja": "paths.ssd_root が存在しません: {path}。フォルダを作成してから再実行してください。",
+    },
+    "config_clip_device_invalid": {
+        "en": "model.clip.device must be 'cuda' or 'cpu': {device}",
+        "ja": "model.clip.device は 'cuda' か 'cpu' である必要があります: {device}",
+    },
+    "config_thumbnail_format_invalid": {
+        "en": "thumbnail.format currently only supports 'jpeg': {format}",
+        "ja": "thumbnail.format は現在 'jpeg' のみ対応しています: {format}",
+    },
+    "config_thresholds_order": {
+        "en": "vector_index.thresholds.flat_max_vectors must be smaller than hnsw_max_vectors",
+        "ja": "vector_index.thresholds.flat_max_vectors は hnsw_max_vectors より小さい必要があります",
+    },
+    "config_migrate_chunk_size_invalid": {
+        "en": "vector_index.migrate_chunk_size must be a positive integer",
+        "ja": "vector_index.migrate_chunk_size は正の整数である必要があります",
+    },
+    "config_growth_ratio_invalid": {
+        "en": "vector_index.checkpoint.growth_ratio must be greater than 0 and at most 1",
+        "ja": "vector_index.checkpoint.growth_ratio は0より大きく1以下である必要があります",
+    },
+    "config_retention_days_invalid": {
+        "en": "lifecycle.missing_retention_days must be a positive integer",
+        "ja": "lifecycle.missing_retention_days は正の整数である必要があります",
+    },
+    "config_queue_size_invalid": {
+        "en": "pipeline.queue_sizes.{qname} must be a positive integer",
+        "ja": "pipeline.queue_sizes.{qname} は正の整数である必要があります",
+    },
+    "gpu_not_available": {
+        "en": "device='cuda' is specified, but CUDA is not available. Check with"
+              ' \'python -c "import torch; print(torch.cuda.is_available())"\'.',
+        "ja": "device='cuda' が指定されていますが、CUDAが利用できません。"
+              "'python -c \"import torch; print(torch.cuda.is_available())\"' で確認してください。",
+    },
+    "cpu_device_warning": {
+        "en": "model.clip.device='cpu' is specified. Processing will be significantly"
+              " slower without a GPU.",
+        "ja": "model.clip.device='cpu' が指定されています。GPUを使わないため処理が著しく遅くなります。",
+    },
+    "clip_model_invalid": {
+        "en": "Invalid model.clip.name/pretrained combination: {name!r}, {pretrained!r}."
+              " Specify a combination listed in open_clip.list_pretrained().",
+        "ja": "model.clip.name/pretrained の組み合わせが無効です: {name!r}, {pretrained!r}。"
+              "open_clip.list_pretrained() に含まれる組み合わせを指定してください。",
+    },
+
+    # --- ui/html_export.py ---
+    "query_id_not_found": {
+        "en": "query_id not found: {query_id}",
+        "ja": "query_id が見つかりません: {query_id}",
+    },
+
+    # --- imgdb_gui/app.py ---
+    "gui_see_log_for_details": {
+        "en": "See the log for details: {log_path}",
+        "ja": "詳細はログを参照してください: {log_path}",
+    },
+    "gui_crash_log_write_failed": {
+        "en": "Also failed to write the crash log.",
+        "ja": "詳細のログ書き出しにも失敗しました。",
+    },
+    "gui_unexpected_error": {
+        "en": "imgdb-gui encountered an unexpected error and exited.\n{detail}",
+        "ja": "imgdb-guiで予期しないエラーが発生し、終了しました。\n{detail}",
+    },
+    "gui_server_start_failed": {
+        "en": "Failed to start the local server (port={port}).\n"
+              "Another application may be using that port.",
+        "ja": "ローカルサーバーの起動に失敗しました(port={port})。\n"
+              "他のアプリがそのポートを使っている可能性があります。",
+    },
+
+    # --- imgdb_gui/server.py ---
+    "gui_setup_incomplete": {
+        "en": "Setup is not complete",
+        "ja": "設定が未完了です",
+    },
+    "gui_job_not_found": {
+        "en": "Job not found or already finished",
+        "ja": "ジョブが見つからないか既に終了しています",
+    },
+    "gui_file_not_found": {
+        "en": "File not found",
+        "ja": "ファイルが見つかりません",
+    },
+    "gui_target_drive_default": {
+        "en": "the target drive",
+        "ja": "対象のドライブ",
+    },
+    "gui_connect_drive": {
+        "en": 'Please connect "{label}"',
+        "ja": "「{label}」を接続してください",
+    },
+    "gui_file_not_found_path": {
+        "en": "File not found: {path}",
+        "ja": "ファイルが見つかりません: {path}",
+    },
+    "gui_open_failed": {
+        "en": "Could not open: {error}",
+        "ja": "開けませんでした: {error}",
+    },
+}
+
+
+def t(key: str, **kwargs) -> str:
+    entry = _MESSAGES[key]
+    template = entry.get(_LANG) or entry["en"]
+    return template.format(**kwargs) if kwargs else template

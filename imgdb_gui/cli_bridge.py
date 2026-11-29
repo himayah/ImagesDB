@@ -7,6 +7,7 @@ import json
 import subprocess
 from pathlib import Path
 
+from imgdb.i18n import get_lang
 from imgdb_gui.pyexec import python_env, python_executable
 
 CREATE_NO_WINDOW = 0x08000000
@@ -18,7 +19,8 @@ def run_cli_json(args: list[str], config_path: Path) -> tuple[int, dict | None, 
     書き込むため(cli.py main()参照)、ここで明示しないとPythonはOSのANSIコードページ
     (日本語環境ではcp932)でデコードしようとし、ファイル名にcp932で表現できない文字が
     含まれているだけでUnicodeDecodeErrorになる。"""
-    command = [python_executable(), "-m", "imgdb.cli", "--config", str(config_path), *args]
+    command = [python_executable(), "-m", "imgdb.cli", "--config", str(config_path),
+               "--lang", get_lang(), *args]
     proc = subprocess.run(
         command, capture_output=True, text=True, encoding="utf-8",
         creationflags=CREATE_NO_WINDOW, env=python_env()

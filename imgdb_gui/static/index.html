@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="ja">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <title>imgdb</title>
@@ -9,21 +9,22 @@
 <div class="layout">
   <nav class="sidebar">
     <div class="brand">imgdb</div>
-    <button class="nav-item" data-view="dashboard">ダッシュボード</button>
-    <button class="nav-item" data-view="drives">ドライブ管理</button>
-    <button class="nav-item" data-view="scan">スキャン</button>
-    <button class="nav-item" data-view="search">検索</button>
-    <button class="nav-item" data-view="maintenance">メンテナンス</button>
-    <button class="nav-item" data-view="backup">バックアップ</button>
-    <button class="nav-item" data-view="settings">設定</button>
-    <button class="nav-item" data-view="info">情報</button>
+    <button class="nav-item" data-view="dashboard" data-nav-key="nav.dashboard"></button>
+    <button class="nav-item" data-view="drives" data-nav-key="nav.drives"></button>
+    <button class="nav-item" data-view="scan" data-nav-key="nav.scan"></button>
+    <button class="nav-item" data-view="search" data-nav-key="nav.search"></button>
+    <button class="nav-item" data-view="maintenance" data-nav-key="nav.maintenance"></button>
+    <button class="nav-item" data-view="backup" data-nav-key="nav.backup"></button>
+    <button class="nav-item" data-view="settings" data-nav-key="nav.settings"></button>
+    <button class="nav-item" data-view="info" data-nav-key="nav.info"></button>
     <div class="sidebar-spacer"></div>
-    <button class="nav-item exit-item" id="exit-btn">終了</button>
+    <button class="nav-item exit-item" id="exit-btn" data-nav-key="nav.exit"></button>
   </nav>
   <main class="content" id="content"></main>
 </div>
 <div id="toast-area"></div>
 <div id="modal-area"></div>
+<script src="/i18n.js"></script>
 <script src="/app.js"></script>
 </body>
 </html>

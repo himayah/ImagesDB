@@ -6,6 +6,7 @@ from pathlib import Path
 
 from imgdb.config import AppConfig
 from imgdb.db.metadata import MetadataDB
+from imgdb.i18n import t
 from imgdb.vectorindex.hnsw_backend import HNSWBackend
 from imgdb.vectorindex.ivfpq_backend import IVFPQBackend
 from imgdb.vectorindex.loader import load_backend_from_state
@@ -22,7 +23,7 @@ def migrate(cfg: AppConfig, meta_db: MetadataDB, to_type: str) -> None:
     発生させる(9章)。"""
     state = meta_db.get_vector_index_state("main")
     if state is None:
-        raise IndexMigrationError("移行対象のインデックスがありません(先にscanを実行してください)")
+        raise IndexMigrationError(t("migrate_no_index"))
     old_backend, dim = load_backend_from_state(cfg, state)
 
     if to_type == "hnsw":
@@ -34,7 +35,7 @@ def migrate(cfg: AppConfig, meta_db: MetadataDB, to_type: str) -> None:
             new_backend.train(vectors)
             break
     else:
-        raise IndexMigrationError(f"未対応の移行先です: {to_type}")
+        raise IndexMigrationError(t("migrate_unsupported_target", to_type=to_type))
 
     chunk_size = cfg.vector_index.migrate_chunk_size
     for ids, vectors in old_backend.iter_reconstruct(chunk_size):
@@ -42,8 +43,7 @@ def migrate(cfg: AppConfig, meta_db: MetadataDB, to_type: str) -> None:
 
     if new_backend.count != old_backend.count:
         raise IndexMigrationError(
-            f"移行後の件数が一致しません(移行前: {old_backend.count}, 移行後: {new_backend.count})。"
-            "旧インデックスは変更していません。"
+            t("migrate_count_mismatch", old=old_backend.count, new=new_backend.count)
         )
 
     building_path = cfg.index_dir / f"main.{to_type}.faiss.building"

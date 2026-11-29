@@ -15,6 +15,7 @@ from pathlib import Path
 
 from imgdb.config import AppConfig
 from imgdb.db.thumbnails import ThumbnailDB
+from imgdb.i18n import t
 from imgdb.search.query import SearchResult
 
 
@@ -35,7 +36,7 @@ def export_html(cfg: AppConfig, query_id: str, out_path: Path) -> int:
     """キャッシュされた検索結果をサムネイル付きHTMLとして書き出す。書き出した件数を返す。"""
     cache_path = cfg.ssd_root / "tmp" / f"query_{query_id}.json"
     if not cache_path.exists():
-        raise QueryNotFoundError(f"query_id が見つかりません: {query_id}")
+        raise QueryNotFoundError(t("query_id_not_found", query_id=query_id))
     payload = json.loads(cache_path.read_text(encoding="utf-8"))
     results = payload["results"]
 

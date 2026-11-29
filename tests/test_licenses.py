@@ -3,6 +3,7 @@
 メタデータから都度取り出す設計のため、実在のPython環境を対象に検証する。"""
 from __future__ import annotations
 
+from imgdb.i18n import set_lang
 from imgdb.ops.licenses import (
     _extract_license,
     list_third_party_packages,
@@ -91,4 +92,15 @@ def test_extract_license_unknown_when_nothing_usable():
     dist = _FakeDist(_FakeMetadata({"License": "UNKNOWN"}))
     license_text, source = _extract_license(dist)
     assert source == "unknown"
-    assert "不明" in license_text
+    assert "Unknown" in license_text
+
+
+def test_extract_license_unknown_when_nothing_usable_japanese():
+    set_lang("ja")
+    try:
+        dist = _FakeDist(_FakeMetadata({"License": "UNKNOWN"}))
+        license_text, source = _extract_license(dist)
+        assert source == "unknown"
+        assert "不明" in license_text
+    finally:
+        set_lang("en")

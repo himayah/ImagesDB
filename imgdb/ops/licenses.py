@@ -8,6 +8,8 @@ from __future__ import annotations
 import importlib.metadata as metadata
 from dataclasses import asdict, dataclass
 
+from imgdb.i18n import t
+
 # imgdb自身はここでいう「外部ツール」ではないため除外する
 # (ライセンス情報を決め打ちしないという方針とは無関係で、単なる自己除外)。
 _SELF_PACKAGE_NAMES = {"imgdb"}
@@ -66,7 +68,7 @@ def _extract_license(dist) -> tuple[str, str]:
         if first_line and len(first_line) <= _SHORT_LICENSE_MAX_LEN:
             return first_line, "license-field-first-line"
 
-    return "不明(パッケージのメタデータに機械可読なライセンス表記なし)", "unknown"
+    return t("license_unknown"), "unknown"
 
 
 def list_third_party_packages() -> list[ThirdPartyPackage]:

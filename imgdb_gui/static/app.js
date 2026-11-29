@@ -1,4 +1,5 @@
 // imgdb-gui フロントエンド(素のJS、ビルド工程なし。GUIラッパー設計書4章)
+// 表示文言はすべてi18n.jsのt(key, vars)経由で取得する(直接埋め込まない)。
 
 const api = {
   async get(url) {
@@ -38,7 +39,7 @@ function escapeHtml(s) {
 
 // inputDefaultを指定すると入力欄付きモーダルになり、onConfirmにその入力値が渡される
 // (表示名変更など、確認だけでなく値の入力も求める操作で使う)。
-function showModal(message, { confirmLabel = "OK", cancelLabel = "キャンセル", onConfirm, confirmOnly = false,
+function showModal(message, { confirmLabel = "OK", cancelLabel = t("common.cancel"), onConfirm, confirmOnly = false,
                                 inputDefault = null } = {}) {
   const area = document.getElementById("modal-area");
   const inputHtml = inputDefault !== null
@@ -71,23 +72,18 @@ async function pickFolder(inputEl) {
     const path = await window.pywebview.api.pick_folder();
     if (path) inputEl.value = path;
   } else {
-    const path = prompt("フォルダのパスを入力してください");
+    const path = prompt(t("common.folder_prompt"));
     if (path) inputEl.value = path;
   }
 }
 
 // 終了コード -> 表示(GUIラッパー設計書8章)
 function describeExitCode(rc) {
-  const table = {
-    0: { kind: "", msg: "完了しました" },
-    1: { kind: "error", msg: "エラーが発生しました(ログを確認してください)" },
-    2: { kind: "error", msg: "設定または引数が不正です" },
-    3: { kind: "warn", msg: "一部スキップ、または問題が検出されました" },
-    4: { kind: "error", msg: "ドライブが見つかりません。接続を確認してください" },
-    5: { kind: "error", msg: "GPUが利用できません" },
-    6: { kind: "warn", msg: "既に他の操作が実行中です。しばらく待って再試行してください" },
-  };
-  return table[rc] || { kind: "error", msg: `終了コード ${rc}` };
+  const kinds = { 0: "", 1: "error", 2: "error", 3: "warn", 4: "error", 5: "error", 6: "warn" };
+  if (rc in kinds) {
+    return { kind: kinds[rc], msg: t("exit." + rc) };
+  }
+  return { kind: "error", msg: t("exit.unknown", { rc }) };
 }
 
 function fmtBytes(n) {
@@ -113,17 +109,23 @@ async function render(view) {
   currentView = view;
   document.querySelectorAll(".nav-item").forEach((b) => b.classList.toggle("active", b.dataset.view === view));
   const content = document.getElementById("content");
-  content.innerHTML = "<p class='muted'>読み込み中...</p>";
+  content.innerHTML = `<p class='muted'>${t("common.loading")}</p>`;
   try {
     await views[view](content);
   } catch (e) {
-    content.innerHTML = `<div class="card error-box">読み込みに失敗しました: ${e.detail || e}</div>`;
+    content.innerHTML = `<div class="card error-box">${t("common.load_view_failed", { error: e.detail || e })}</div>`;
   }
 }
 
 document.querySelectorAll(".nav-item[data-view]").forEach((btn) => {
   btn.onclick = () => render(btn.dataset.view);
 });
+
+function applyNavLabels() {
+  document.querySelectorAll("[data-nav-key]").forEach((el) => {
+    el.textContent = t(el.dataset.navKey);
+  });
+}
 
 // --- 終了(サイドバーの「終了」ボタン・ウィンドウ右上のXで共通、GUIラッパー設計書7章) ---
 
@@ -138,8 +140,8 @@ async function requestExit() {
     if (window.pywebview && window.pywebview.api) window.pywebview.api.confirm_and_exit();
     return;
   }
-  showModal("スキャンやデータの移行などが実行中です。終了すると中断されます。続行しますか?", {
-    confirmLabel: "終了する",
+  showModal(t("exit.confirm_running"), {
+    confirmLabel: t("exit.confirm_label"),
     onConfirm: () => {
       if (window.pywebview && window.pywebview.api) window.pywebview.api.confirm_and_exit();
     },
@@ -157,24 +159,24 @@ views.dashboard = async (el) => {
   const boot = await api.get("/api/bootstrap");
   if (!boot.has_config) {
     el.innerHTML = `<div class="card">
-      <h1>設定が未完了です</h1>
-      <p>${boot.config_error || "config.yamlが見つかりません"}</p>
-      <button class="btn" id="go-settings">設定画面へ</button>
+      <h1>${t("dashboard.setup_incomplete_title")}</h1>
+      <p>${boot.config_error || t("dashboard.config_not_found")}</p>
+      <button class="btn" id="go-settings">${t("dashboard.go_to_settings")}</button>
     </div>`;
     document.getElementById("go-settings").onclick = () => render("settings");
     return;
   }
   const status = await api.get("/api/status");
   el.innerHTML = `
-    <h1>ダッシュボード</h1>
+    <h1>${t("dashboard.title")}</h1>
     <div class="card card-grid">
-      <div class="stat"><div class="num">${status.drives_count}</div><div class="label">登録ドライブ数</div></div>
-      <div class="stat"><div class="num">${status.files_count}</div><div class="label">総ファイル数</div></div>
-      <div class="stat"><div class="num">${status.index.type || "-"}</div><div class="label">インデックス種別</div></div>
-      <div class="stat"><div class="num">${status.index.vector_count}</div><div class="label">ベクトル件数</div></div>
+      <div class="stat"><div class="num">${status.drives_count}</div><div class="label">${t("dashboard.drives_count")}</div></div>
+      <div class="stat"><div class="num">${status.files_count}</div><div class="label">${t("dashboard.files_count")}</div></div>
+      <div class="stat"><div class="num">${status.index.type || "-"}</div><div class="label">${t("dashboard.index_type")}</div></div>
+      <div class="stat"><div class="num">${status.index.vector_count}</div><div class="label">${t("dashboard.vector_count")}</div></div>
     </div>
     <div class="card" id="running-card" style="display:none">
-      <h2>実行中のスキャン</h2>
+      <h2>${t("dashboard.running_scan")}</h2>
       <div class="progress-bar"><div class="progress-bar-fill" style="width:0%"></div></div>
       <div class="muted" id="running-detail"></div>
     </div>`;
@@ -182,7 +184,7 @@ views.dashboard = async (el) => {
     const card = document.getElementById("running-card");
     card.style.display = "";
     document.getElementById("running-detail").textContent =
-      `${status.running_session.files_seen} 件処理済み`;
+      t("dashboard.processed_count", { n: status.running_session.files_seen });
   }
 };
 
@@ -194,59 +196,59 @@ views.drives = async (el) => {
   const rows = drives.map((d) => `
     <tr>
       <td>${d.label}</td>
-      <td>${d.subpath ? d.subpath : "(ドライブ全体)"}</td>
+      <td>${d.subpath ? d.subpath : t("drives.target_whole")}</td>
       <td>${d.last_seen_at || "-"}</td>
       <td>
-        <button class="btn secondary drive-rename" data-id="${d.drive_id}" data-label="${escapeAttr(d.label)}">表示名を変更</button>
-        <button class="btn danger drive-delete" data-id="${d.drive_id}" data-label="${escapeAttr(d.label)}">削除</button>
+        <button class="btn secondary drive-rename" data-id="${d.drive_id}" data-label="${escapeAttr(d.label)}">${t("drives.rename_btn")}</button>
+        <button class="btn danger drive-delete" data-id="${d.drive_id}" data-label="${escapeAttr(d.label)}">${t("drives.delete_btn")}</button>
       </td>
     </tr>`
   ).join("");
   el.innerHTML = `
-    <h1>ドライブ管理</h1>
+    <h1>${t("drives.title")}</h1>
     <div class="card">
-      <table><thead><tr><th>ラベル</th><th>対象</th><th>最終確認</th><th>操作</th></tr></thead>
-      <tbody>${rows || "<tr><td colspan=4 class='muted'>登録済みドライブ/フォルダがありません</td></tr>"}</tbody></table>
+      <table><thead><tr><th>${t("drives.col_label")}</th><th>${t("drives.col_target")}</th><th>${t("drives.col_last_seen")}</th><th>${t("drives.col_actions")}</th></tr></thead>
+      <tbody>${rows || `<tr><td colspan=4 class='muted'>${t("drives.none_registered")}</td></tr>`}</tbody></table>
     </div>
     <div class="card">
-      <h2>ドライブ/フォルダを追加</h2>
-      <label>フォルダ(ドライブのルート、または任意のフォルダ。配下を再帰的にスキャン対象にする)</label>
+      <h2>${t("drives.add_section_title")}</h2>
+      <label>${t("drives.folder_label")}</label>
       <div style="display:flex; gap:8px;">
-        <input id="drive-path" style="flex:1" placeholder="D:\\ または D:\\Photos\\2024">
-        <button class="btn secondary" id="pick-drive-path">選択</button>
+        <input id="drive-path" style="flex:1" placeholder="${t("drives.folder_placeholder")}">
+        <button class="btn secondary" id="pick-drive-path">${t("drives.pick_btn")}</button>
       </div>
-      <label>ラベル</label>
-      <input id="drive-label" placeholder="HDD-01">
-      <div style="margin-top:12px"><button class="btn" id="register-btn">登録する</button></div>
+      <label>${t("drives.label_label")}</label>
+      <input id="drive-label" placeholder="${t("drives.label_placeholder")}">
+      <div style="margin-top:12px"><button class="btn" id="register-btn">${t("drives.register_btn")}</button></div>
     </div>`;
   document.getElementById("pick-drive-path").onclick = () => pickFolder(document.getElementById("drive-path"));
   document.getElementById("register-btn").onclick = async () => {
     const path = document.getElementById("drive-path").value;
     const label = document.getElementById("drive-label").value;
-    if (!path || !label) { toast("フォルダとラベルを入力してください", "warn"); return; }
+    if (!path || !label) { toast(t("drives.need_path_and_label"), "warn"); return; }
     try {
       await api.post("/api/drives/register", { path, label });
-      toast("登録しました");
+      toast(t("drives.registered"));
       render("drives");
     } catch (e) {
-      toast("登録に失敗しました: " + (e.detail || e), "error");
+      toast(t("drives.register_failed", { error: e.detail || e }), "error");
     }
   };
 
   document.querySelectorAll(".drive-rename").forEach((btn) => {
     btn.onclick = () => {
       const driveId = Number(btn.dataset.id);
-      showModal(`新しい表示名を入力してください(「${btn.dataset.label}」)`, {
-        confirmLabel: "変更する",
+      showModal(t("drives.rename_prompt", { label: btn.dataset.label }), {
+        confirmLabel: t("drives.rename_confirm_label"),
         inputDefault: btn.dataset.label,
         onConfirm: async (newLabel) => {
           if (!newLabel || newLabel === btn.dataset.label) return;
           try {
             await api.post("/api/drives/rename", { drive_id: driveId, label: newLabel });
-            toast("表示名を変更しました");
+            toast(t("drives.renamed"));
             render("drives");
           } catch (e) {
-            toast("変更に失敗しました: " + (e.detail || e), "error");
+            toast(t("drives.rename_failed", { error: e.detail || e }), "error");
           }
         },
       });
@@ -262,18 +264,16 @@ views.drives = async (el) => {
         fileCount = preview.file_count;
       } catch (e) { /* 件数取得に失敗しても確認自体は出す */ }
       showModal(
-        `「${btn.dataset.label}」を削除します。これまでスキャンしたデータ(${fileCount}件のファイル分の` +
-        `メタデータ・サムネイル・類似検索用データ)がDBから削除されます(元画像のファイルそのものは` +
-        `削除されません)。元に戻せません。削除しますか?`,
+        t("drives.delete_confirm", { label: btn.dataset.label, count: fileCount }),
         {
-          confirmLabel: "削除する",
+          confirmLabel: t("drives.delete_confirm_label"),
           onConfirm: async () => {
             try {
               await api.post("/api/drives/delete", { drive_id: driveId });
-              toast("削除しました");
+              toast(t("drives.deleted"));
               render("drives");
             } catch (e) {
-              toast("削除に失敗しました: " + (e.detail || e), "error");
+              toast(t("drives.delete_failed", { error: e.detail || e }), "error");
             }
           },
         }
@@ -290,14 +290,14 @@ views.scan = async (el) => {
     .map((d) => `<option value="${d.drive_id}">${d.label}${d.subpath ? ` (${d.subpath})` : ""}</option>`)
     .join("");
   el.innerHTML = `
-    <h1>スキャン</h1>
+    <h1>${t("scan.title")}</h1>
     <div class="card">
-      <label>ドライブ</label>
-      <select id="scan-drive">${options || "<option disabled>ドライブ未登録</option>"}</select>
-      <label><input type="checkbox" id="scan-full"> フルスキャン</label>
+      <label>${t("scan.drive_label")}</label>
+      <select id="scan-drive">${options || `<option disabled>${t("scan.no_drive_registered")}</option>`}</select>
+      <label><input type="checkbox" id="scan-full"> ${t("scan.full_scan_label")}</label>
       <div style="margin-top:12px">
-        <button class="btn" id="scan-start">スキャン開始</button>
-        <button class="btn danger" id="scan-cancel" style="display:none">中断</button>
+        <button class="btn" id="scan-start">${t("scan.start_btn")}</button>
+        <button class="btn danger" id="scan-cancel" style="display:none">${t("scan.cancel_btn")}</button>
       </div>
       <div class="progress-bar" id="scan-progress-wrap" style="display:none"><div class="progress-bar-fill" id="scan-progress-fill" style="width:0%"></div></div>
       <div class="muted" id="scan-detail"></div>
@@ -316,13 +316,13 @@ views.scan = async (el) => {
   document.getElementById("scan-start").onclick = async () => {
     const drive_id = Number(document.getElementById("scan-drive").value);
     const full = document.getElementById("scan-full").checked;
-    if (!drive_id) { toast("ドライブを選択してください", "warn"); return; }
+    if (!drive_id) { toast(t("scan.select_drive_warn"), "warn"); return; }
     try {
       const { job_id } = await api.post("/api/scan", { drive_id, full });
       currentJobId = job_id;
       startPolling();
     } catch (e) {
-      toast("スキャン開始に失敗しました: " + (e.detail || e), "error");
+      toast(t("scan.start_failed", { error: e.detail || e }), "error");
     }
   };
 
@@ -330,9 +330,9 @@ views.scan = async (el) => {
     if (!currentJobId) return;
     try {
       await api.post(`/api/jobs/${currentJobId}/cancel`, {});
-      toast("中断信号を送りました。安全に停止します(次回は差分から再開できます)");
+      toast(t("scan.cancel_sent"));
     } catch (e) {
-      toast("中断信号の送信に失敗しました: " + (e.detail || e), "error");
+      toast(t("scan.cancel_failed", { error: e.detail || e }), "error");
     }
   };
 
@@ -350,11 +350,11 @@ views.scan = async (el) => {
         const skipped = sess.files_skipped;
         const pct = Math.min(100, (100 * (progress + skipped)) / sess.files_total);
         document.getElementById("scan-progress-fill").style.width = pct.toFixed(1) + "%";
-        document.getElementById("scan-detail").textContent =
-          `進捗 ${progress}件 + スキップ(再開前にスキャン済み) ${skipped}件 `
-          + `/ 対象総数 ${sess.files_total}件 (${pct.toFixed(1)}%)`;
+        document.getElementById("scan-detail").textContent = t("scan.progress_detail", {
+          progress, skipped, total: sess.files_total, pct: pct.toFixed(1),
+        });
       } else {
-        document.getElementById("scan-detail").textContent = "対象ファイル数を計測しています...";
+        document.getElementById("scan-detail").textContent = t("scan.counting");
       }
     }
     if (!data.job.running) {
@@ -382,13 +382,13 @@ views.scan = async (el) => {
 
 views.search = async (el) => {
   el.innerHTML = `
-    <h1>検索</h1>
+    <h1>${t("search.title")}</h1>
     <div class="tabs">
-      <div class="tab active" data-t="text">テキスト</div>
-      <div class="tab" data-t="image">画像</div>
-      <div class="tab" data-t="similar">類似</div>
-      <div class="tab" data-t="dup">重複</div>
-      <div class="tab" data-t="meta">メタデータ</div>
+      <div class="tab active" data-t="text">${t("search.tab_text")}</div>
+      <div class="tab" data-t="image">${t("search.tab_image")}</div>
+      <div class="tab" data-t="similar">${t("search.tab_similar")}</div>
+      <div class="tab" data-t="dup">${t("search.tab_dup")}</div>
+      <div class="tab" data-t="meta">${t("search.tab_meta")}</div>
     </div>
     <div class="card" id="search-form"></div>
     <div style="display:flex; gap:16px; align-items:flex-start;">
@@ -407,16 +407,16 @@ views.search = async (el) => {
 
   function renderForm() {
     if (type === "text") {
-      formEl.innerHTML = `<input id="q" placeholder="検索したい内容(例: children playing on the beach)" style="width:60%"><button class="btn" id="go">検索</button>
-        <p class="muted">検索キーワードは英語を原則とします(日本語では期待通りの結果が得られないことがあります)。</p>`;
+      formEl.innerHTML = `<input id="q" placeholder="${t("search.text_placeholder")}" style="width:60%"><button class="btn" id="go">${t("search.go_btn")}</button>
+        <p class="muted">${t("search.english_note")}</p>`;
     } else if (type === "image") {
-      formEl.innerHTML = `<input id="q" placeholder="画像ファイルのパス"><button class="btn" id="go">検索</button>`;
+      formEl.innerHTML = `<input id="q" placeholder="${t("search.image_placeholder")}"><button class="btn" id="go">${t("search.go_btn")}</button>`;
     } else if (type === "similar") {
-      formEl.innerHTML = `<input id="q" placeholder="file_id" type="number"><button class="btn" id="go">検索</button>`;
+      formEl.innerHTML = `<input id="q" placeholder="${t("search.similar_placeholder")}" type="number"><button class="btn" id="go">${t("search.go_btn")}</button>`;
     } else if (type === "dup") {
-      formEl.innerHTML = `<input id="q" placeholder="pHash距離の閾値" type="number" value="6"><button class="btn" id="go">検索</button>`;
+      formEl.innerHTML = `<input id="q" placeholder="${t("search.dup_placeholder")}" type="number" value="6"><button class="btn" id="go">${t("search.go_btn")}</button>`;
     } else {
-      formEl.innerHTML = `<button class="btn" id="go">一覧を表示</button>`;
+      formEl.innerHTML = `<button class="btn" id="go">${t("search.meta_show_btn")}</button>`;
     }
     document.getElementById("go").onclick = () => {
       currentTopK = PAGE_SIZE; // タブ切替・新しい条件での検索は常に1ページ目から
@@ -438,25 +438,25 @@ views.search = async (el) => {
     selectedFileId = fileId; // 応答が遅れて届いた古いリクエストの結果を無視するための目印
     const panel = document.getElementById("search-detail");
     panel.style.display = "";
-    panel.innerHTML = "<p class='muted'>読み込み中...</p>";
+    panel.innerHTML = `<p class='muted'>${t("common.loading")}</p>`;
     try {
       const d = await api.get(`/api/files/${fileId}/detail`);
       if (selectedFileId !== fileId) return; // その間に別のサムネイルが選択された
       const dupHtml = d.duplicates.length
-        ? `<h3>重複しているファイル</h3><ul>${d.duplicates.map((x) =>
+        ? `<h3>${t("search.duplicates_title")}</h3><ul>${d.duplicates.map((x) =>
             `<li>${escapeHtml(x.rel_path)}<br><span class="muted">${escapeHtml(x.drive_label)}</span></li>`).join("")}</ul>`
-        : "<p class='muted'>他に重複はありません</p>";
+        : `<p class='muted'>${t("search.no_duplicates")}</p>`;
       panel.innerHTML = `
-        <h2>ファイル情報</h2>
+        <h2>${t("search.file_info_title")}</h2>
         <p>${escapeHtml(d.rel_path)}<br><span class="muted">${escapeHtml(d.drive_label)}</span></p>
         <table>
-          <tr><td>撮影日時</td><td>${escapeHtml(d.exif_taken_at || "-")}</td></tr>
-          <tr><td>カメラ</td><td>${escapeHtml(d.exif_camera || "-")}</td></tr>
-          <tr><td>サイズ</td><td>${fmtBytes(d.size_bytes)}${d.width && d.height ? ` (${d.width}x${d.height})` : ""}</td></tr>
+          <tr><td>${t("search.taken_at")}</td><td>${escapeHtml(d.exif_taken_at || "-")}</td></tr>
+          <tr><td>${t("search.camera")}</td><td>${escapeHtml(d.exif_camera || "-")}</td></tr>
+          <tr><td>${t("search.size")}</td><td>${fmtBytes(d.size_bytes)}${d.width && d.height ? ` (${d.width}x${d.height})` : ""}</td></tr>
         </table>
         <div style="margin-top:12px; display:flex; gap:8px;">
-          <button class="btn" id="open-full">フルサイズを開く</button>
-          <button class="btn secondary" id="download-full">ダウンロード</button>
+          <button class="btn" id="open-full">${t("search.open_full_btn")}</button>
+          <button class="btn secondary" id="download-full">${t("search.download_btn")}</button>
         </div>
         <div id="open-full-result" class="muted"></div>
         ${dupHtml}`;
@@ -465,7 +465,7 @@ views.search = async (el) => {
           await api.post(`/api/files/${fileId}/open`, {});
         } catch (e) {
           document.getElementById("open-full-result").textContent =
-            "開けませんでした: " + (e.detail || e);
+            t("search.open_failed", { error: e.detail || e });
         }
       };
       document.getElementById("download-full").onclick = async () => {
@@ -486,12 +486,12 @@ views.search = async (el) => {
           URL.revokeObjectURL(blobUrl);
         } catch (e) {
           document.getElementById("open-full-result").textContent =
-            "ダウンロードできませんでした: " + (e.message || e.detail || e);
+            t("search.download_failed", { error: e.message || e.detail || e });
         }
       };
     } catch (e) {
       if (selectedFileId !== fileId) return;
-      panel.innerHTML = `<p class="error-box">詳細の取得に失敗しました: ${escapeHtml(e.detail || e)}</p>`;
+      panel.innerHTML = `<p class="error-box">${t("search.detail_failed", { error: escapeHtml(e.detail || e) })}</p>`;
     }
   }
 
@@ -499,9 +499,9 @@ views.search = async (el) => {
     const resultsEl = document.getElementById("search-results");
     const moreEl = document.getElementById("load-more-wrap");
     if (isLoadMore) {
-      moreEl.innerHTML = "<p class='muted'>読み込み中...</p>";
+      moreEl.innerHTML = `<p class='muted'>${t("common.loading")}</p>`;
     } else {
-      resultsEl.innerHTML = "<p class='muted'>検索中...</p>";
+      resultsEl.innerHTML = `<p class='muted'>${t("search.searching")}</p>`;
       moreEl.innerHTML = "";
       closeDetail();
     }
@@ -517,8 +517,8 @@ views.search = async (el) => {
         <div class="thumb-cell" data-file-id="${r.file_id}">
           <img src="/api/thumbnail/${encodeURIComponent(r.content_hash)}" loading="lazy">
           <div class="score">${r.score != null ? r.score.toFixed(3) : ""}</div>
-          <div class="meta">${r.rel_path}<br>${r.drive_label}${r.duplicate_count ? " (重複" + r.duplicate_count + ")" : ""}${r.exif_taken_at ? "<br>" + r.exif_taken_at.slice(0, 10) : ""}</div>
-        </div>`).join("") || "<p class='muted'>結果がありません</p>";
+          <div class="meta">${r.rel_path}<br>${r.drive_label}${r.duplicate_count ? t("search.duplicate_count_suffix", { count: r.duplicate_count }) : ""}${r.exif_taken_at ? "<br>" + r.exif_taken_at.slice(0, 10) : ""}</div>
+        </div>`).join("") || `<p class='muted'>${t("search.no_results")}</p>`;
       document.querySelectorAll(".thumb-cell").forEach((cell) => {
         cell.onclick = () => openDetail(cell, Number(cell.dataset.fileId));
       });
@@ -528,7 +528,7 @@ views.search = async (el) => {
       // 全件を取り直して描画し直すだけなので、途中でデータが変化しても
       // 不整合な一覧にはならない)。
       moreEl.innerHTML = results.length >= currentTopK
-        ? `<button class="btn secondary" id="load-more">次の${PAGE_SIZE}件を読み込む</button>`
+        ? `<button class="btn secondary" id="load-more">${t("search.load_more_btn", { n: PAGE_SIZE })}</button>`
         : "";
       const loadMoreBtn = document.getElementById("load-more");
       if (loadMoreBtn) {
@@ -538,16 +538,16 @@ views.search = async (el) => {
         };
       }
     } catch (e) {
-      resultsEl.innerHTML = `<p class="error-box">検索に失敗しました: ${e.detail || e}</p>`;
+      resultsEl.innerHTML = `<p class="error-box">${t("search.failed", { error: e.detail || e })}</p>`;
       moreEl.innerHTML = "";
     }
   }
 
-  document.querySelectorAll(".tab").forEach((t) => {
-    t.onclick = () => {
+  document.querySelectorAll(".tab").forEach((tabEl) => {
+    tabEl.onclick = () => {
       document.querySelectorAll(".tab").forEach((x) => x.classList.remove("active"));
-      t.classList.add("active");
-      type = t.dataset.t;
+      tabEl.classList.add("active");
+      type = tabEl.dataset.t;
       renderForm();
     };
   });
@@ -558,39 +558,39 @@ views.search = async (el) => {
 
 views.maintenance = async (el) => {
   el.innerHTML = `
-    <h1>メンテナンス</h1>
+    <h1>${t("maintenance.title")}</h1>
     <div class="card">
-      <h2>見つからないファイル(90日以上)</h2>
-      <div id="missing-list" class="muted">読み込み中...</div>
+      <h2>${t("maintenance.missing_title")}</h2>
+      <div id="missing-list" class="muted">${t("common.loading")}</div>
       <div style="margin-top:8px">
-        <button class="btn danger" id="delete-selected">選択項目を削除確定</button>
+        <button class="btn danger" id="delete-selected">${t("maintenance.delete_selected_btn")}</button>
       </div>
     </div>
     <div class="card card-grid">
-      <button class="btn secondary" id="check-consistency">整合性チェック実行</button>
-      <button class="btn secondary" id="gc-thumbnails">孤立サムネイル削除</button>
+      <button class="btn secondary" id="check-consistency">${t("maintenance.check_consistency_btn")}</button>
+      <button class="btn secondary" id="gc-thumbnails">${t("maintenance.gc_thumbnails_btn")}</button>
     </div>
     <div id="maint-result"></div>`;
 
   const data = await api.get("/api/maintenance/review-missing");
   const files = data.files || [];
   document.getElementById("missing-list").innerHTML = files.length
-    ? `<table><thead><tr><th></th><th>パス</th><th>見つからなくなった日時</th></tr></thead><tbody>${
+    ? `<table><thead><tr><th></th><th>${t("maintenance.col_path")}</th><th>${t("maintenance.col_missing_since")}</th></tr></thead><tbody>${
         files.map((f) => `<tr><td><input type="checkbox" class="mf" value="${f.file_id}"></td><td>${f.rel_path}</td><td>${f.missing_since}</td></tr>`).join("")
       }</tbody></table>`
-    : "<p class='muted'>該当するファイルはありません</p>";
+    : `<p class='muted'>${t("maintenance.none_missing")}</p>`;
 
   document.getElementById("delete-selected").onclick = () => {
     const ids = [...document.querySelectorAll(".mf:checked")].map((c) => parseInt(c.value, 10));
-    if (!ids.length) { toast("対象を選択してください", "warn"); return; }
-    showModal(`${ids.length}件を削除します。よろしいですか?`, {
+    if (!ids.length) { toast(t("maintenance.select_target_warn"), "warn"); return; }
+    showModal(t("maintenance.delete_confirm", { n: ids.length }), {
       onConfirm: async () => {
         try {
           const r = await api.post("/api/maintenance/confirm-delete", { file_ids: ids, yes: true });
           const info = describeExitCode(r.returncode);
           toast(info.msg, info.kind);
           render("maintenance");
-        } catch (e) { toast("削除に失敗しました: " + (e.detail || e), "error"); }
+        } catch (e) { toast(t("maintenance.delete_failed", { error: e.detail || e }), "error"); }
       },
     });
   };
@@ -598,7 +598,7 @@ views.maintenance = async (el) => {
   document.getElementById("check-consistency").onclick = async () => {
     const r = await api.post("/api/maintenance/check-consistency", {});
     document.getElementById("maint-result").innerHTML =
-      `<div class="card">${r.has_issues ? "問題が見つかりました: " + JSON.stringify(r.result) : "問題はありません"}</div>`;
+      `<div class="card">${r.has_issues ? t("maintenance.issues_found", { detail: JSON.stringify(r.result) }) : t("maintenance.no_issues")}</div>`;
   };
   document.getElementById("gc-thumbnails").onclick = async () => {
     const r = await api.post("/api/maintenance/gc-thumbnails", {});
@@ -610,30 +610,30 @@ views.maintenance = async (el) => {
 
 views.backup = async (el) => {
   el.innerHTML = `
-    <h1>バックアップ</h1>
+    <h1>${t("backup.title")}</h1>
     <div class="card">
-      <label>宛先フォルダ</label>
+      <label>${t("backup.dest_label")}</label>
       <div style="display:flex; gap:8px;">
         <input id="backup-dest" style="flex:1">
-        <button class="btn secondary" id="pick-backup-dest">選択</button>
+        <button class="btn secondary" id="pick-backup-dest">${t("drives.pick_btn")}</button>
       </div>
-      <label>Tier</label>
+      <label>${t("backup.tier_label")}</label>
       <select id="backup-tier">
-        <option value="1">1(必須: metadata+インデックス)</option>
-        <option value="2">2(サムネイルDBも含む)</option>
+        <option value="1">${t("backup.tier1_label")}</option>
+        <option value="2">${t("backup.tier2_label")}</option>
         <option value="all">all</option>
       </select>
-      <div style="margin-top:12px"><button class="btn" id="backup-run">バックアップ実行</button></div>
+      <div style="margin-top:12px"><button class="btn" id="backup-run">${t("backup.run_btn")}</button></div>
       <div class="muted" id="backup-detail"></div>
     </div>`;
   document.getElementById("pick-backup-dest").onclick = () => pickFolder(document.getElementById("backup-dest"));
   document.getElementById("backup-run").onclick = async () => {
     const dest = document.getElementById("backup-dest").value;
     const tier = document.getElementById("backup-tier").value;
-    if (!dest) { toast("宛先フォルダを指定してください", "warn"); return; }
+    if (!dest) { toast(t("backup.need_dest_warn"), "warn"); return; }
     try {
       const { job_id } = await api.post("/api/backup/run", { dest, tier });
-      document.getElementById("backup-detail").textContent = "実行中...";
+      document.getElementById("backup-detail").textContent = t("backup.running");
       activePoller = setInterval(async () => {
         const s = await api.get(`/api/jobs/${job_id}/status`);
         if (!s.running) {
@@ -644,7 +644,7 @@ views.backup = async (el) => {
         }
       }, 1500);
     } catch (e) {
-      toast("バックアップの開始に失敗しました: " + (e.detail || e), "error");
+      toast(t("backup.start_failed", { error: e.detail || e }), "error");
     }
   };
 };
@@ -658,16 +658,16 @@ views.settings = async (el) => {
   const ssdRoot = (raw.paths && raw.paths.ssd_root) || "";
 
   el.innerHTML = `
-    <h1>設定</h1>
-    ${!boot.has_config ? `<div class="card error-box">${boot.config_error || "設定が未完了です"}</div>` : ""}
+    <h1>${t("settings.title")}</h1>
+    ${!boot.has_config ? `<div class="card error-box">${boot.config_error || t("settings.setup_incomplete_fallback")}</div>` : ""}
     <div class="card">
-      <label>DBの保存先フォルダ(本格運用では外付けSSDを推奨。試運転中はHDD内のフォルダ等でも構いません)</label>
+      <label>${t("settings.ssd_root_label")}</label>
       <div style="display:flex; gap:8px;">
         <input id="cfg-ssd-root" style="flex:1" value="${ssdRoot}">
-        <button class="btn secondary" id="pick-ssd-root">選択</button>
-        <button class="btn secondary" id="open-relocate">保存先を移行</button>
+        <button class="btn secondary" id="pick-ssd-root">${t("drives.pick_btn")}</button>
+        <button class="btn secondary" id="open-relocate">${t("settings.relocate_btn")}</button>
       </div>
-      <div style="margin-top:16px"><button class="btn" id="cfg-save">保存して検証</button></div>
+      <div style="margin-top:16px"><button class="btn" id="cfg-save">${t("settings.save_btn")}</button></div>
       <div id="cfg-result" class="muted"></div>
     </div>
     <div class="card" id="relocate-wizard" style="display:none"></div>`;
@@ -681,13 +681,13 @@ views.settings = async (el) => {
       const r = await api.post("/api/config", { raw: newRaw });
       const box = document.getElementById("cfg-result");
       if (r.valid) {
-        box.textContent = "設定は有効です";
-        toast("設定を保存しました");
+        box.textContent = t("settings.valid_msg");
+        toast(t("settings.saved_toast"));
       } else {
-        box.innerHTML = `<span class="error-box">${(r.detail && r.detail.error) || "設定が無効です"}</span>`;
+        box.innerHTML = `<span class="error-box">${(r.detail && r.detail.error) || t("settings.invalid_fallback")}</span>`;
       }
     } catch (e) {
-      toast("保存に失敗しました: " + (e.detail || e), "error");
+      toast(t("settings.save_failed", { error: e.detail || e }), "error");
     }
   };
 
@@ -699,17 +699,17 @@ views.settings = async (el) => {
     let sizeInfo = { size_bytes: 0 };
     try { sizeInfo = await api.get("/api/config/ssd-size"); } catch (e) { /* ignore */ }
     wiz.innerHTML = `
-      <h2>DB保存先の移行ウィザード</h2>
-      <p>現在の保存先: <code>${sizeInfo.ssd_root || ssdRoot}</code>(データ量: ${fmtBytes(sizeInfo.size_bytes)})。試運転用のフォルダから本番用の外付けSSDへ移す場合などに使います。</p>
-      <label>移行先フォルダ(空のフォルダを指定)</label>
+      <h2>${t("settings.relocate_wizard_title")}</h2>
+      <p>${t("settings.relocate_current", { path: sizeInfo.ssd_root || ssdRoot, size: fmtBytes(sizeInfo.size_bytes) })}</p>
+      <label>${t("settings.relocate_dest_label")}</label>
       <div style="display:flex; gap:8px;">
         <input id="reloc-dest" style="flex:1">
-        <button class="btn secondary" id="pick-reloc-dest">選択</button>
+        <button class="btn secondary" id="pick-reloc-dest">${t("drives.pick_btn")}</button>
       </div>
       <div id="reloc-space-warning" class="error-box"></div>
       <div style="margin-top:12px">
-        <button class="btn" id="reloc-start">移行を開始</button>
-        <button class="btn danger" id="reloc-cancel" style="display:none">中断</button>
+        <button class="btn" id="reloc-start">${t("settings.relocate_start_btn")}</button>
+        <button class="btn danger" id="reloc-cancel" style="display:none">${t("settings.relocate_cancel_btn")}</button>
       </div>
       <div class="progress-bar" id="reloc-progress-wrap" style="display:none"><div class="progress-bar-fill" id="reloc-progress-fill" style="width:0%"></div></div>
       <div class="muted" id="reloc-detail"></div>`;
@@ -726,7 +726,9 @@ views.settings = async (el) => {
         const fs = await api.get(`/api/fs/free-space?path=${encodeURIComponent(dest)}`);
         const warnEl = document.getElementById("reloc-space-warning");
         if (fs.free_bytes < sizeInfo.size_bytes) {
-          warnEl.textContent = `空き容量が不足しています(必要: ${fmtBytes(sizeInfo.size_bytes)}, 空き: ${fmtBytes(fs.free_bytes)})`;
+          warnEl.textContent = t("settings.relocate_insufficient_space", {
+            need: fmtBytes(sizeInfo.size_bytes), free: fmtBytes(fs.free_bytes),
+          });
           document.getElementById("reloc-start").disabled = true;
         } else {
           warnEl.textContent = "";
@@ -739,7 +741,7 @@ views.settings = async (el) => {
 
     document.getElementById("reloc-start").onclick = async () => {
       const dest = document.getElementById("reloc-dest").value;
-      if (!dest) { toast("移行先フォルダを指定してください", "warn"); return; }
+      if (!dest) { toast(t("settings.relocate_need_dest_warn"), "warn"); return; }
       try {
         const r = await api.post("/api/config/relocate-ssd", { dest });
         jobId = r.job_id;
@@ -748,19 +750,19 @@ views.settings = async (el) => {
         document.getElementById("reloc-progress-wrap").style.display = "";
         activePoller = setInterval(pollReloc, 1000);
       } catch (e) {
-        toast("移行の開始に失敗しました: " + (e.detail || e), "error");
+        toast(t("settings.relocate_start_failed", { error: e.detail || e }), "error");
       }
     };
 
     document.getElementById("reloc-cancel").onclick = () => {
-      showModal("中断すると次回は最初からコピーをやり直すことになります。中断しますか?", {
-        confirmLabel: "中断する",
+      showModal(t("settings.relocate_cancel_confirm"), {
+        confirmLabel: t("settings.relocate_cancel_confirm_label"),
         onConfirm: async () => {
           try {
             await api.post(`/api/config/relocate-ssd/${jobId}/cancel`, {});
-            toast("中断信号を送りました(移行元データは無事です)", "warn");
+            toast(t("settings.relocate_cancel_sent"), "warn");
           } catch (e) {
-            toast("中断信号の送信に失敗しました: " + (e.detail || e), "error");
+            toast(t("settings.relocate_cancel_failed", { error: e.detail || e }), "error");
           }
         },
       });
@@ -780,7 +782,7 @@ views.settings = async (el) => {
         document.getElementById("reloc-cancel").style.display = "none";
         const info = describeExitCode(data.job.returncode);
         if (data.job.returncode === 0) {
-          toast("DBの保存先を変更しました。移行元フォルダは内容を確認後、手動で削除してください。");
+          toast(t("settings.relocate_done_toast"));
           render("settings");
         } else {
           toast(info.msg, info.kind);
@@ -794,29 +796,43 @@ views.settings = async (el) => {
 
 views.info = async (el) => {
   el.innerHTML = `
-    <h1>情報</h1>
+    <h1>${t("info.title")}</h1>
     <div class="card">
-      <h2>使用している外部ツール</h2>
-      <p class="muted">imgdbが実際に使用しているPythonパッケージの名前・版数・ライセンスは以下の通りです。</p>
-      <div id="license-list" class="muted">読み込み中...</div>
+      <h2>${t("info.section_title")}</h2>
+      <p class="muted">${t("info.description")}</p>
+      <div id="license-list" class="muted">${t("common.loading")}</div>
     </div>`;
   try {
     const data = await api.get("/api/licenses");
     const packages = data.packages || [];
     el.querySelector("#license-list").innerHTML = packages.length
-      ? `<p class="muted">${packages.length}件</p>
-         <table><thead><tr><th>名前</th><th>版数</th><th>ライセンス</th></tr></thead>
+      ? `<p class="muted">${t("info.count_suffix", { n: packages.length })}</p>
+         <table><thead><tr><th>${t("info.col_name")}</th><th>${t("info.col_version")}</th><th>${t("info.col_license")}</th></tr></thead>
          <tbody>${packages.map((p) => `
            <tr>
              <td>${p.home_page ? `<a href="${escapeAttr(p.home_page)}" target="_blank" rel="noopener">${escapeHtml(p.name)}</a>` : escapeHtml(p.name)}</td>
              <td>${escapeHtml(p.version)}</td>
-             <td>${escapeHtml(p.license)}${p.license_source === "license-field-first-line" ? " <span class=\"muted\">(推定)</span>" : ""}${p.license_source === "unknown" ? " <span class=\"muted\">(要確認)</span>" : ""}</td>
+             <td>${escapeHtml(p.license)}${p.license_source === "license-field-first-line" ? ` <span class="muted">${t("info.estimated")}</span>` : ""}${p.license_source === "unknown" ? ` <span class="muted">${t("info.unknown_review")}</span>` : ""}</td>
            </tr>`).join("")}</tbody></table>`
-      : "<p class='muted'>取得できませんでした</p>";
+      : `<p class='muted'>${t("info.fetch_failed")}</p>`;
   } catch (e) {
     el.querySelector("#license-list").innerHTML =
-      `<p class="error-box">ライセンス情報の取得に失敗しました: ${escapeHtml(e.detail || e)}</p>`;
+      `<p class="error-box">${t("info.load_failed", { error: escapeHtml(e.detail || e) })}</p>`;
   }
 };
 
-render("dashboard");
+// --- 起動 ---
+// 言語はサーバー側(--langオプション)が決める。/api/bootstrapから一度だけ受け取り、
+// ナビゲーションラベルに反映してから最初の画面を描画する。bootstrap自体に失敗しても
+// (config.yaml未設定等)既定の英語表示で起動を続ける。
+(async () => {
+  try {
+    const boot = await api.get("/api/bootstrap");
+    if (boot.lang) {
+      window.IMGDB_LANG = boot.lang;
+      document.documentElement.lang = boot.lang;
+    }
+  } catch (e) { /* 既定言語(英語)のまま続行 */ }
+  applyNavLabels();
+  render("dashboard");
+})();

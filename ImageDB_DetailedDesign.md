@@ -1,6 +1,8 @@
-# 外付けHDD画像管理・類似検索システム 詳細設計書(Rev.20)
+# 外付けHDD画像管理・類似検索システム 詳細設計書(Rev.21)
 
-基本設計書([ImageDB_BasicDesign.md](./ImageDB_BasicDesign.md) Rev.2)で確定した仕様に基づく詳細設計書。Phase1(imgdbパッケージ、CLI本体)・imgdb_gui(GUIラッパー)ともに実装済みで、試運転可能な段階にある。過去の検討経緯・各決定の背景は巻末の「変更履歴」を参照。
+[English version](./ImageDB_DetailedDesign_EN.md)
+
+基本設計書([ImageDB_BasicDesign.md](./ImageDB_BasicDesign.md) Rev.5)で確定した仕様に基づく詳細設計書。Phase1(imgdbパッケージ、CLI本体)・imgdb_gui(GUIラッパー)ともに実装済みで、試運転可能な段階にある。過去の検討経緯・各決定の背景は巻末の「変更履歴」を参照。
 
 ---
 
@@ -803,7 +805,9 @@ imgdb = "imgdb.cli:main"
 
 対話的なプロンプト(y/n確認など)は一切使わない。確認が必要な操作(削除・バックアップ)は「一覧表示コマンド」と「実行コマンド(明示フラグ必須)」に分離し、対話シェルからの実行とタスクスケジューラ等からの無人実行が同一の挙動になるようにする。
 
-**グローバルオプション**(サブコマンドの前に指定): `--config <path>`(10.0.1章)、`--verbose`(DEBUGログ)、`--quiet`(10.2章。進捗の1行表示を抑制)、`--version`、`--help`。
+**グローバルオプション**(サブコマンドの前に指定): `--config <path>`(10.0.1章)、`--verbose`(DEBUGログ)、`--quiet`(10.2章。進捗の1行表示を抑制)、`--lang {en,ja}`(既定`en`。ユーザー向け出力の言語、下記参照)、`--version`、`--help`。
+
+**表示言語(`imgdb/i18n.py`)**: `print()`で出力する進捗・結果メッセージ、および各モジュール(`scan/runner.py`・`ops/*.py`・`vectorindex/migrate.py`・`db/metadata.py`・`config.py`・`ui/html_export.py`)が送出する例外のmessageは、キー付きの辞書(`_MESSAGES: dict[str, dict[str, str]]`、言語ごとの文言)を介して取得する。`main()`はargparseでの解析直後に`set_lang(args.lang)`をプロセスグローバルに一度だけ呼び、以降は`t(key, **kwargs)`で現在の言語の文言を取得する。英語版Windows環境でも素直に動作するよう既定は`en`とした。内部コメント・docstringは翻訳対象としない(ユーザーには表示されないため)。GUIラッパー(`imgdb_gui/app.py`)も同じ`--lang`・同じ`imgdb.i18n`モジュールを使い、GUIが起動するCLIサブプロセスにも同じ`--lang`をそのまま渡す(GUIラッパー設計書6章・10章)。
 
 **出力形式の一般原則**: *読み取り専用の全コマンド*(表に◆で示す)は`--format table|json`を持つ(既定`table`)。操作系コマンド(scan, drives register/rename/delete, maintenance confirm-delete/gc-thumbnails, backup run, index migrate, config relocate-ssd)は結果が成否(終了コード)に尽きるため対象外。JSON出力の具体的なスキーマは10.3章で定義する。この原則はGUIラッパー(ImageDB_GUI_Design.md)が標準出力のテキストをパースせずに結果を描画できるようにするため採用した。
 
@@ -1021,3 +1025,4 @@ flowchart LR
 - **Rev.18**: 「中止と再開を繰り返していたせいか対象数計測がおかしくなった。進捗が100%になった後もスキャンが継続している」という報告を受けて調査した。`count_files_background()`(8.3章)が、計測スレッドが停止指示(スキャン完了・中断)を受けた時点で即座にreturnしており、その時点までの最新件数を`files_total`へ反映する最後の1回を呼ばずに終わっていた欠陥と、計測スレッドがSQLiteの一時的なロック競合等で例外終了した場合、それ以降`files_total`が更新されなくなり、本来より少ない古い値のまま残り続ける欠陥の2つを修正した(10.2章)。後者は、`files_seen`(スキャン本体が実際に処理した件数、計測スレッドとは独立に増え続ける)が、更新が止まって動かなくなった`files_total`をいずれ上回ることで、進捗率が100%に貼り付いたまま実際には完了していないという症状として現れる。例外終了時は古い値を残さず`files_total`をNULLへ戻し、GUI・CLIともに「計測しています...」表示に戻るようにした。あわせて、GUIラッパーの進捗表示を「進捗(`files_added + files_updated`)」「スキップ(`files_skipped`、再開前に既にスキャン済みだったため確認だけで済んだ件数)」「対象総数(`files_total`)」の3つに分けて表示するよう変更した(GUIラッパー設計書参照)。
 - **Rev.19**: 「使用している外部ツールの名前・版数・ライセンス種別を列挙するオプションが欲しい。一覧は決め打ちにせず、その都度ツール自体から取り出してほしい」という要望を受け、`imgdb licenses`(8.7章のops/licenses.py・10.1章・10.3章)を追加した。`importlib.metadata`経由で現在のPython環境にインストール済みの全パッケージ(pyproject.tomlの直接の依存関係に限らず、torch・numpy等の間接的な依存先も含む)を対象に、名前・版数・ライセンスを実行時に都度取得する(ソースコード中に固定の一覧は持たない)。GUIラッパーにも「情報」画面(GUIラッパー設計書参照)を追加し、同じ`imgdb licenses --format json`の結果を表示する。
 - **Rev.20**: 実装との再照合により、本文が実装より先行して書かれたまま更新されていなかった箇所を修正した: 8.1章`VectorIndexCheckpointConfig`の既定値を実装(`every_n_vectors=5000`/`every_seconds=300.0`、基本設計10章と同一)に合わせて修正、`AppConfig`から存在しない`drives`フィールドを削除し登録ドライブはmetadata.dbで管理する旨を明記、3章の`drives`テーブルDDLに`volume_serial`・`notes`列を追加し`label`/`last_seen_at`のNOT NULL制約を外して実装(`schema_metadata.sql`)と一致させた、8.2章`register_drive`の引数順を実装(`volume_guid, label, capacity_bytes, subpath=""`)に合わせて修正、8.5章のインデックス移行検証は件数一致のみを行いサンプルクエリ比較は実装していないことを明記、10.3章`status --format json`の例から実際には出力されない`last_scan`キーを削除、10.1章の終了コード表に`scan`の1(Ctrl+C中断)・2(--drive/--drive-id未登録)と`search`の2(画像読み込み失敗)を追記した。
+- **Rev.21**: 「英語版Windows環境でもそのまま使えるようにしてほしい」という要望を受け、表示言語切り替え機構(`imgdb/i18n.py`)を新設し、`--lang {en,ja}`(既定`en`)をグローバルオプションに追加した(10.1章)。GUIラッパー(`imgdb_gui/app.py`・Rev.17)にも同じオプションを追加し、同じ`imgdb.i18n`モジュールを共有する。

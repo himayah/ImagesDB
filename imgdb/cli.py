@@ -10,6 +10,7 @@ from pathlib import Path
 from imgdb.config import AppConfig, ConfigError, GpuNotAvailableError, load_config, resolve_config_path
 from imgdb.db.metadata import MetadataDB
 from imgdb.db.thumbnails import ThumbnailDB
+from imgdb.i18n import set_lang, t
 from imgdb.ops.lock import AlreadyRunningError, acquire_exclusive_lock
 
 
@@ -30,6 +31,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--verbose", action="store_true")
     p.add_argument("--quiet", action="store_true")
     p.add_argument("--version", action="store_true")
+    p.add_argument("--lang", choices=["en", "ja"], default="en",
+                    help="Message language (default: en)")
     sub = p.add_subparsers(dest="command")
 
     drives = sub.add_parser("drives").add_subparsers(dest="subcommand")
@@ -133,6 +136,7 @@ def main(argv: list[str] | None = None) -> int:
 
     parser = build_parser()
     args = parser.parse_args(argv)
+    set_lang(args.lang)
 
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
                          format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -149,7 +153,7 @@ def main(argv: list[str] | None = None) -> int:
             _print({"packages": packages, "count": len(packages)}, "json")
         else:
             for p in packages:
-                note = "(推定)" if p["license_source"] == "license-field-first-line" else ""
+                note = t("license_estimated_suffix") if p["license_source"] == "license-field-first-line" else ""
                 print(f"{p['name']}\t{p['version']}\t{p['license']}{note}")
         return 0
 
@@ -207,7 +211,7 @@ def dispatch(args, cfg: AppConfig, config_path: Path) -> int:
     if args.command == "config" and args.subcommand == "relocate-ssd":
         return _cmd_relocate(args, cfg, config_path)
 
-    print("使い方: imgdb --help", file=sys.stderr)
+    print(t("usage_hint"), file=sys.stderr)
     return 1
 
 
@@ -221,7 +225,7 @@ def _cmd_drives(args, cfg: AppConfig) -> int:
                 _print({"drives": [r.__dict__ for r in rows]}, "json")
             else:
                 for r in rows:
-                    target = r.subpath or "(ドライブ全体)"
+                    target = r.subpath or t("drives_target_whole")
                     print(f"{r.drive_id}\t{r.label}\t{target}\t{r.volume_guid}\t{r.last_seen_at}")
             return 0
         if args.subcommand == "rename":
@@ -246,7 +250,7 @@ def _cmd_drives_register(args, db: MetadataDB) -> int:
 
     path: Path = args.path
     if not path.is_dir():
-        print(f"フォルダが見つかりません: {path}", file=sys.stderr)
+        print(t("folder_not_found", path=path), file=sys.stderr)
         return 2
 
     guid = get_volume_guid(str(path))
@@ -254,17 +258,17 @@ def _cmd_drives_register(args, db: MetadataDB) -> int:
     if guid is None:
         drive_letter = path.drive
         if not drive_letter:
-            print(f"ドライブが見つかりません: {path}", file=sys.stderr)
+            print(t("drive_not_found", path=path), file=sys.stderr)
             return 2
         guid = get_volume_guid(drive_letter + "\\")
         if guid is None:
-            print(f"ドライブが見つかりません: {path}", file=sys.stderr)
+            print(t("drive_not_found", path=path), file=sys.stderr)
             return 2
         root = Path(drive_letter + "\\").resolve()
         try:
             subpath = path.resolve().relative_to(root).as_posix()
         except ValueError:
-            print(f"フォルダがドライブの配下にありません: {path}", file=sys.stderr)
+            print(t("folder_not_under_drive", path=path), file=sys.stderr)
             return 2
 
     capacity = shutil.disk_usage(path).total
@@ -280,7 +284,7 @@ def _cmd_drives_delete(args, cfg: AppConfig, db: MetadataDB) -> int:
     from imgdb.ops.maintenance import delete_drive
 
     if db.get_drive_by_id(args.drive_id) is None:
-        print(f"ドライブID {args.drive_id} は登録されていません", file=sys.stderr)
+        print(t("drive_id_not_registered", drive_id=args.drive_id), file=sys.stderr)
         return 2
 
     with ThumbnailDB(cfg.thumbnails_db_path) as thumb_db:
@@ -299,7 +303,8 @@ def _cmd_drives_delete(args, cfg: AppConfig, db: MetadataDB) -> int:
     if args.format == "json":
         _print({"file_count": result["file_count"], "executed": args.yes}, "json")
     else:
-        print(f"{result['file_count']}件 {'削除しました' if args.yes else '(dry-run、--yesで実行)'}")
+        key = "delete_result_done" if args.yes else "delete_result_dryrun"
+        print(t(key, n=result["file_count"]))
     return 0
 
 
@@ -351,13 +356,13 @@ def _cmd_search(args, cfg: AppConfig) -> int:
                         # 外側のtryブロック全体を囲むと、"similar"が読み込むインデックス
                         # ファイルが欠損/破損した場合のOSErrorまで誤って「画像を読み込め
                         # ません」と表示してしまう
-                        print(f"画像を読み込めません: {e}", file=sys.stderr)
+                        print(t("image_read_failed", error=e), file=sys.stderr)
                         return 2
                     filters = None
                 elif args.subcommand == "similar":
                     row = db.get_file(args.file_id)
                     if row is None:
-                        print("file_idが見つかりません", file=sys.stderr)
+                        print(t("file_id_not_found"), file=sys.stderr)
                         return 1
                     index, _dim = _load_index(cfg, db)
                     recon = None
@@ -368,7 +373,7 @@ def _cmd_search(args, cfg: AppConfig) -> int:
                     vec = recon
                     filters = None
                 else:
-                    print("不明なsearchサブコマンド", file=sys.stderr)
+                    print(t("unknown_search_subcommand"), file=sys.stderr)
                     return 1
             except GpuNotAvailableError:
                 raise
@@ -399,7 +404,7 @@ def _cmd_export(args, cfg: AppConfig) -> int:
     except QueryNotFoundError as e:
         print(str(e), file=sys.stderr)
         return 1
-    print(f"{count}件を{args.out}へ出力しました")
+    print(t("export_done", count=count, out=args.out))
     return 0
 
 
@@ -424,7 +429,7 @@ def _cmd_maintenance(args, cfg: AppConfig) -> int:
 
         if args.subcommand == "confirm-delete":
             if not args.file_id and not args.all_reviewed:
-                print("--file-id または --all-reviewed のいずれかが必要です", file=sys.stderr)
+                print(t("confirm_delete_need_arg"), file=sys.stderr)
                 return 2
             index, _dim = _load_index(cfg, db)
             if args.yes:
@@ -442,12 +447,13 @@ def _cmd_maintenance(args, cfg: AppConfig) -> int:
                 )
             if not targets:
                 return 1
-            print(f"{len(targets)}件 {'削除しました' if args.yes else '(dry-run、--yesで実行)'}")
+            key = "delete_result_done" if args.yes else "delete_result_dryrun"
+            print(t(key, n=len(targets)))
             return 0
 
         if args.subcommand == "gc-thumbnails":
             n = gc_thumbnails(db, thumb_db)
-            print(f"{n}件の孤立サムネイルを削除しました")
+            print(t("gc_thumbnails_done", n=n))
             return 0
     return 1
 
@@ -457,15 +463,15 @@ def _cmd_backup(args, cfg: AppConfig) -> int:
 
     dest = args.dest or cfg.backup.dest
     if dest is None:
-        print("--dest が未指定で、config.yamlのbackup.destも設定されていません", file=sys.stderr)
+        print(t("backup_dest_missing"), file=sys.stderr)
         return 2
     tier = int(args.tier) if args.tier in ("1", "2") else "all"
     try:
         result = run_backup(cfg, dest, tier)
     except Exception as e:
-        print(f"バックアップに失敗しました: {e}", file=sys.stderr)
+        print(t("backup_failed", error=e), file=sys.stderr)
         return 1
-    print(f"バックアップ完了: {result.dest} ({', '.join(result.files)})")
+    print(t("backup_done", dest=result.dest, files=", ".join(result.files)))
     return 0
 
 
@@ -491,7 +497,7 @@ def _cmd_index(args, cfg: AppConfig) -> int:
             except IndexMigrationError as e:
                 print(str(e), file=sys.stderr)
                 return 1
-            print(f"インデックスを{args.to}へ移行しました")
+            print(t("index_migrate_done", to=args.to))
             return 0
     return 1
 
@@ -526,7 +532,7 @@ def _cmd_relocate(args, cfg: AppConfig, config_path: Path) -> int:
     except RelocationAborted as e:
         print(str(e), file=sys.stderr)
         return 3
-    print(f"SSDの保存先を {args.dest} へ変更しました")
+    print(t("relocate_done", dest=args.dest))
     return 0
 
 

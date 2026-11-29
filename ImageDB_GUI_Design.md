@@ -1,9 +1,11 @@
-# 外付けHDD画像管理・類似検索システム GUIラッパー設計書(Rev.16)
+# 外付けHDD画像管理・類似検索システム GUIラッパー設計書(Rev.17)
+
+[English version](./ImageDB_GUI_Design_EN.md)
 
 imgdb CLIをラップするデスクトップGUIアプリケーションの設計書です。
 
 > [!NOTE]
-> 本書は[基本設計書](./ImageDB_BasicDesign.md)(Rev.4)・[詳細設計書](./ImageDB_DetailedDesign.md)(Rev.20)・[CLI取扱説明書](./ImageDB_CLI_Manual.md)(Rev.13)で確定した仕様を前提にした設計です。imgdb CLI本体(Phase1)・本GUI(imgdb_gui)ともに実装済みで、試運転できる段階にあります。過去の検討経緯・各決定の背景は巻末の「変更履歴」を参照。
+> 本書は[基本設計書](./ImageDB_BasicDesign.md)(Rev.5)・[詳細設計書](./ImageDB_DetailedDesign.md)(Rev.21)・[CLI取扱説明書](./ImageDB_CLI_Manual.md)(Rev.14)で確定した仕様を前提にした設計です。imgdb CLI本体(Phase1)・本GUI(imgdb_gui)ともに実装済みで、試運転できる段階にあります。過去の検討経緯・各決定の背景は巻末の「変更履歴」を参照。
 
 ---
 
@@ -214,6 +216,7 @@ config.yamlの主要項目(9章)をフォームで編集。DBの保存先フォ�
 - 参照系コマンドは`--format json`(詳細設計書10.3章)で起動し、標準出力のJSONをそのまま描画データとして使う。標準出力の表形式テキストをパースすることはしない(壊れやすいため)
 - CLI側は標準出力/標準エラー出力を常にUTF-8で書き込む(詳細設計書10.0.1章)。GUI側でサブプロセスの出力を読み取る箇所(`cli_bridge.py`の`subprocess.run`、`jobs.py`の`subprocess.Popen`)は、いずれも明示的に`encoding="utf-8"`を指定して読み取る(指定しないと読み取り側がOSのANSIコードページでデコードしようとして文字化け・エラーになる)
 - GUIは`--config`オプションで、GUI自身の設定(インストール時に決めた既定のconfig.yamlパス)を明示的に渡す。CLI取扱説明書3.3章の探索順序(`--config` > `IMGDB_CONFIG` > カレントディレクトリ)はGUIでは使わず、常に`--config`で明示する(GUIプロセスのカレントディレクトリに依存させないため)
+- GUIは自身が起動された`--lang`(10章、既定`en`)を、起動するすべてのCLIサブプロセスへ`--lang`として同じ値を明示的に渡す(`cli_bridge.py`・`jobs.py`)。これにより、参照系コマンドの構造化出力がGUIに影響しないのはもちろん、`run_cli_json`がそのまま`detail`としてフロントエンドへ返すCLIの標準エラー出力の文言も、GUI自身の表示言語と一致する
 - 長時間コマンド(scan、backup run、index migrate)は`subprocess.Popen`(Job Object付き、3章の`jobs.py`)で起動する。APIルート自体は後述(7章)の通り同期関数として定義しており、`asyncio`のサブプロセスAPIは使わない
 - GUIがCLIサブプロセスを起動する際は、`sys.executable`ではなく`sys._base_executable`(Python 3.12のvenv特有の中継バイナリ=venvlauncherを介さない実体のpython.exe)を直接起動する(`imgdb_gui/pyexec.py`、詳細設計書9章)。これにより、GUIが`CREATE_NEW_PROCESS_GROUP`で起動した子プロセスへ送る`CTRL_BREAK_EVENT`(中断信号)が、実際にCLI本体(SIGBREAKハンドラの登録先)まで確実に届く
 - scan/index migrate/maintenance confirm-delete/drives delete/config relocate-ssdを多重に起動してしまった場合(3章のJob Object対策をすり抜けてGUIの強制終了後に孤立プロセスが残った場合、またはGUIとは別にターミナルから手動で同じコマンドを実行した場合)、詳細設計書8.7章のOSレベル排他ロックにより2つ目の起動は終了コード6で即座に失敗する。GUIはこれを他の終了コードと同様にそのまま検知し、8章のダイアログで通知する。つまり多重実行を防ぐ正しさの根拠はCLI/OS側にあり、GUIは単にその結果を表示するだけでよい
@@ -298,7 +301,8 @@ sequenceDiagram
 - `imgdb`と同じPython仮想環境に、GUI用の追加パッケージ(fastapi, uvicorn, pywebview)をインストールする
 - `pyproject.toml`では`imgdb-gui`を`[project.scripts]`(`imgdb`と同じ、コンソールサブシステムのexeを生成する)ではなく`[project.gui-scripts]`に登録する。これにより`.venv\Scripts\imgdb-gui.exe`はGUIサブシステムのexeとしてビルドされ、`python.exe`ではなく`pythonw.exe`相当の仕組みで起動するため、どの launch方法(直接実行・ショートカット・後述のバッチファイル)でもコマンドプロンプトの黒いウィンドウを一切出さない
 - `pip install -e .`後、デスクトップにショートカットを作る場合は`.venv\Scripts\imgdb-gui.exe`を指すショートカットを作成する(venvの有効化は不要。エントリポイントのexeが単体で動く)
-- リポジトリのルートに`run_imgdb_gui.bat`を用意している。WebView2のGPUレンダリング回避用の環境変数(3章)を設定したうえで`start`コマンドで`imgdb-gui.exe`を別プロセスとして起動し、待たずに直ちに終了する。`imgdb-gui.exe`自身がコンソールを持たないため、この起動用バッチファイル自身のコンソール窓も1秒未満で閉じ、GUIの起動後に黒いウィンドウが残ることはない
+- `imgdb-gui.exe`は`imgdb`のCLIと同じ`--lang {en,ja}`(既定`en`、CLI取扱説明書4.1章)を受け付ける。起動時に`imgdb.i18n.set_lang()`を一度呼ぶだけで、GUIバックエンド(本体のエラーダイアログ・API応答)・フロントエンド(`imgdb_gui/static/i18n.js`)・GUIが起動するCLIサブプロセスのすべてが同じ言語になる(6章)。英語版Windows環境でもそのまま使えるよう、英語を既定とした
+- リポジトリのルートに`run_imgdb_gui.bat`(`--lang`省略、既定の英語と同じ)・`run_imgdb_gui_en.bat`(`--lang en`を明示)・`run_imgdb_gui_ja.bat`(`--lang ja`)の3つを用意している。いずれもWebView2のGPUレンダリング回避用の環境変数(3章)を設定したうえで`start`コマンドで`imgdb-gui.exe`を別プロセスとして起動し、待たずに直ちに終了する。`imgdb-gui.exe`自身がコンソールを持たないため、これらの起動用バッチファイル自身のコンソール窓も1秒未満で閉じ、GUIの起動後に黒いウィンドウが残ることはない
 - 初回起動時、config.yamlが見つからない場合は設定画面(9章)へ自動的に誘導する
 - Phase1では配布形態(exe化)までは行わず、CLIと同じ開発環境で動かす利用者を対象とする。将来、技術に詳しくない利用者へ配布する必要が出た場合はPyInstaller等でのexe化を検討する(11章)
 
@@ -306,7 +310,7 @@ sequenceDiagram
 
 - 複数PC/複数ユーザーからの同時アクセス(現状はシングルユーザー・ローカルのみを前提)
 - モバイル対応、クラウド連携
-- 多言語対応(日本語UIのみを前提)
+- 英語・日本語以外の言語への対応(10章の`--lang {en,ja}`で英語・日本語は切替可能。UI上での実行中の切替(再起動不要)は対象外、起動時オプションのみ)
 - 初回セットアップウィザード(ドライブ登録・config作成を1画面で案内する)は有用だが、Phase1では手動設定(CLI取扱説明書3章と同じ手順をGUIの設定画面で行う)で済ませ、将来の改善項目とする
 - exe化・インストーラ配布
 
@@ -330,3 +334,4 @@ sequenceDiagram
 - **Rev.14**: 「フルサイズを開くだけでなく、元のファイルをダウンロードするボタンも欲しい」という要望を受け、検索結果の詳細パネル(5.4章)に「ダウンロード」ボタンを追加した。`GET /api/files/{file_id}/download`を新設し、「フルサイズを開く」(`POST /api/files/{file_id}/open`)とドライブ接続確認・パス解決ロジックを共有する(`_resolve_original_file()`)。
 - **Rev.15**: 「テキスト検索の画面に、検索キーワードは英語を原則とする、という注記を追加してほしい」という要望を受け、テキストタブ(5.4章)に常時表示の注記を追加した。この制約自体は既にGUIマニュアル・CLI取扱説明書に記載済みだったが、画面側には出ていなかった。
 - **Rev.16**: 実装との再照合により、本文が実際より先取りして書かれていた箇所を実装に合わせて修正した: ダッシュボード(5.1章)に最終スキャン日時・実行履歴の表示機能は無いことを明記、設定画面(9章)のフォーム項目は現時点でDBの保存先フォルダのみであり他5項目はGUIから編集できないことを明記、設定の保存は検証も兼ねた単一ボタンであり無効時にフィールド単位の赤枠表示は行わないことを8章・9章に反映、バックアップ画面(5.6章)に最終実行日時の常時表示機能は無いことを明記、index migrateは`POST /api/index/migrate`が実装済みでも呼び出す画面・ボタンが無いことを2章のスコープ表に反映、Job Object割り当て(3章「実装上の注意」)は`CREATE_SUSPENDED`+`ResumeThread`を実装しておらず`imgdb_gui/jobs.py`の現状(`Popen`直後に`AssignProcessToJobObject`、ごく短い時間差が残る)に合わせて記述を修正した。
+- **Rev.17**: 「英語版Windows環境でもそのまま使えるようにしてほしい」という要望を受け、CLI・GUI共通の表示言語切り替え機構(`imgdb/i18n.py`)を追加した。`imgdb-gui.exe`は`imgdb`と同じ`--lang {en,ja}`(既定`en`)を受け付け(10章)、起動時に一度`imgdb.i18n.set_lang()`を呼ぶだけでGUIバックエンド(エラーダイアログ・API応答)・起動するCLIサブプロセス(6章、`--lang`をそのまま引き継ぐ)・フロントエンド(新設`imgdb_gui/static/i18n.js`、`/api/bootstrap`のlangフィールド経由)のすべてが同じ言語になる。起動用バッチファイルを`run_imgdb_gui_en.bat`・`run_imgdb_gui_ja.bat`の2種類に増やし(既存の`run_imgdb_gui.bat`は既定の英語のまま維持)、11章にあった「多言語対応は非対応」の記述を実装済みの内容に更新した。
