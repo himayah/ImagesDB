@@ -1,21 +1,8 @@
-# 外付けHDD画像管理・類似検索システム 基本設計書(Rev.2)
+# 外付けHDD画像管理・類似検索システム 基本設計書(Rev.3)
 
-サムネイルキャッシュ + 特徴量DBによる類似画像検索システム
-PMレビュー指摘事項を解消し、実機検証(ウォーキングスケルトン)の結果を反映
+サムネイルキャッシュ + 特徴量DBによる類似画像検索システムの基本設計書。実機検証(ウォーキングスケルトン)の結果に基づく。過去の検討経緯・各決定の背景は巻末の「変更履歴」を参照。
 
 ---
-
-## Context(本書の位置づけ)
-
-外付けHDDに保存された大量の画像ファイルについて、(1) HDD切断後もサムネイル一覧から画像を探せること、(2) 画像の特徴量をDB化し見た目・内容が似ている画像を検索できること、の2点を実現する仕組みを検討してきた。Rev.1(初版の基本設計書)に対し、ベテランPM視点での第三者レビューを実施した結果、以下の指摘を受けた。
-
-- (a) ベクトル検索方式のメモリ見積もりと移行方針の内部矛盾
-- (b) SSD故障時のバックアップ方針の欠落
-- (c) ライブラリ構成の実機結合動作が未検証
-- (d) 実装工数・段階的デリバリー計画の欠落
-- (e) 検索品質の受け入れ基準の欠落
-
-本書(Rev.2)では、これらの指摘全てに対して**実機での検証・実測**(torch/torchvision/open_clip/faiss-cpu等を実際にインストールし、1画像をEnd-to-Endで処理するウォーキングスケルトンを実行)を行い、数値的根拠を持って解消した。検証内容は18章に記録している。
 
 ## 1. 要件
 
@@ -32,8 +19,8 @@ PMレビュー指摘事項を解消し、実機検証(ウォーキングスケ�
 | GPU | NVIDIA RTX4080、VRAM 16,376MiB、CUDA認識済み(torch経由でCUDA12.1系動作確認) |
 | RAM | 32GB(8GB×4) |
 | Python | 3.12.0 / pip 26.2.1 |
-| 導入済み(Rev.2時点) | torch 2.5.1+cu121、torchvision 0.20.1+cu121、open_clip_torch、faiss-cpu 1.16.0、imagehash、blake3、numpy、pillow |
-| ディスク | C:ドライブ空き約85GB(パッケージ導入後時点)。外付けHDD/SSDはいずれもUSB3.0接続。本書作成時点で外付けドライブは未接続 |
+| 導入済み | torch 2.5.1+cu121、torchvision 0.20.1+cu121、open_clip_torch、faiss-cpu 1.16.0、imagehash、blake3、numpy、pillow |
+| ディスク | C:ドライブ空き約85GB(パッケージ導入後時点)。外付けHDD/SSDはいずれもUSB3.0接続 |
 
 **設計上の制約**: DB・ベクトルインデックス・モデルキャッシュは全て外付けSSD側に置く。HuggingFace Hub / torchのモデルキャッシュ先(デフォルトC:ドライブ)は環境変数(`HF_HOME`, `TORCH_HOME`)でSSD側に変更する。
 
@@ -45,8 +32,8 @@ PMレビュー指摘事項を解消し、実機検証(ウォーキングスケ�
 |---|---|---|
 | 画像デコード | Pillow(CPU) | torchvisionのGPU nvJPEGデコードはv0.29で非推奨化・Windows動作未確証のため不採用。ボトルネックはHDD I/Oであり影響は小さい |
 | 近似重複検出 | imagehash(pHash/dHash) | 純Python実装、問題なし。10,000,000件規模でのHamming距離総当たり検索も実機で約34msと確認済み(18章) |
-| ファイル同一性ハッシュ | **BLAKE3(確定)** | 実機でWindows導入・ハッシュ計算まで動作確認済み。SHA-256との比較検討は不要と判断し、content_hashアルゴリズムとして確定 |
-| 特徴量抽出 | open_clip_torch(ViT-B-32, laion2b_s34b_b79k) | 実機でGPU推論まで動作確認済み(steady-state 2,300〜2,480枚/秒、18章)。torch/torchvisionのCUDA版が別途必要 |
+| ファイル同一性ハッシュ | **BLAKE3(確定)** | 実機でWindows導入・ハッシュ計算まで動作確認済み。content_hashアルゴリズムとして確定 |
+| 特徴量抽出 | open_clip_torch(ViT-B-32, laion2b_s34b_b79k) | 実機でGPU推論まで動作確認済み(steady-state 2,300〜2,480枚/秒、18章)。torch/torchvisionのCUDA版が別途必要。このモデルのテキストトークナイザは英語中心のBPEであり、日本語等の非対応言語のテキスト検索は意味を持たないバイト断片に分割されるため精度が大きく落ちる(既知の制約、詳細設計書8.1章) |
 | ベクトル検索(ANN) | **faiss-cpu(確定)** | faiss-gpuはWindows非対応のため不採用。HNSWメモリ・速度を実機で実測済み(13章・18章)。GPUはCLIP推論専用に使う |
 | ANN代替候補 | usearch | Windows wheel有、軽量な代替として保留。既定はfaiss-cpu |
 | メタデータ/サムネイルDB | 標準sqlite3(BLOB列) | 標準ライブラリで追加導入不要 |
@@ -55,7 +42,7 @@ PMレビュー指摘事項を解消し、実機検証(ウォーキングスケ�
 
 ## 4. システム構成(パイプライン)
 
-ボトルネックはHDD I/O(実効60〜120MB/s)である。GPU推論(CLIP ViT-B/32)は実機実測でsteady-state 2,300〜2,480枚/秒(18章)に達し、当初の見積もり(600〜1,200枚/秒)を上回ることを確認した。I/Oと並行させれば全体時間にほぼ影響しないという結論はさらに強化された。シングルパス(1ファイル1回読込で全処理完了)を維持するため、producer-consumer型の多段パイプラインを採用する。
+ボトルネックはHDD I/O(実効60〜120MB/s)である。GPU推論(CLIP ViT-B/32)は実機実測でsteady-state 2,300〜2,480枚/秒(18章)に達し、I/Oと並行させれば全体時間にほぼ影響しない。シングルパス(1ファイル1回読込で全処理完了)を維持するため、producer-consumer型の多段パイプラインを採用する。
 
 ```mermaid
 flowchart LR
@@ -96,15 +83,17 @@ imgdb/
 │   └─ wal.py             # vectors.wal 追記/再生/truncate(全バックエンド共通)
 ├─ search/
 │   └─ query.py / vector_search.py / meta_search.py / phash_search.py
-├─ ops/                # [追加] ドライブ識別・保守・バックアップ(詳細設計書8.7章)
+├─ ops/                # ドライブ識別・保守・バックアップ(詳細設計書8.7章)
 │   ├─ volume.py       # ctypesによるvolume_guid解決(追加パッケージ・管理者権限不要、実機検証済み)
-│   ├─ maintenance.py  # review_missing / confirm_delete(対話プロンプト無し、dry-run既定)
-│   └─ backup.py       # run_backup(SQLite VACUUM INTOによるオンラインバックアップ)
+│   ├─ maintenance.py  # review_missing / confirm_delete / delete_drive(対話プロンプト無し、dry-run既定)
+│   ├─ backup.py       # run_backup(SQLite VACUUM INTOによるオンラインバックアップ)
+│   ├─ lock.py         # OSレベルの排他ロックによる多重起動防止(詳細設計書8.7章)
+│   └─ relocate.py     # ssd_root移行(詳細設計書8.7章)
 └─ ui/
     └─ html_export.py  # 検索結果サムネ一覧をHTML出力
 ```
 
-> 16章の段階的デリバリー計画により、ベクトルインデックスは最初からHNSWではなくFlat→HNSW→IVF-PQの3段階構成とした(詳細は13章)。`ops/`パッケージは「外部ツールを含めて一貫してCLIとして動作するか」の点検により追加した(詳細設計書8.7章)。
+> 16章の段階的デリバリー計画により、ベクトルインデックスは最初からHNSWではなくFlat→HNSW→IVF-PQの3段階構成とした(詳細は13章)。
 
 ## 6. DBスキーマ
 
@@ -159,14 +148,14 @@ erDiagram
 CREATE TABLE drives (
     drive_id        INTEGER PRIMARY KEY AUTOINCREMENT,
     volume_guid     TEXT NOT NULL,           -- \\?\Volume{GUID}\ (ドライブレター非依存の恒久識別子)
-    subpath         TEXT NOT NULL DEFAULT '', -- ''=ドライブ全体、それ以外はルートからの相対パス(詳細設計書Rev.13)
+    subpath         TEXT NOT NULL DEFAULT '', -- ''=ドライブ全体、それ以外はルートからの相対パス
     volume_serial   TEXT,
     label           TEXT,
     capacity_bytes  INTEGER,
     first_seen_at   TEXT NOT NULL,
     last_seen_at    TEXT,
     notes           TEXT,
-    UNIQUE(volume_guid, subpath)            -- 同一ボリューム上の複数フォルダ登録を許容(詳細設計書Rev.13)
+    UNIQUE(volume_guid, subpath)            -- 同一ボリューム上の複数フォルダ登録を許容
 );
 
 CREATE TABLE files (
@@ -197,12 +186,12 @@ CREATE INDEX idx_files_canonical     ON files(canonical_file_id);
 CREATE INDEX idx_files_mtime         ON files(mtime_utc);
 CREATE INDEX idx_files_exif_taken    ON files(exif_taken_at);
 CREATE INDEX idx_files_status        ON files(status);
--- missing_sinceは大半の行がNULLのため部分インデックス化(詳細設計書3章)
+-- missing_sinceは大半の行がNULLのため部分インデックス化
 CREATE INDEX idx_files_missing_since ON files(missing_since) WHERE missing_since IS NOT NULL;
 CREATE VIRTUAL TABLE files_fts USING fts5(file_name, rel_path,
     content='files', content_rowid='file_id');
 -- files_fts は external-content 方式のため、files側の変更を反映する
--- トリガーが必須(詳細設計書3章)
+-- トリガーが必須
 CREATE TRIGGER files_ai AFTER INSERT ON files BEGIN
     INSERT INTO files_fts(rowid, file_name, rel_path)
     VALUES (new.file_id, new.file_name, new.rel_path);
@@ -225,7 +214,7 @@ CREATE TABLE scan_sessions (
     started_at    TEXT NOT NULL,
     finished_at   TEXT,
     status        TEXT NOT NULL DEFAULT 'running', -- running/completed/aborted/failed
-    files_total   INTEGER,           -- 進捗率計算用の対象ファイル総数(詳細設計書Rev.10)
+    files_total   INTEGER,           -- 進捗率計算用の対象ファイル総数
     files_seen    INTEGER DEFAULT 0,
     files_added   INTEGER DEFAULT 0,
     files_updated INTEGER DEFAULT 0,
@@ -245,8 +234,9 @@ CREATE TABLE vector_index_state (
 );
 
 -- thumbnails.db
--- キーはfile_idではなくcontent_hashとする(詳細設計書3章・6章: file_idは
--- metadata.dbへのINSERT後にしか発行されないため、書込み順序が成立しない問題があった)
+-- キーはfile_idではなくcontent_hashとする: file_idはmetadata.dbへのINSERT後にしか
+-- 発行されないため、file_id発行前にサムネイルを書き込む必要がある書込み順序(6章)
+-- ではfile_idをキーにできない
 CREATE TABLE thumbnails (
     content_hash TEXT PRIMARY KEY,
     format       TEXT NOT NULL DEFAULT 'jpeg',
@@ -309,11 +299,11 @@ flowchart TD
 
 ### 8.3 チェックポイントと再開性
 
-- 一定間隔(例: 5,000件 or 5分)でfaissインデックスをアトミック置換(write→os.replace)で保存し、WALを切り詰める
+- 一定間隔(件数・時間、10章のvector_index.checkpoint)でfaissインデックスをアトミック置換(write→os.replace)で保存し、WALを切り詰める。インデックスが大きくなるほど1回のチェックポイントの書込み量(索引全体の再シリアライズ)も大きくなるため、間隔は固定件数ではなく現在のベクトル数に比例させ、累積の書込みI/O量をインデックス規模に対して線形に抑える(詳細設計書8.1章)
 - 起動時は最新スナップショット読込後、vectors.walの未反映分のみ再生して復旧(HDD再読込・CLIP再推論は不要)
 - キュー内で処理中だった(未コミットの)ファイルは次回差分スキャンで自然に「新規」として再検出され再処理される(ロスはキュー滞留分のみ)
 - 1ファイル単位の例外(破損JPEG等)はスキップしてログ記録、パイプライン全体は継続
-- **[詳細設計書Rev.6で追加]** 上記の再開性はプロセス単体のクラッシュ耐性であり、別プロセスが同時に同じSSD(`ssd_root`)へ書込みを行うケースは別途の保護が必要になる。SQLite側(metadata.db/thumbnails.db)はWALモードの排他制御で保護されるが、faissインデックス・`vectors.wal`は単純なファイルI/Oであり複数プロセスからの同時書込みに対する保護を持たない。`scan`・`index migrate`・`maintenance confirm-delete`はOSレベルの排他ロックで多重起動を防止する(詳細設計書8.7章)。このロックはプロセスが強制終了されてもOSが自動的に解放するため、手動でのロック解除やゴミファイルの後始末は不要
+- 上記の再開性はプロセス単体のクラッシュ耐性であり、別プロセスが同時に同じSSD(`ssd_root`)へ書込みを行うケースは別途の保護が必要になる。SQLite側(metadata.db/thumbnails.db)はWALモードの排他制御で保護されるが、faissインデックス・`vectors.wal`は単純なファイルI/Oであり複数プロセスからの同時書込みに対する保護を持たない。`scan`・`index migrate`・`maintenance confirm-delete`・`drives delete`・`config relocate-ssd`はOSレベルの排他ロックで多重起動を防止する(詳細設計書8.7章)。このロックはプロセスが強制終了されてもOSが自動的に解放するため、手動でのロック解除やゴミファイルの後始末は不要
 
 ## 9. 検索機能の設計
 
@@ -326,22 +316,25 @@ flowchart TD
 ```text
 imgdb drives register --path E:\Photos2020 --label "HDD-01"
 imgdb drives list
+imgdb drives rename --drive-id 1 --label "新しい表示名"
+imgdb drives delete --drive-id 1 --yes
 imgdb scan --drive HDD-01          # 初回=full、以後=incrementalを自動判定
-imgdb search text "海辺で遊ぶ子供" --top-k 30 --after 2018-01-01
+imgdb search text "beach" --top-k 30 --after 2018-01-01   # 既定モデルは英語キーワードを前提
 imgdb search image .\query.jpg --top-k 30
 imgdb search similar --file-id 12345 --top-k 20
 imgdb search dup --phash-threshold 6
-imgdb search text "海辺で遊ぶ子供" --format json      # GUIラッパー等が構造化結果を取得する場合
+imgdb search text "beach" --format json             # GUIラッパー等が構造化結果を取得する場合
 imgdb export --query-id <id> --out .\result.html   # サムネ一覧HTML出力
 imgdb maintenance review-missing                   # 読み取り専用、一覧表示のみ
 imgdb maintenance confirm-delete --all-reviewed --yes  # --yes無しはdry-run
 imgdb backup run --dest F:\ImageDB_Backup --tier 1
 imgdb index status / migrate --to hnsw|ivf_pq
+imgdb config relocate-ssd --dest <path>              # ssd_rootの安全な移行
 imgdb status
 imgdb config validate                               # config.yamlの検証のみ(詳細設計書10.1章)
 ```
 
-**閲覧UI**: CLI単体のMVPでは常駐サーバは置かず、検索結果をサムネイル付き単一HTMLファイルとして出力しブラウザで閲覧する方式とする。`export`自体は非対話的なCLIコマンドだが、生成されたHTMLをブラウザで開く行為は人間が行うものであり、CLI一貫性の対象外とする(詳細設計書10章)。より統合的な閲覧・操作体験が必要な場合は[GUIラッパー](./ImageDB_GUI_Design.md)を参照(FastAPI+pywebviewで同じCLIをラップする設計)。
+**閲覧UI**: CLI単体のMVPでは常駐サーバは置かず、検索結果をサムネイル付き単一HTMLファイルとして出力しブラウザで閲覧する方式とする。`export`自体は非対話的なCLIコマンドだが、生成されたHTMLをブラウザで開く行為は人間が行うものであり、CLI一貫性の対象外とする(詳細設計書10章)。より統合的な閲覧・操作体験が必要な場合は[GUIラッパー](./ImageDB_GUI_Design.md)を参照(FastAPI+pywebviewで同じCLIをラップする設計。実装済み)。
 
 ## 10. 設定管理
 
@@ -352,7 +345,7 @@ paths: { ssd_root: "E:\\ImageDB" }
 model:
   clip: { name: "ViT-B-32", pretrained: "laion2b_s34b_b79k", device: "cuda",  # "cpu"も可(低速)
           batch_size: 128, max_wait_ms: 200, warmup_batches: 3 }
-thumbnail: { long_edge: 256, format: "jpeg", quality: 85 }
+thumbnail: { long_edge: 256, format: "jpeg", quality: 85 }   # formatは"jpeg"固定(GUI側の配信形式と一致させる)
 hashing: { content_hash_algo: "blake3", phash_hash_size: 8 }
 vector_index:
   backend: "faiss"
@@ -360,7 +353,7 @@ vector_index:
   migrate_chunk_size: 100000  # 移行時のピークメモリを抑えるチャンクサイズ(詳細設計書8.5章)
   hnsw: { M: 32, ef_construction: 200, ef_search: 64 }
   ivf_pq: { nlist: 4096, m: 64, nbits: 8 }
-  checkpoint: { every_n_vectors: 5000, every_seconds: 300 }
+  checkpoint: { every_n_vectors: 5000, every_seconds: 300, growth_ratio: 0.02 }  # growth_ratioは8.3章参照
 lifecycle:
   missing_retention_days: 90  # missing->deletedへの保持期間(詳細設計書7章)
 backup:
@@ -372,7 +365,7 @@ pipeline:
   queue_sizes: { raw_bytes: 50, feature: 256, embedding: 1000 }
 ```
 
-ドライブレターは再接続ごとに変わり得るため、正式識別子はvolume_guidとし、起動時に接続中ドライブを走査して一致するものを自動解決する(`resolve_drive_root(volume_guid) -> Path`)。**登録済みドライブ/フォルダの一覧はconfig.yamlではなくmetadata.dbの`drives`テーブル側で管理する**(`imgdb drives register`/`list`/`rename`/`delete`、6章・詳細設計書Rev.13)。config.yamlは実行環境ごとの固定構成値のみを持つ。
+ドライブレターは再接続ごとに変わり得るため、正式識別子はvolume_guidとし、起動時に接続中ドライブを走査して一致するものを自動解決する(`resolve_drive_root(volume_guid, subpath) -> Path`)。**登録済みドライブ/フォルダの一覧はconfig.yamlではなくmetadata.dbの`drives`テーブル側で管理する**(`imgdb drives register`/`list`/`rename`/`delete`、6章・詳細設計書参照)。config.yamlは実行環境ごとの固定構成値のみを持つ。
 
 ## 11. 規模・容量の見積もり
 
@@ -385,11 +378,11 @@ pipeline:
 | 1000万枚規模: サムネイルDB(BLOB) | 約100〜200GB |
 | 1000万枚規模: 元画像データ総量 | 約10TB(複数HDDに分散、平均1MB想定) |
 
-> RAM32GBに対しHNSW想定メモリ24.6GB(1000万枚時)は76%を占め、Pythonプロセス・パイプラインバッファ・CLIPモデル・OSの余地がほぼ無くなる。この実測結果を踏まえ、HNSWの運用上限を1000万枚よりずっと手前の500万枚に設定し、それ以降はIVF-PQへ移行する方針を13章で確定した(Rev.1で「5000万枚で移行」としていた内容は、実測結果と整合しないため本書で訂正した)。
+> RAM32GBに対しHNSW想定メモリ24.6GB(1000万枚時)は76%を占め、Pythonプロセス・パイプラインバッファ・CLIPモデル・OSの余地がほぼ無くなる。この実測結果を踏まえ、HNSWの運用上限を500万枚に設定し、それ以降はIVF-PQへ移行する方針を13章で確定した。
 
 ## 12. DB構築時間の見積もり
 
-ボトルネックはHDD I/O(実効60〜120MB/s)。GPU推論は実機実測でも2,300〜2,480枚/秒とI/Oよりはるかに高速であり(18章)、並行処理のため全体時間にほぼ乗らないという結論は変わらない。
+ボトルネックはHDD I/O(実効60〜120MB/s)。GPU推論は実機実測でも2,300〜2,480枚/秒とI/Oよりはるかに高速であり(18章)、並行処理のため全体時間にほぼ乗らない。
 
 | シナリオ | 所要時間 |
 |---|---|
@@ -401,7 +394,7 @@ pipeline:
 
 **実測結果**: faiss-cpuでHNSW(M=32, dim=512)インデックスを実機で構築し、プロセスのメモリ使用量(RSS)を計測した。1,000,000件を逐次追加した結果、ベクトルあたり約2,460バイト(生ベクトル2,048バイト+グラフ構造オーバーヘッド約412バイト相当)で線形に増加することを確認した。ベクトル追加速度は約13,850件/秒、検索速度は0.10ms/クエリ(100万件規模)であり、いずれもHDD読込速度(60〜120MB/s、画像換算で数十〜百数十枚/秒)を大きく上回るため、ベクトルインデックス自体がパイプラインのボトルネックになることはない。
 
-この実測値を1000万件に外挿すると約24.6GBとなり、RAM32GBの76%を占める。OS・Pythonプロセス・パイプラインバッファ・CLIPモデル・SQLiteキャッシュの余地がほぼ無くなり、Rev.1で示した「5000万枚前後で移行」という方針は、この実測結果と矛盾することが判明した(PMレビューで指摘)。
+この実測値を1000万件に外挿すると約24.6GBとなり、RAM32GBの76%を占める。OS・Pythonプロセス・パイプラインバッファ・CLIPモデル・SQLiteキャッシュの余地がほぼ無くなるため、HNSWは500万件程度までの運用とし、それ以降はIVF-PQへ移行する(下記)。
 
 ### 確定方針(3段階構成)
 
@@ -431,8 +424,8 @@ config.yamlのvector_index.thresholds(flat_max_vectors=1,000,000, hnsw_max_vecto
 バックアップ先(NAS/クラウド/別ドライブのどれにするか)と自動化スクリプトの実装は詳細設計で確定するが、「バックアップを取る」こと自体と上記の優先順位は基本設計で確定事項とする。
 
 > **実行手段(確定)**: `imgdb backup run --dest <path> --tier 1|2|all`としてCLIサブコマンド化した(詳細設計書8.7章・10章)。内部的にはSQLiteの`VACUUM INTO`(排他ロック不要のオンラインバックアップ機構)でmetadata.db/thumbnails.dbを安全にコピーする。対話的な確認は行わないため、Windowsタスクスケジューラから`imgdb backup run --dest F:\ImageDB_Backup --tier 1`を週1回実行するだけで運用できる。
-
-> **[詳細設計書Rev.7で追加]** 上記はSSD故障に備えた「別の場所へのコピー」(バックアップ)だが、これとは別に「`ssd_root`そのものを別のドライブへ恒久的に移す」(引っ越し)需要もある(例: 試運転はPC内蔵ドライブ等で始め、後からSSDを調達した場合)。`imgdb config relocate-ssd --dest <path>`として別コマンド化し、コピー完了・整合性検証後にのみ`config.yaml`を新しい場所へアトミックに切り替える(詳細設計書8.7章)。backup runのような日常運用コマンドではなく、生涯で数回程度しか使わない想定のため、差分コピーや再開可能性は持たせず「中断したら最初からやり直し」という単純な設計にとどめている。
+>
+> 上記はSSD故障に備えた「別の場所へのコピー」(バックアップ)だが、これとは別に「`ssd_root`そのものを別のドライブへ恒久的に移す」(引っ越し)需要もある(例: 試運転はPC内蔵ドライブ等で始め、後からSSDを調達した場合)。`imgdb config relocate-ssd --dest <path>`として別コマンド化し、コピー完了・整合性検証後にのみ`config.yaml`を新しい場所へアトミックに切り替える(詳細設計書8.7章)。backup runのような日常運用コマンドではなく、生涯で数回程度しか使わない想定のため、差分コピーや再開可能性は持たせず「中断したら最初からやり直し」という単純な設計にとどめている。
 
 ## 15. 受け入れ基準(検索品質)
 
@@ -447,7 +440,7 @@ config.yamlのvector_index.thresholds(flat_max_vectors=1,000,000, hnsw_max_vecto
 
 ## 16. 段階的デリバリー計画
 
-Rev.1は1000万枚規模の複雑性(複数ドライブ管理・ANN・WAL復旧等)を最初から全て実装する前提だったが、これは大きな一括実装となりリスクが高い。現状データ(約160万枚・単一ドライブ)でまず価値(CLIP類似検索が実用的か)を検証してから、スケール対応を段階的に積む計画に改めた。
+1000万枚規模の複雑性(複数ドライブ管理・ANN・WAL復旧等)を最初から全て実装するのはリスクが高いため、現状データ(約160万枚・単一ドライブ)でまず価値(CLIP類似検索が実用的か)を検証してから、スケール対応を段階的に積む計画とする。
 
 ```mermaid
 flowchart TD
@@ -457,9 +450,11 @@ flowchart TD
     P4["Phase4: IVF-PQ移行・運用強化<br/>vector_countがhnsw_max_vectorsに接近、<br/>バックアップ自動化"]
 ```
 
+Phase1(imgdbパッケージ・imgdb_gui)は実装済みで試運転可能な段階にある(17章)。Phase2以降は未着手。
+
 ## 17. 実装工数の見積もり(WBS)
 
-AIアシスト(Claude Code)を前提とした粗い見積もり(詳細設計で精緻化する)。単位は人日。
+AIアシスト(Claude Code)を前提とした粗い見積もり。単位は人日。
 
 ```mermaid
 gantt
@@ -498,9 +493,9 @@ gantt
 
 ## 18. 実機検証結果(ウォーキングスケルトン)
 
-本レビュー対応にあたり、torch 2.5.1+cu121 / torchvision 0.20.1+cu121 / open_clip_torch / faiss-cpu 1.16.0 / imagehash / blake3 を実機にインストールし、1枚のテスト画像でdecode→thumbnail→phash→exif→CLIP embedding(GPU)→SQLite書込→faiss追加/検索までをEnd-to-Endで実行し、成功を確認した。
+torch 2.5.1+cu121 / torchvision 0.20.1+cu121 / open_clip_torch / faiss-cpu 1.16.0 / imagehash / blake3 を実機にインストールし、1枚のテスト画像でdecode→thumbnail→phash→exif→CLIP embedding(GPU)→SQLite書込→faiss追加/検索までをEnd-to-Endで実行し、成功を確認した。
 
-### 重要な発見: インストール手順のリスク
+### インストール手順のリスク
 
 open_clip_torch等を素のpip installで追加する過程で、依存解決によりtorch/torchvisionが**無警告でCPU専用ビルドに差し替えられる事象を実機で再現した**(torchvisionがcu121→0.29.2+cpuへ、torchが2.5.1+cu121→2.15.0+cpuへ変化)。これはGPU推論が意図せず無効化されるにもかかわらずエラーも警告も表示されない重大な罠であり、実装手順書に以下を必須項目として明記する。
 
@@ -523,21 +518,19 @@ open_clip_torch等を素のpip installで追加する過程で、依存解決に
 
 > Windows特有の注記: HuggingFace Hubのキャッシュはデフォルトでシンボリックリンクを使うが、開発者モード未有効/管理者権限なしのWindowsではシンボリックリンクが使えず、劣化モード(ファイルをコピー保存)になる。ディスク使用量が想定より増える可能性があるため運用メモとして残す。
 
-## 19. 詳細設計フェーズで検討すべき残課題(優先度トリアージ済み)
+## 19. 残課題
 
-Rev.1で列挙した13項目のうち、ベクトルインデックス移行方針(→13章)、SSD故障時のバックアップ(→14章)、pHash総当たり検索の実速度(→18章で実測、対応不要と判断)、content_hashアルゴリズム(→BLAKE3で確定)の4項目は本書で解消済み。残りを優先度別に整理する。
+**解消済み**(詳細設計フェーズで確定):
 
-**詳細設計の入口で決めるべきもの**
+- 別ドライブ・別パスで同一content_hashを持つ真の重複ファイルの扱い方針 → canonical行モデルとして確定(詳細設計書5章)
+- metadata.dbとthumbnails.db分離時の2ファイル間トランザクション整合性方針 → 書込み順序の固定+起動時整合性チェックとして確定(詳細設計書6章)
+- status='missing'から完全削除への運用ルール(保持期間・手動確認フロー) → 90日保持+明示的な`confirm-delete`実行として確定(詳細設計書7章)
+- フルサイズ画像を開く際、対象HDD未接続時のガイダンスUX → GUIが接続確認を先に行い、未接続時は対象ドライブ名を示す明確なエラーを表示する(`imgdb_gui/server.py`の`/api/files/{file_id}/open`で実装済み)
 
-- 別ドライブ・別パスで同一content_hashを持つ真の重複ファイルの扱い方針(統合表示 or 別レコード維持)
-- metadata.dbとthumbnails.db分離時の2ファイル間トランザクション整合性方針
-- status='missing'から完全削除への運用ルール(保持期間・手動確認フロー)
+**実装中に決めればよいもの(未解消)**
 
-**実装中に決めればよいもの**
-
-- faiss remove_ids+再追加の繰り返しによるHNSWグラフ品質劣化の実測・対策
+- faiss remove_ids+再追加の繰り返しによるHNSWグラフ品質劣化の実測・対策(Phase1はFlatのみ運用のためHNSW導入時に要検証)
 - CLIPモデル変更時(ViT-B/32→ViT-L/14等、15章の受け入れテスト不合格時)の全件re-embedding手順
-- フルサイズ画像を開く際、対象HDD未接続時のガイダンスUX
 
 **後回しでよいもの(バックログ)**
 
@@ -547,6 +540,12 @@ Rev.1で列挙した13項目のうち、ベクトルインデックス移行方�
 
 ## 20. 次のステップ
 
-本基本設計書(Rev.2)の内容を確認後、問題なければ詳細設計(19章の「入口で決めるべきもの」の確定、DDL最終化、Phase1モジュールの実装着手)に進む。
+本基本設計書の内容に基づき、詳細設計([ImageDB_DetailedDesign.md](./ImageDB_DetailedDesign.md))でDDL最終化・モジュールインターフェース定義を行い、Phase1の実装は完了している。残るは実データでの受け入れテスト(15章)。
 
-> **Note**: 「入口で決めるべきもの」3項目は [ImageDB_DetailedDesign.md](./ImageDB_DetailedDesign.md) で確定済み。
+## 変更履歴
+
+本章は各リビジョンで何が・なぜ変わったかの記録であり、最新の仕様は1章以降の本文を参照すること。
+
+- **Rev.1**: 初版。1000万枚規模の複雑性(複数ドライブ管理・ANN・WAL復旧等)を最初から全て実装する前提で書かれ、ベクトル検索のメモリ見積もりは「5000万枚前後で移行」としていた。
+- **Rev.2**: ベテランPM視点での第三者レビューを受け、(a)ベクトル検索方式のメモリ見積もりと移行方針の内部矛盾、(b)SSD故障時のバックアップ方針の欠落、(c)ライブラリ構成の実機結合動作が未検証、(d)実装工数・段階的デリバリー計画の欠落、(e)検索品質の受け入れ基準の欠落、の5点を指摘された。実機でのウォーキングスケルトン検証(18章)を行い、(a)はHNSWメモリ実測(約2,460バイト/件)によりRev.1の「5000万枚で移行」が実測と矛盾することを確認してHNSW上限を500万枚に訂正(13章)、(b)は2段階バックアップ方針を新設(14章)、(c)はtorch/torchvisionが無警告でCPU版に差し替わる罠を発見して対策を明記、(d)はWBS(17章)を追加、(e)は目視評価による受け入れ基準(15章)を追加して、全指摘を解消した。また、1000万枚規模を最初から一括実装する計画をMVPからの段階的デリバリー(16章)に改めた。
+- **Rev.3**: 詳細設計(Rev.17時点)で確定・実装された内容に合わせて本文を更新した。`drives`テーブルのフォルダ単位登録(subpath)・`drives rename`/`delete`、チェックポイント間隔の`growth_ratio`、`ops/lock.py`・`ops/relocate.py`の追加、既定CLIPモデルが日本語テキスト検索に適さない既知の制約、フルサイズ画像を開く際のHDD未接続ガイダンス実装済みであることを反映した。あわせて、本文に残っていた各リビジョンの経緯説明(Context章、DDL・設定例のRev.X注記等)を本章(変更履歴)へ集約し、本文は現行仕様のみの記述に整理した。他ドキュメントとの相互参照の版数も更新した。
