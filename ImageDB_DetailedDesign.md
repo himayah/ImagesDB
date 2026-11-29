@@ -1,6 +1,6 @@
-# 外付けHDD画像管理・類似検索システム 詳細設計書(Rev.7)
+# 外付けHDD画像管理・類似検索システム 詳細設計書(Rev.8)
 
-基本設計書(Rev.2)承認を受けて確定した詳細設計に対し、技術者レビューで指摘された実装阻害要因・リソース浪費要因を解消。Rev.3では「外部ツールを含めて一貫してCLIとして動作するか」という観点での点検結果を反映。Rev.4では、CLI取扱説明書(ImageDB_CLI_Manual.md)の執筆過程で見つかった3つの未決事項を確定。Rev.5では、GUIラッパー設計書(ImageDB_GUI_Design.md)の設計過程で判明した、CLIの構造化出力(JSON)不足とconfig検証コマンドの欠落を解消。Rev.6では、「強制終了からの再開性・外部ツール利用時のゴミの残留」という観点での点検結果を反映し、多重起動防止の欠落を解消。Rev.7では、SSD未調達のまま試運転を開始し後からSSDを調達した場合の「DB保存先(`ssd_root`)の安全な変更手段」が欠落していることが判明し、これを解消した。
+基本設計書(Rev.2)承認を受けて確定した詳細設計に対し、技術者レビューで指摘された実装阻害要因・リソース浪費要因を解消。Rev.3では「外部ツールを含めて一貫してCLIとして動作するか」という観点での点検結果を反映。Rev.4では、CLI取扱説明書(ImageDB_CLI_Manual.md)の執筆過程で見つかった3つの未決事項を確定。Rev.5では、GUIラッパー設計書(ImageDB_GUI_Design.md)の設計過程で判明した、CLIの構造化出力(JSON)不足とconfig検証コマンドの欠落を解消。Rev.6では、「強制終了からの再開性・外部ツール利用時のゴミの残留」という観点での点検結果を反映し、多重起動防止の欠落を解消。Rev.7では、SSD未調達のまま試運転を開始し後からSSDを調達した場合の「DB保存先(`ssd_root`)の安全な変更手段」が欠落していることが判明し、これを解消した。Rev.8では、「長時間処理全般について、中断・再開の安全性と、再開できない場合の警告の有無」を点検し、`backup run`の再実行に関する欠陥を解消した。
 
 ---
 
@@ -41,6 +41,10 @@ Rev.5はこれらに対応した。続いて、「プロセスがどの時点で
 Rev.6はこれに対応した。続いて、「SSDを未調達のまま試運転を開始し、後からSSDを調達した場合にDB保存先(`ssd_root`)を安全に変更できるか」という観点で点検したところ、以下が未対応であることが判明し、Rev.7で解決した。
 
 - **保存先変更(引っ越し)手段の欠落**: GUIの設定画面(GUIラッパー設計書9章)は`paths.ssd_root`の値を書き換えて検証するだけで、既存のDB・インデックスを新しい場所へコピーする処理を持たなかった。単純にパスだけ変更すると、新しい場所にはデータが無い状態から始まってしまう。`imgdb config relocate-ssd --dest <path>`コマンド(`ops/relocate.py`)を新設し、これを解決した(→8.1章・8.7章・9章・10.1章・12章)。コピーが完了し整合性を検証した後にのみ`config.yaml`をアトミックに切り替える(コピー中は移行元に一切書き込まない)設計のため、コピーの途中で強制終了・クラッシュしても移行元データは無傷のまま残る。コピー自体は再開可能にせず「中断したら次回は最初からやり直し」という単純な設計を採用したが、数十〜数百GB規模のコピーが`Ctrl+C`一回の誤操作で無駄にならないよう、1回目の`Ctrl+C`では警告するだけで中断せず、短時間内の2回目でのみ実際に中断する二段階ガードを設けた。既存の多重起動防止ロック(Rev.6)はこのコマンドにもそのまま適用し、移行中に元の`ssd_root`へ`scan`等が書き込むことを防ぐ。
+
+Rev.7はこれに対応した。続いて、「長時間処理全般について、中断・再開の安全性と、再開できない場合の警告の有無」という観点で全コマンドを横断的に再点検した。`scan`は既存設計通り中断しても続きから再開でき問題なし。`index migrate`は中断すると構築中の新インデックスは最初からやり直しになるが、旧インデックスは無傷で使い続けられ、再構築自体も数分程度(実測速度から500万件規模でも約6分)と短く、実害は小さいと判断した。一方、`backup run`には以下のCriticalな欠陥が判明し、Rev.8で解決した。
+
+- **`backup run`の再実行が常に失敗する**: `VACUUM INTO <dest>`はSQLiteの仕様上、出力先ファイルが既に存在すると即座にエラーになる。従来の実装案は`<dest>`へ直接`VACUUM INTO`していたため、**中断の有無にかかわらず、同じ`--dest`への2回目以降の`backup run`は(1回目が正常終了していても)必ず失敗する**という欠陥があった。これは「対話確認が無いため無人実行可能」(基本設計書14章)というタスクスケジューラでの週次自動バックアップの前提そのものを壊すものであり、かつ警告なく静かに失敗し続けるため無人運用では発覚が遅れる恐れがあった。一時ファイル名へ`VACUUM INTO`し、成功後に`os.replace`で正式名へ切り替える方式(8.7章)に変更し、これを解決した。この方式では中断(どの原因でも)の有無を問わず常に再実行が成功する。
 
 **本書は設計書であり、imgdbパッケージの実装コードはまだ書かない。**
 
@@ -547,12 +551,25 @@ def confirm_delete(db: MetadataDB, thumb_db: ThumbnailDB,
 # ops/backup.py
 def run_backup(cfg: AppConfig, dest: Path,
                 tier: Literal[1, 2, "all"] = 1) -> BackupResult:
-    """Tier1: metadata.dbを `VACUUM INTO <dest>` で安全にコピーし、index/の現行
-    スナップショット(*.faiss、os.replaceで常にアトミックに書かれているため
-    コピー時点の状態がそのまま一貫したスナップショットになる)とvectors.walをdestへコピーする。
-    Tier2(tier=2 または "all"): thumbnails.dbも同様に VACUUM INTO でコピーする。
+    """Tier1: metadata.dbを `VACUUM INTO <dest>\\metadata.db.tmp` でコピーし、
+    成功後に`os.replace`で`<dest>\\metadata.db`へアトミックに置き換える。
+    index/の現行スナップショット(*.faiss、os.replaceで常にアトミックに書かれているため
+    コピー時点の状態がそのまま一貫したスナップショットになる)とvectors.walも、
+    同様にdest側の`.tmp`名へコピーしてから`os.replace`でdestへ置き換える。
+    Tier2(tier=2 または "all"): thumbnails.dbも同様の手順(`.tmp`名へVACUUM INTO→
+    os.replace)でコピーする。
     VACUUM INTOはSQLite標準のオンラインバックアップ機構で、排他ロックが不要なため、
-    スキャン実行中でも整合性のあるコピーが取れる(基本設計書14章)。"""
+    スキャン実行中でも整合性のあるコピーが取れる(基本設計書14章)。
+
+    【Rev.8で追加】VACUUM INTOは出力先ファイルが既に存在すると即座にエラーになる
+    仕様のため、直接`<dest>\\metadata.db`等へVACUUM INTOしていた旧実装案では、
+    1回目のbackup runが正常終了した後、**2回目以降のbackup runが同じdestに対して
+    常に失敗する**という欠陥があった(中断の有無に関係なく発生する)。実行開始時に
+    同名の`.tmp`ファイルが残っていれば(前回の中断の痕跡として)無条件に削除してから
+    VACUUM INTOし直すことで、どのような理由(正常終了後の再実行・Ctrl+C・クラッシュ・
+    タスクスケジューラ実行中のスリープ等)でも次回実行は必ず成功するようにした。
+    `os.replace`による置き換えの直前までは、destに残っている前回の正常なバックアップ
+    ファイルは一切変更されないため、今回の実行が失敗しても前回分は失われない。"""
 ```
 
 ```python
@@ -714,7 +731,7 @@ imgdb = "imgdb.cli:main"
 | maintenance review-missing ◆ | --retention-days(既定はlifecycle.missing_retention_days), --format table\|json。**読み取り専用**、何も変更しない | 0 |
 | maintenance confirm-delete | --file-id(複数指定可) または --all-reviewed のいずれか必須、--yes(無指定ならdry-runで対象一覧のみ表示) | 0=成功(dry-run含む), 1=対象なし, 2=引数不正(--file-id/--all-reviewedどちらも未指定), **6=--yes指定時のみ、他の書込み操作が実行中【Rev.6】** |
 | maintenance gc-thumbnails | (孤立サムネイルの削除) | 0 |
-| backup run | --dest(既定はconfig.yamlのbackup.dest), --tier 1\|2\|all(既定1) | 0=成功, 1=コピー失敗, 2=引数不正(--dest未解決) |
+| backup run【Rev.8でtmp+os.replace方式に変更】 | --dest(既定はconfig.yamlのbackup.dest), --tier 1\|2\|all(既定1) | 0=成功, 1=コピー失敗, 2=引数不正(--dest未解決) |
 | index status ◆ / migrate --to | --format table\|json(statusのみ。migrateは操作系のため対象外)。13章のインデックス移行 | 0, 1, **migrateのみ6=他の書込み操作が実行中【Rev.6】** |
 | status ◆ | --format table\|json。**実行中のscan_sessionがあれば進捗も表示する**【Rev.4、10.2章】 | 0 |
 | **config validate【Rev.5で追加】** ◆ | --config(省略時は10.0.1章の探索順序)、--format table\|json | **0=有効, 2=ConfigError(詳細をメッセージ表示)** |
@@ -813,6 +830,7 @@ imgdb = "imgdb.cli:main"
 - ops.volume.get_volume_guid / list_mounted_drives: 実在するドライブレターに対しては`\\?\Volume{GUID}\`形式の文字列を返し、存在しないレターにはNoneを返すこと(**Rev.3追加**。実機検証結果: 非管理者ユーザーでC:ドライブに対して成功)
 - ops.maintenance.confirm_delete: execute=False(既定)の場合、対象を列挙するだけでdb/thumb_db/indexのいずれも変更されないこと(**Rev.3追加、dry-runが既定であることの保証**)
 - ops.backup.run_backup: Tier1実行後、dest側のmetadata.dbが元のmetadata.dbと同一内容であること(VACUUM INTO結果の検証)。スキャン実行中(ファイルロック中)でもバックアップが失敗しないこと(**Rev.3追加**)
+- ops.backup.run_backup: 同じdestに対して正常終了後に**2回目のbackup runを実行しても成功すること**(1回目の出力を上書きできること)。destに`.tmp`ファイルを事前に作っておいた(前回の中断を模した)状態で実行しても、それを消してから成功すること(**Rev.8追加、VACUUM INTOの「出力先が存在するとエラー」仕様への対策確認**)
 - config.resolve_config_path: `--config`指定時はそれを最優先、未指定時は`IMGDB_CONFIG`、さらに未指定時はカレントディレクトリの`.\config.yaml`の順で解決されること。いずれも無ければConfigErrorになること(**Rev.4追加**)
 - config.load_clip_model: device="cuda"でtorch.cuda.is_available()をFalseにモックした場合にGpuNotAvailableErrorが発生すること。device="cpu"の場合は同条件でも例外にならず警告ログのみで続行すること(**Rev.4追加**)
 - 進捗表示のレート制限: 200件未満の更新間隔、または2秒未満の時間間隔では進捗行が出力されないこと(過剰な出力の防止。**Rev.4追加**)
@@ -832,6 +850,8 @@ imgdb = "imgdb.cli:main"
 - metadata.db/thumbnails.dbの一方を欠損させた状態でのmaintenance check-consistency動作確認
 - **`imgdb maintenance review-missing`→`confirm-delete`(--yesなし)→`confirm-delete --yes`の順に実行し、dry-run時に何も変わらないこと、--yes実行後にのみdeletedへ遷移することを確認(Rev.3追加)**
 - **`imgdb backup run --tier all`実行後、別プロセスで同時にscanを実行してもエラーにならないこと(VACUUM INTOの非排他性の確認、Rev.3追加)**
+- **合成データで`imgdb backup run --dest <path> --tier all`を2回連続で実行し、2回とも終了コード0で成功すること(Rev.8追加、再実行時に「出力先が既に存在する」で失敗しないことの確認)**
+- **`imgdb backup run`実行中のプロセスを`taskkill /F`で終了させ、同じ`--dest`で再実行すると、残っていた`.tmp`ファイルが自動的に消去されたうえで最初からやり直され正常完了すること。直前に存在した前回分の正常なバックアップファイルは、置き換えが完了するまで変更されないこと(Rev.8追加)**
 - **GPU無し(またはCUDA無効)の環境で`device: "cuda"`のままscan/search text/image/similarを実行し、終了コード5でGpuNotAvailableErrorのメッセージが表示されること。同環境で`device: "cpu"`に変更すると(低速ながら)正常終了すること(Rev.4追加)**
 - **scan実行中に別プロセスから`imgdb status`を実行し、scan_sessionsの進捗(files_seen等)が読み取れること(機械向け進捗ポーリングの確認、Rev.4追加)**
 - **`imgdb scan`実行中に別プロセスで同じドライブ(または別ドライブ)に対し`imgdb scan`/`imgdb index migrate`/`imgdb maintenance confirm-delete --yes`を実行すると、即座に終了コード6で終了し、1つ目のscanのfaissインデックス・vectors.walに一切影響しないこと(Rev.6追加、多重起動防止の確認)**
@@ -874,4 +894,4 @@ flowchart LR
 
 ## 14. 次のステップ
 
-本詳細設計書(Rev.7)の内容を確認後、問題なければPhase1の実装(上記①から順に着手)を開始する。
+本詳細設計書(Rev.8)の内容を確認後、問題なければPhase1の実装(上記①から順に着手)を開始する。

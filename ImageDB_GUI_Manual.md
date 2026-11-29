@@ -5,7 +5,7 @@
 > [!IMPORTANT]
 > **本書に掲載する画面画像はすべて「設計モックアップ」であり、実際に動作するアプリケーションのスクリーンショットではありません。** 本リポジトリは現時点では設計段階で、imgdb CLI・imgdb-guiともに実装コードはまだ存在しません。[GUIラッパー設計書](./ImageDB_GUI_Design.md)(Rev.3)で確定した画面構成に基づき、HTML/CSSでモックアップを作成し、それをキャプチャして掲載しています(ただしSSD移行ウィザード(4.7.1章、Rev.3で追加)はモックアップ未作成)。実装後は、本物のアプリケーションのスクリーンショットに差し替えてください。各画像の左上に「設計モックアップ」のラベルを付けています。
 >
-> 本書は[基本設計書](./ImageDB_BasicDesign.md)(Rev.2)・[詳細設計書](./ImageDB_DetailedDesign.md)(Rev.7)・[CLI取扱説明書](./ImageDB_CLI_Manual.md)(Rev.5)・[GUIラッパー設計書](./ImageDB_GUI_Design.md)(Rev.3)で確定した仕様に基づく**Phase1実装完了後を想定した**マニュアルです。
+> 本書は[基本設計書](./ImageDB_BasicDesign.md)(Rev.2)・[詳細設計書](./ImageDB_DetailedDesign.md)(Rev.8)・[CLI取扱説明書](./ImageDB_CLI_Manual.md)(Rev.6)・[GUIラッパー設計書](./ImageDB_GUI_Design.md)(Rev.3)で確定した仕様に基づく**Phase1実装完了後を想定した**マニュアルです。
 >
 > **本書での追加点**: SSDを未調達のまま試運転を始め、後からSSDを調達した場合の保存先変更(引っ越し)手順を4.7.1章に追加しました(GUIラッパー設計書Rev.3・9.2章)。
 

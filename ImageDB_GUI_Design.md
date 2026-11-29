@@ -3,7 +3,7 @@
 imgdb CLIをラップするデスクトップGUIアプリケーションの設計書です。
 
 > [!NOTE]
-> 本書は[基本設計書](./ImageDB_BasicDesign.md)(Rev.2)・[詳細設計書](./ImageDB_DetailedDesign.md)(Rev.7)・[CLI取扱説明書](./ImageDB_CLI_Manual.md)(Rev.5)で確定した仕様を前提にした設計です。本リポジトリは現時点では設計段階で、imgdb CLI本体・本GUIともに実装コードはまだありません。
+> 本書は[基本設計書](./ImageDB_BasicDesign.md)(Rev.2)・[詳細設計書](./ImageDB_DetailedDesign.md)(Rev.8)・[CLI取扱説明書](./ImageDB_CLI_Manual.md)(Rev.6)で確定した仕様を前提にした設計です。本リポジトリは現時点では設計段階で、imgdb CLI本体・本GUIともに実装コードはまだありません。
 >
 > 本書の初版執筆時、GUI対応のためにCLI側に小さな拡張(12章)が必要であることが判明し、**詳細設計書Rev.5で解決済み**です(`--format json`の対象拡大、`imgdb config validate`コマンドの追加)。12章は対応状況を示す記録として残しています。
 >
