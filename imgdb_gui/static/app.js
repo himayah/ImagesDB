@@ -380,7 +380,7 @@ views.search = async (el) => {
     <div class="card" id="search-form"></div>
     <div style="display:flex; gap:16px; align-items:flex-start;">
       <div class="grid" id="search-results" style="flex:1"></div>
-      <div class="card" id="search-detail" style="width:320px; display:none; flex-shrink:0;"></div>
+      <div class="card" id="search-detail" style="width:320px; display:none; flex-shrink:0; position:sticky; top:0; max-height:calc(100vh - 48px); overflow-y:auto;"></div>
     </div>`;
 
   let type = "text";
