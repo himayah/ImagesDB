@@ -407,7 +407,8 @@ views.search = async (el) => {
 
   function renderForm() {
     if (type === "text") {
-      formEl.innerHTML = `<input id="q" placeholder="検索したい内容(例: 海辺で遊ぶ子供)" style="width:60%"><button class="btn" id="go">検索</button>`;
+      formEl.innerHTML = `<input id="q" placeholder="検索したい内容(例: children playing on the beach)" style="width:60%"><button class="btn" id="go">検索</button>
+        <p class="muted">検索キーワードは英語を原則とします(日本語では期待通りの結果が得られないことがあります)。</p>`;
     } else if (type === "image") {
       formEl.innerHTML = `<input id="q" placeholder="画像ファイルのパス"><button class="btn" id="go">検索</button>`;
     } else if (type === "similar") {
@@ -453,7 +454,10 @@ views.search = async (el) => {
           <tr><td>カメラ</td><td>${escapeHtml(d.exif_camera || "-")}</td></tr>
           <tr><td>サイズ</td><td>${fmtBytes(d.size_bytes)}${d.width && d.height ? ` (${d.width}x${d.height})` : ""}</td></tr>
         </table>
-        <div style="margin-top:12px"><button class="btn" id="open-full">フルサイズを開く</button></div>
+        <div style="margin-top:12px; display:flex; gap:8px;">
+          <button class="btn" id="open-full">フルサイズを開く</button>
+          <button class="btn secondary" id="download-full">ダウンロード</button>
+        </div>
         <div id="open-full-result" class="muted"></div>
         ${dupHtml}`;
       document.getElementById("open-full").onclick = async () => {
@@ -462,6 +466,27 @@ views.search = async (el) => {
         } catch (e) {
           document.getElementById("open-full-result").textContent =
             "開けませんでした: " + (e.detail || e);
+        }
+      };
+      document.getElementById("download-full").onclick = async () => {
+        try {
+          const r = await fetch(`/api/files/${fileId}/download`);
+          if (!r.ok) {
+            const body = await r.json().catch(() => ({}));
+            throw new Error(body.detail || r.statusText);
+          }
+          const blob = await r.blob();
+          const blobUrl = URL.createObjectURL(blob);
+          const a = document.createElement("a");
+          a.href = blobUrl;
+          a.download = d.rel_path.split(/[\\/]/).pop();
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+          URL.revokeObjectURL(blobUrl);
+        } catch (e) {
+          document.getElementById("open-full-result").textContent =
+            "ダウンロードできませんでした: " + (e.message || e.detail || e);
         }
       };
     } catch (e) {

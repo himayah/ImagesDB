@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Literal
 
 from fastapi import FastAPI, HTTPException
-from fastapi.responses import Response
+from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel
 
 from imgdb.db.metadata import MetadataDB
@@ -298,12 +298,11 @@ def file_detail(file_id: int):
         }
 
 
-@app.post("/api/files/{file_id}/open")
-def open_file(file_id: int):
-    """「フルサイズを開く」(GUIマニュアル4.4章)。該当ドライブ/フォルダが接続されて
-    いる場合のみ、OS既定の画像ビューアで元ファイルを開く。元ファイルの変更・移動・
-    削除は一切行わない(読み取りのみ)。"""
-    cfg = _require_cfg()
+def _resolve_original_file(cfg, file_id: int) -> tuple[Path, str]:
+    """file_idから元ファイルの実パスを解決する(「フルサイズを開く」「ダウンロード」の
+    両方で共通)。該当ドライブ/フォルダが接続されていない場合・ファイルが実際には
+    見つからない場合は、理由が分かるHTTPExceptionを発生させる。戻り値はファイルの
+    実パスとファイル名(保存時のダウンロード名に使う)。"""
     with MetadataDB(cfg.metadata_db_path) as db:
         row = db.get_file(file_id)
         if row is None:
@@ -316,6 +315,16 @@ def open_file(file_id: int):
     full_path = root / row.rel_path
     if not full_path.exists():
         raise HTTPException(status_code=404, detail=f"ファイルが見つかりません: {full_path}")
+    return full_path, row.file_name
+
+
+@app.post("/api/files/{file_id}/open")
+def open_file(file_id: int):
+    """「フルサイズを開く」(GUIマニュアル4.4章)。該当ドライブ/フォルダが接続されて
+    いる場合のみ、OS既定の画像ビューアで元ファイルを開く。元ファイルの変更・移動・
+    削除は一切行わない(読み取りのみ)。"""
+    cfg = _require_cfg()
+    full_path, _name = _resolve_original_file(cfg, file_id)
     try:
         os.startfile(str(full_path))  # noqa: S606 (Windows専用。既定の画像ビューアで開くだけ)
     except OSError as e:
@@ -323,6 +332,17 @@ def open_file(file_id: int):
         # なく、理由が分かるメッセージを返す
         raise HTTPException(status_code=500, detail=f"開けませんでした: {e}")
     return {"ok": True}
+
+
+@app.get("/api/files/{file_id}/download")
+def download_file(file_id: int):
+    """「ダウンロード」(GUIマニュアル4.4章)。「フルサイズを開く」と同じ経路で
+    元ファイルを解決し、ブラウザ(WebView2)のダウンロード機構でそのまま保存できる
+    ようContent-Dispositionを付けて返す。読み取りのみで、元ファイルの変更・移動・
+    削除は一切行わない。"""
+    cfg = _require_cfg()
+    full_path, name = _resolve_original_file(cfg, file_id)
+    return FileResponse(full_path, filename=name, media_type="application/octet-stream")
 
 
 # --- メンテナンス ---
