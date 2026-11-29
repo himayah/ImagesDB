@@ -87,7 +87,20 @@ class JobManager:
         self._jobs: dict[str, Job] = {}
         self._lock = threading.Lock()
 
+    def _cleanup_finished(self) -> None:
+        """既に終了したジョブのWindows Job Objectハンドルを解放し、エントリを捨てる。
+        これを呼ばないと、GUIを1回起動している間に何度scan/backup/migrate等を実行しても
+        ハンドルとJobエントリが無制限に積み重なる(コードレビューで発覚)。次にstart()が
+        呼ばれるタイミングでまとめて行えば十分で、ポーリング中のジョブに影響しない
+        (フロントエンドはjob.running=falseを一度確認した時点でポーリングを止めるため)。"""
+        with self._lock:
+            finished_ids = [jid for jid, j in self._jobs.items() if j.process.poll() is not None]
+            for jid in finished_ids:
+                job = self._jobs.pop(jid)
+                ctypes.windll.kernel32.CloseHandle(job.job_handle)
+
     def start(self, imgdb_args: list[str], config_path: Path) -> str:
+        self._cleanup_finished()
         command = [python_executable(), "-m", "imgdb.cli", "--config", str(config_path), *imgdb_args]
         job_id = uuid.uuid4().hex[:12]
         proc = subprocess.Popen(
