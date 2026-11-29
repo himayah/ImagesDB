@@ -80,8 +80,14 @@ function fmtBytes(n) {
 
 const views = {};
 let currentView = "dashboard";
+// 画面を切り替えると前の画面のポーリング(setInterval)は用済みになる。止め忘れると、
+// 切り替え後も古いタイマーがバックグラウンドで動き続け、たまたま同じidの要素が新しい
+// 画面にもあると、そこへ古いジョブの進捗を書き込んでしまう(表示と実際のボタン状態が
+// 食い違う原因になる)ため、画面を切り替えるたびに必ず止める。
+let activePoller = null;
 
 async function render(view) {
+  if (activePoller) { clearInterval(activePoller); activePoller = null; }
   currentView = view;
   document.querySelectorAll(".nav-item").forEach((b) => b.classList.toggle("active", b.dataset.view === view));
   const content = document.getElementById("content");
@@ -217,7 +223,14 @@ views.scan = async (el) => {
     </div>`;
 
   let currentJobId = null;
-  let poller = null;
+
+  function startPolling() {
+    document.getElementById("scan-start").disabled = true;
+    document.getElementById("scan-cancel").style.display = "";
+    document.getElementById("scan-progress-wrap").style.display = "";
+    activePoller = setInterval(pollScan, 1500);
+    pollScan();
+  }
 
   document.getElementById("scan-start").onclick = async () => {
     const drive_label = document.getElementById("scan-drive").value;
@@ -226,10 +239,7 @@ views.scan = async (el) => {
     try {
       const { job_id } = await api.post("/api/scan", { drive_label, full });
       currentJobId = job_id;
-      document.getElementById("scan-start").disabled = true;
-      document.getElementById("scan-cancel").style.display = "";
-      document.getElementById("scan-progress-wrap").style.display = "";
-      poller = setInterval(pollScan, 1500);
+      startPolling();
     } catch (e) {
       toast("スキャン開始に失敗しました: " + (e.detail || e), "error");
     }
@@ -246,17 +256,33 @@ views.scan = async (el) => {
     const data = await api.get(`/api/scan/${currentJobId}/progress`);
     const sess = data.session;
     if (sess) {
-      document.getElementById("scan-detail").textContent =
-        `${sess.files_seen} 件処理 (追加 ${sess.files_added} / スキップ ${sess.files_skipped})`;
+      if (sess.files_total) {
+        const pct = Math.min(100, (100 * sess.files_seen) / sess.files_total);
+        document.getElementById("scan-progress-fill").style.width = pct.toFixed(1) + "%";
+        document.getElementById("scan-detail").textContent =
+          `${sess.files_seen} / ${sess.files_total} 件処理 (${pct.toFixed(1)}%、追加 ${sess.files_added} / スキップ ${sess.files_skipped})`;
+      } else {
+        document.getElementById("scan-detail").textContent = "対象ファイル数を計測しています...";
+      }
     }
     if (!data.job.running) {
-      clearInterval(poller);
+      clearInterval(activePoller);
       document.getElementById("scan-start").disabled = false;
       document.getElementById("scan-cancel").style.display = "none";
+      document.getElementById("scan-progress-fill").style.width = "0%";
       const info = describeExitCode(data.job.returncode);
       toast(info.msg, info.kind);
       currentJobId = null;
     }
+  }
+
+  // 他の画面を見ている間にスキャンが終わっていなければ、ボタン等の状態を復元する
+  // (ジョブそのものはサーバ側のサブプロセスとして動き続けているが、進行中かどうかを
+  // 示すJS変数は画面を再描画するたびにリセットされてしまうため)。
+  const cur = await api.get("/api/scan/current").catch(() => ({ job_id: null }));
+  if (cur.job_id) {
+    currentJobId = cur.job_id;
+    startPolling();
   }
 };
 
@@ -405,10 +431,10 @@ views.backup = async (el) => {
     try {
       const { job_id } = await api.post("/api/backup/run", { dest, tier });
       document.getElementById("backup-detail").textContent = "実行中...";
-      const poll = setInterval(async () => {
+      activePoller = setInterval(async () => {
         const s = await api.get(`/api/jobs/${job_id}/status`);
         if (!s.running) {
-          clearInterval(poll);
+          clearInterval(activePoller);
           const info = describeExitCode(s.returncode);
           document.getElementById("backup-detail").textContent = "";
           toast(info.msg, info.kind);
@@ -506,7 +532,7 @@ views.settings = async (el) => {
       } catch (e) { /* フォルダ未作成等は開始時のエラーで案内 */ }
     }
 
-    let jobId = null, poller = null;
+    let jobId = null;
 
     document.getElementById("reloc-start").onclick = async () => {
       const dest = document.getElementById("reloc-dest").value;
@@ -517,7 +543,7 @@ views.settings = async (el) => {
         document.getElementById("reloc-start").disabled = true;
         document.getElementById("reloc-cancel").style.display = "";
         document.getElementById("reloc-progress-wrap").style.display = "";
-        poller = setInterval(pollReloc, 1000);
+        activePoller = setInterval(pollReloc, 1000);
       } catch (e) {
         toast("移行の開始に失敗しました: " + (e.detail || e), "error");
       }
@@ -542,7 +568,7 @@ views.settings = async (el) => {
           `${fmtBytes(data.progress.copied_bytes)} / ${fmtBytes(data.progress.total_bytes)}`;
       }
       if (!data.job.running) {
-        clearInterval(poller);
+        clearInterval(activePoller);
         document.getElementById("reloc-start").disabled = false;
         document.getElementById("reloc-cancel").style.display = "none";
         const info = describeExitCode(data.job.returncode);

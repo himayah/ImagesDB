@@ -63,6 +63,12 @@ class MetadataDB:
         self.conn.execute("PRAGMA busy_timeout = 5000")
         schema = resources.files("imgdb.db").joinpath("schema_metadata.sql").read_text(encoding="utf-8")
         self.conn.executescript(schema)
+        # 【進捗バー表示用に追加したカラム】CREATE TABLE IF NOT EXISTSは既存テーブルには
+        # 効かないため、試運転で既に作られたscan_sessionsテーブルにも反映されるようにする。
+        try:
+            self.conn.execute("ALTER TABLE scan_sessions ADD COLUMN files_total INTEGER")
+        except sqlite3.OperationalError:
+            pass  # 既に存在する(新規作成したDBではCREATE TABLE側で既に定義済み)
 
     def close(self) -> None:
         self.conn.close()
@@ -239,6 +245,11 @@ class MetadataDB:
             (drive_id, scan_type, _now()),
         )
         return cur.lastrowid
+
+    def set_scan_total(self, session_id: int, files_total: int) -> None:
+        self.conn.execute(
+            "UPDATE scan_sessions SET files_total = ? WHERE session_id = ?", (files_total, session_id)
+        )
 
     def update_scan_counters(self, session_id: int, **deltas: int) -> None:
         if not deltas:

@@ -89,6 +89,39 @@ def test_scan_session_lifecycle(db):
     assert row["status"] == "completed" and row["finished_at"] is not None
 
 
+def test_set_scan_total(db):
+    drive_id = db.register_drive("{g}", "D", 1)
+    sid = db.start_scan_session(drive_id, "full")
+    db.set_scan_total(sid, 123)
+    row = db.conn.execute("SELECT * FROM scan_sessions WHERE session_id=?", (sid,)).fetchone()
+    assert row["files_total"] == 123
+
+
+def test_migration_adds_files_total_to_old_schema(tmp_path):
+    """files_total追加前に作られたDB(CREATE TABLE IF NOT EXISTSだけでは既存テーブルに
+    新カラムが追加されないため)でも、開き直すだけでALTER TABLEにより追従できることを確認する。"""
+    import sqlite3
+
+    path = tmp_path / "metadata.db"
+    conn = sqlite3.connect(str(path))
+    conn.execute(
+        "CREATE TABLE scan_sessions (session_id INTEGER PRIMARY KEY AUTOINCREMENT, "
+        "drive_id INTEGER, scan_type TEXT NOT NULL, started_at TEXT NOT NULL, "
+        "finished_at TEXT, status TEXT NOT NULL DEFAULT 'running', files_seen INTEGER DEFAULT 0, "
+        "files_added INTEGER DEFAULT 0, files_updated INTEGER DEFAULT 0, "
+        "files_skipped INTEGER DEFAULT 0, last_rel_path TEXT, error_message TEXT)"
+    )
+    conn.commit()
+    conn.close()
+
+    with MetadataDB(path) as reopened:
+        drive_id = reopened.register_drive("{g}", "D", 1)
+        sid = reopened.start_scan_session(drive_id, "full")
+        reopened.set_scan_total(sid, 42)
+        row = reopened.conn.execute("SELECT * FROM scan_sessions WHERE session_id=?", (sid,)).fetchone()
+        assert row["files_total"] == 42
+
+
 def test_files_fts_sync(db, tmp_path):
     drive_id = db.register_drive("{g}", "D", 1)
     stat = make_stat(tmp_path, "beach_photo.jpg")

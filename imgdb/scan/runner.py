@@ -176,6 +176,15 @@ def _run_scan_locked(cfg: AppConfig, db: MetadataDB, drive_id: int, root: Path,
     seen_rel_paths: set[str] = set()
     aborted = False
     try:
+        # 進捗バー表示用に対象ファイル数を先に数える(詳細設計書10.2章)。
+        # walk_driveをもう一度最初から辿るため、ツリー走査のコストは実質2倍になるが、
+        # スキャン全体の時間はCLIP推論側が支配的なため許容する。この時点で中断されても、
+        # 以降と同じKeyboardInterrupt処理でスレッドの後始末・session中断記録まで行われる。
+        if not quiet:
+            print("[scan] 対象ファイル数を計測しています...", file=sys.stderr)
+        files_total = sum(1 for _ in walk_drive(root))
+        db.set_scan_total(session_id, files_total)
+
         for rel_path, stat in walk_drive(root):
             seen_rel_paths.add(rel_path)
             existing = db.find_by_drive_and_path(drive_id, rel_path)
@@ -185,7 +194,9 @@ def _run_scan_locked(cfg: AppConfig, db: MetadataDB, drive_id: int, root: Path,
                 db.update_scan_counters(session_id, files_seen=1, files_skipped=1, last_rel_path=rel_path)
                 result.files_seen += 1
                 result.files_skipped += 1
-                _maybe_print_progress(cfg, drive_id, session_id, quiet, last_progress)
+                last_progress = _maybe_print_progress(
+                    quiet, last_progress, result.files_seen, files_total
+                )
                 continue
 
             raw = RawItem(path=root / rel_path, drive_id=drive_id, rel_path=rel_path, stat=stat)
@@ -219,7 +230,7 @@ def _run_scan_locked(cfg: AppConfig, db: MetadataDB, drive_id: int, root: Path,
             fut.add_done_callback(on_feature_done)
             result.files_seen += 1
 
-            last_progress = _maybe_print_progress(cfg, drive_id, session_id, quiet, last_progress)
+            last_progress = _maybe_print_progress(quiet, last_progress, result.files_seen, files_total)
 
         pool.shutdown(wait=True)
         queues.q_feature.put(SENTINEL)
@@ -253,12 +264,12 @@ def _run_scan_locked(cfg: AppConfig, db: MetadataDB, drive_id: int, root: Path,
     return 0
 
 
-def _maybe_print_progress(cfg: AppConfig, drive_id: int, session_id: int, quiet: bool,
-                           last_progress: float) -> float:
+def _maybe_print_progress(quiet: bool, last_progress: float, files_seen: int, files_total: int) -> float:
     if quiet:
         return last_progress
     now = time.monotonic()
     if now - last_progress < 2.0:
         return last_progress
-    print(f"[scan] session={session_id} ...", end="\r", file=sys.stderr)
+    pct = f"{min(100.0, 100.0 * files_seen / files_total):.1f}%" if files_total else "?"
+    print(f"[scan] {files_seen}/{files_total} ({pct})", end="\r", file=sys.stderr)
     return now

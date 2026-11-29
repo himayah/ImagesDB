@@ -131,14 +131,32 @@ class ScanBody(BaseModel):
     full: bool = False
 
 
+_last_scan_job_id: str | None = None
+
+
 @app.post("/api/scan")
 def start_scan(body: ScanBody):
+    global _last_scan_job_id
     _require_cfg()
     args = ["scan", "--drive", body.drive_label]
     if body.full:
         args.append("--full")
     job_id = job_manager.start(args, _config_path())
+    _last_scan_job_id = job_id
     return {"job_id": job_id}
+
+
+@app.get("/api/scan/current")
+def scan_current():
+    """画面を切り替えて「スキャン」に戻ってきた際、実行中のスキャンがあれば
+    中断ボタン等のUIを復元できるようにする(job_idはブラウザ側のJS変数が
+    画面再描画でリセットされるため、サーバ側でも最後のjob_idを覚えておく必要がある)。"""
+    if _last_scan_job_id is None:
+        return {"job_id": None}
+    status = job_manager.poll(_last_scan_job_id)
+    if not status.get("found") or not status.get("running"):
+        return {"job_id": None}
+    return {"job_id": _last_scan_job_id}
 
 
 @app.get("/api/scan/{job_id}/progress")

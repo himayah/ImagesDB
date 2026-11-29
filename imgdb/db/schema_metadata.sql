@@ -67,6 +67,7 @@ CREATE TABLE IF NOT EXISTS scan_sessions (
     started_at    TEXT NOT NULL,
     finished_at   TEXT,
     status        TEXT NOT NULL DEFAULT 'running',
+    files_total   INTEGER,
     files_seen    INTEGER DEFAULT 0,
     files_added   INTEGER DEFAULT 0,
     files_updated INTEGER DEFAULT 0,
