@@ -107,6 +107,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("status").add_argument("--format", choices=["table", "json"], default="table")
 
+    lic = sub.add_parser("licenses")
+    lic.add_argument("--format", choices=["table", "json"], default="table")
+
     config_sub = sub.add_parser("config").add_subparsers(dest="subcommand")
     cv = config_sub.add_parser("validate")
     cv.add_argument("--format", choices=["table", "json"], default="table")
@@ -136,6 +139,18 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.version:
         print("imgdb 0.1.0")
+        return 0
+
+    if args.command == "licenses":
+        from imgdb.ops.licenses import list_third_party_packages_as_dicts
+
+        packages = list_third_party_packages_as_dicts()
+        if args.format == "json":
+            _print({"packages": packages, "count": len(packages)}, "json")
+        else:
+            for p in packages:
+                note = "(推定)" if p["license_source"] == "license-field-first-line" else ""
+                print(f"{p['name']}\t{p['version']}\t{p['license']}{note}")
         return 0
 
     if args.command == "config" and args.subcommand == "validate":

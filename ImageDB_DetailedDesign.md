@@ -1,4 +1,4 @@
-# 外付けHDD画像管理・類似検索システム 詳細設計書(Rev.18)
+# 外付けHDD画像管理・類似検索システム 詳細設計書(Rev.19)
 
 基本設計書([ImageDB_BasicDesign.md](./ImageDB_BasicDesign.md) Rev.2)で確定した仕様に基づく詳細設計書。Phase1(imgdbパッケージ、CLI本体)・imgdb_gui(GUIラッパー)ともに実装済みで、試運転可能な段階にある。過去の検討経緯・各決定の背景は巻末の「変更履歴」を参照。
 
@@ -559,7 +559,7 @@ def embed_query_image(path: Path, cfg: ClipConfig) -> np.ndarray:
     search metaでは呼ばれない。"""
 ```
 
-### 8.7 ops/*(volume.py, maintenance.py, backup.py, lock.py, relocate.py)
+### 8.7 ops/*(volume.py, maintenance.py, backup.py, lock.py, relocate.py, licenses.py)
 
 「外部ツールを含めて一貫してCLIとして動作するか」という要件に基づくモジュール群。いずれも標準入力を読まず(対話的プロンプトなし)、スクリプト/タスクスケジューラからの無人実行と対話シェルからの実行が完全に同一の挙動になるようにする。
 
@@ -630,6 +630,32 @@ def run_backup(cfg: AppConfig, dest: Path,
     スリープ等)でも次回実行は必ず成功する。`os.replace`による置き換えの
     直前までは、destに残っている前回の正常なバックアップファイルは
     一切変更されないため、今回の実行が失敗しても前回分は失われない。"""
+```
+
+```python
+# ops/licenses.py
+@dataclass
+class ThirdPartyPackage:
+    name: str
+    version: str
+    license: str
+    license_source: str  # "license-expression" | "classifier" | "license-field" |
+                          # "license-field-first-line" | "unknown"
+    home_page: str | None
+
+def list_third_party_packages() -> list[ThirdPartyPackage]:
+    """`imgdb licenses`の実体。現在のPython環境(imgdbを実行している仮想環境)に
+    インストール済みの全パッケージ(imgdb自身は除く)を対象に、名前・版数・
+    ライセンス種別を列挙する。一覧をソースコード中に決め打ちで持たず、
+    `importlib.metadata`経由で実行時に都度取得する(依存関係が更新されても
+    記載が古くなったり漏れたりしない)。pyproject.tomlの直接の依存関係に
+    限定しないのは、そこに書かれていない間接的な依存先(torch・numpy等)も
+    実際にimgdbの実行時に読み込まれ、そのライセンスを同じく順守すべきため。
+    ライセンス種別はLicense-Expression(PEP 639)・Classifier・Licenseフィールドの
+    優先順で取得を試み、いずれも機械可読な形で得られない場合は「不明」とする
+    (Licenseフィールドに著作権表示全文が埋め込まれているだけのパッケージがあり、
+    それをそのまま出すのは実用的でないため、短い場合はそのまま、長い場合は
+    1行目のみを「推定」として使う)。"""
 ```
 
 ```python
@@ -794,6 +820,7 @@ imgdb = "imgdb.cli:main"
 | backup run | --dest(既定はconfig.yamlのbackup.dest), --tier 1\|2\|all(既定1) | 0=成功, 1=コピー失敗, 2=引数不正(--dest未解決) |
 | index status ◆ / migrate --to | --format table\|json(statusのみ。migrateは操作系のため対象外) | 0, 1, migrateのみ6=他の書込み操作が実行中 |
 | status ◆ | --format table\|json。実行中のscan_sessionがあれば進捗も表示する | 0 |
+| licenses ◆ | --format table\|json。config.yamlの有無・妥当性に関わらず実行できる(config読込より前に処理する) | 0 |
 | config validate ◆ | --config(省略時は10.0.1章の探索順序)、--format table\|json | 0=有効, 2=ConfigError(詳細をメッセージ表示) |
 | config relocate-ssd --dest &lt;path&gt; | --dest(移行先フォルダ) | 0=成功(切替完了), 1=コピー失敗または整合性検証失敗【RelocationError、destはそのまま残り移行元は無傷】, 2=移行先が不正(空でない/空き容量不足/移行元と同一)【RelocationError】, 3=利用者が中断(二段階Ctrl+Cガード、移行元は無傷・次回は最初から), 6=他の書込み操作が実行中 |
 
@@ -851,6 +878,14 @@ imgdb = "imgdb.cli:main"
 # maintenance review-missing --format json
 {"files": [{"file_id": 999, "rel_path": "...", "drive_label": "HDD-01",
             "missing_since": "2025-10-01T00:00:00"}]}
+
+# licenses --format json
+{"packages": [{"name": "fastapi", "version": "0.165.0", "license": "MIT",
+               "license_source": "license-expression", "home_page": "https://..."},
+              {"name": "clr_loader", "version": "0.3.1",
+               "license": "不明(パッケージのメタデータに機械可読なライセンス表記なし)",
+               "license_source": "unknown", "home_page": "https://..."}],
+ "count": 61}
 
 # config validate --format json
 {"valid": true}
@@ -982,3 +1017,4 @@ flowchart LR
 - **Rev.16**: Rev.15で見送った各項目について、「ロバストであること」を基本方針として対応した。チェックポイント頻度は`vector_index.checkpoint.growth_ratio`で現在件数に比例させてO(N²)の累積書込みをO(N)に抑制。スキャン中の全パス保持は`sweep_missing()`をディスク実在確認方式に変更して不要化(同時に意味的にも正確になった)。`drives delete`/`maintenance confirm-delete`の削除処理は500件単位のチャンクでDBコミット・ベクトル削除をまとめ、クラッシュ時の再処理範囲を1チャンクに限定した。CLIPモデル名の検証は、遅延import設計を崩さない範囲で`load_clip_model()`内にて`open_clip.list_pretrained()`との照合を追加した。次元数検出はウォームアップ推論の出力を再利用して重複推論を解消し、ベクトル復元は`reconstruct_batch()`でベクトル化し、GUI起動時のポート選定競合は(uvicornの`fd`方式がWindowsでは使えないと判断したため)起動失敗検知による明確なエラー表示に置き換えた。
 - **Rev.17**: 「英語キーワードの検索(`beach`)は期待通りだが日本語キーワード(`ビーチ`)では的外れな結果になる」という問い合わせを受けて調査した。既定のCLIPモデル(ViT-B-32/laion2b_s34b_b79k)のテキストトークナイザが英語中心のBPEであり、日本語を渡すと意味を持たないバイト断片に分割されてしまうため、画像embeddingとの対応関係が学習されておらず的外れな結果になることを実機で確認した。コードの不具合ではなくモデル選択に起因する既知の制約と判断し、英語キーワードでの検索を前提とする方針とした(多言語対応モデルへの切替は、画像コレクション全体の再埋め込みを要する大掛かりな変更になるため見送った)。あわせて、本書全体を再点検し、本文に残っていた各リビジョンの経緯説明を本章(変更履歴)へ集約し、本文は現行仕様のみの記述に整理した。この過程で8.2章`sweep_missing()`のインターフェース記述がRev.16の実装(ディスク実在確認方式)に追従しておらず旧シグネチャ(`seen_file_ids: set[int]`)のまま残っていたことが判明し、修正した。
 - **Rev.18**: 「中止と再開を繰り返していたせいか対象数計測がおかしくなった。進捗が100%になった後もスキャンが継続している」という報告を受けて調査した。`count_files_background()`(8.3章)が、計測スレッドが停止指示(スキャン完了・中断)を受けた時点で即座にreturnしており、その時点までの最新件数を`files_total`へ反映する最後の1回を呼ばずに終わっていた欠陥と、計測スレッドがSQLiteの一時的なロック競合等で例外終了した場合、それ以降`files_total`が更新されなくなり、本来より少ない古い値のまま残り続ける欠陥の2つを修正した(10.2章)。後者は、`files_seen`(スキャン本体が実際に処理した件数、計測スレッドとは独立に増え続ける)が、更新が止まって動かなくなった`files_total`をいずれ上回ることで、進捗率が100%に貼り付いたまま実際には完了していないという症状として現れる。例外終了時は古い値を残さず`files_total`をNULLへ戻し、GUI・CLIともに「計測しています...」表示に戻るようにした。あわせて、GUIラッパーの進捗表示を「進捗(`files_added + files_updated`)」「スキップ(`files_skipped`、再開前に既にスキャン済みだったため確認だけで済んだ件数)」「対象総数(`files_total`)」の3つに分けて表示するよう変更した(GUIラッパー設計書参照)。
+- **Rev.19**: 「使用している外部ツールの名前・版数・ライセンス種別を列挙するオプションが欲しい。一覧は決め打ちにせず、その都度ツール自体から取り出してほしい」という要望を受け、`imgdb licenses`(8.7章のops/licenses.py・10.1章・10.3章)を追加した。`importlib.metadata`経由で現在のPython環境にインストール済みの全パッケージ(pyproject.tomlの直接の依存関係に限らず、torch・numpy等の間接的な依存先も含む)を対象に、名前・版数・ライセンスを実行時に都度取得する(ソースコード中に固定の一覧は持たない)。GUIラッパーにも「情報」画面(GUIラッパー設計書参照)を追加し、同じ`imgdb licenses --format json`の結果を表示する。

@@ -434,6 +434,18 @@ def status():
     return data
 
 
+# --- 情報(使用している外部ツールのライセンス一覧) ---
+
+@app.get("/api/licenses")
+def licenses():
+    """config.yamlの有無・妥当性に関わらず表示できる(imgdb licensesコマンド自体が
+    設定読み込み前に処理されるため、_require_cfg()はここでは呼ばない)。"""
+    rc, data, err = run_cli_json(["licenses", "--format", "json"], _config_path())
+    if rc != 0:
+        raise HTTPException(status_code=500, detail=err)
+    return data
+
+
 # --- SSD移行(詳細設計書8.7章・GUIラッパー設計書9.2章) ---
 
 class RelocateBody(BaseModel):

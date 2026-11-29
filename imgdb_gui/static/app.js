@@ -734,4 +734,33 @@ views.settings = async (el) => {
   }
 };
 
+// --- 情報(使用している外部ツールのライセンス一覧) ---
+
+views.info = async (el) => {
+  el.innerHTML = `
+    <h1>情報</h1>
+    <div class="card">
+      <h2>使用している外部ツール</h2>
+      <p class="muted">imgdbが実際に使用しているPythonパッケージの名前・版数・ライセンスは以下の通りです。</p>
+      <div id="license-list" class="muted">読み込み中...</div>
+    </div>`;
+  try {
+    const data = await api.get("/api/licenses");
+    const packages = data.packages || [];
+    el.querySelector("#license-list").innerHTML = packages.length
+      ? `<p class="muted">${packages.length}件</p>
+         <table><thead><tr><th>名前</th><th>版数</th><th>ライセンス</th></tr></thead>
+         <tbody>${packages.map((p) => `
+           <tr>
+             <td>${p.home_page ? `<a href="${escapeAttr(p.home_page)}" target="_blank" rel="noopener">${escapeHtml(p.name)}</a>` : escapeHtml(p.name)}</td>
+             <td>${escapeHtml(p.version)}</td>
+             <td>${escapeHtml(p.license)}${p.license_source === "license-field-first-line" ? " <span class=\"muted\">(推定)</span>" : ""}${p.license_source === "unknown" ? " <span class=\"muted\">(要確認)</span>" : ""}</td>
+           </tr>`).join("")}</tbody></table>`
+      : "<p class='muted'>取得できませんでした</p>";
+  } catch (e) {
+    el.querySelector("#license-list").innerHTML =
+      `<p class="error-box">ライセンス情報の取得に失敗しました: ${escapeHtml(e.detail || e)}</p>`;
+  }
+};
+
 render("dashboard");
