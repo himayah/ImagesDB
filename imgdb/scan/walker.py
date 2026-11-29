@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import os
+import threading
+import time
 from pathlib import Path
-from typing import Iterator
+from typing import Callable, Iterator
 
 # 対象とする画像拡張子(基本設計書1章「画像ファイル」が対象)。
 # これが無いと、OSの巨大なシステムファイル(pagefile.sys等)まで読み込もうとしてしまう。
@@ -30,3 +32,23 @@ def walk_drive(root: Path) -> Iterator[tuple[str, os.stat_result]]:
                 continue
             rel = full.relative_to(root).as_posix()
             yield rel, st
+
+
+def count_files_background(root: Path, stop: threading.Event, on_count: Callable[[int], None],
+                            interval: float = 1.0) -> int:
+    """進捗バー表示用に対象ファイル数を数える(詳細設計書10.2章【Rev.12】)。
+    スキャン本体をブロックしないよう、呼び出し側が別スレッドで実行することを想定する。
+    on_countはおよそinterval秒ごと(数え終わった時は必ず)に、その時点での件数で呼ばれる。
+    stopがセットされたら、最後に数えた件数を返してすぐに中断する(未確定のまま終わる)。"""
+    counted = 0
+    last = time.monotonic()
+    for _ in walk_drive(root):
+        counted += 1
+        if stop.is_set():
+            return counted
+        now = time.monotonic()
+        if now - last >= interval:
+            on_count(counted)
+            last = now
+    on_count(counted)
+    return counted

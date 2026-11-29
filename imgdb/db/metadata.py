@@ -251,6 +251,12 @@ class MetadataDB:
             "UPDATE scan_sessions SET files_total = ? WHERE session_id = ?", (files_total, session_id)
         )
 
+    def get_scan_files_total(self, session_id: int) -> int | None:
+        row = self.conn.execute(
+            "SELECT files_total FROM scan_sessions WHERE session_id = ?", (session_id,)
+        ).fetchone()
+        return row["files_total"] if row else None
+
     def update_scan_counters(self, session_id: int, **deltas: int) -> None:
         if not deltas:
             return

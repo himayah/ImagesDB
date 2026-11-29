@@ -20,7 +20,7 @@ from imgdb.pipeline.reader import read_and_hash
 from imgdb.pipeline.writer import Writer
 from imgdb.scan.diff import DiffResult, classify_after_hash, handle_diff
 from imgdb.scan.session import determine_scan_type
-from imgdb.scan.walker import walk_drive
+from imgdb.scan.walker import count_files_background, walk_drive
 from imgdb.vectorindex import wal as vwal
 from imgdb.vectorindex.loader import load_active_backend
 
@@ -172,19 +172,28 @@ def _run_scan_locked(cfg: AppConfig, db: MetadataDB, drive_id: int, root: Path,
     writer_thread = threading.Thread(target=writer_loop, daemon=True)
     writer_thread.start()
 
+    # 進捗バー表示用の対象ファイル数は、スキャン本体をブロックせずバックグラウンドで
+    # 数える(詳細設計書10.2章【Rev.12】)。開始直後は分母が無いため「計測しています...」
+    # と表示され、数え終わるまでの間に分母(files_total)が何度か更新されて進捗率が
+    # 前より下がって見えることがあるが、スキャン開始を待たせないことを優先する。
+    count_stop = threading.Event()
+
+    def count_loop():
+        count_db = MetadataDB(cfg.metadata_db_path)
+        try:
+            count_files_background(root, count_stop, lambda n: count_db.set_scan_total(session_id, n))
+        except BaseException:  # noqa: BLE001
+            logger.exception("file count failed (progress percentage will be unavailable)")
+        finally:
+            count_db.close()
+
+    count_thread = threading.Thread(target=count_loop, daemon=True)
+    count_thread.start()
+
     last_progress = time.monotonic()
     seen_rel_paths: set[str] = set()
     aborted = False
     try:
-        # 進捗バー表示用に対象ファイル数を先に数える(詳細設計書10.2章)。
-        # walk_driveをもう一度最初から辿るため、ツリー走査のコストは実質2倍になるが、
-        # スキャン全体の時間はCLIP推論側が支配的なため許容する。この時点で中断されても、
-        # 以降と同じKeyboardInterrupt処理でスレッドの後始末・session中断記録まで行われる。
-        if not quiet:
-            print("[scan] 対象ファイル数を計測しています...", file=sys.stderr)
-        files_total = sum(1 for _ in walk_drive(root))
-        db.set_scan_total(session_id, files_total)
-
         for rel_path, stat in walk_drive(root):
             seen_rel_paths.add(rel_path)
             existing = db.find_by_drive_and_path(drive_id, rel_path)
@@ -194,9 +203,7 @@ def _run_scan_locked(cfg: AppConfig, db: MetadataDB, drive_id: int, root: Path,
                 db.update_scan_counters(session_id, files_seen=1, files_skipped=1, last_rel_path=rel_path)
                 result.files_seen += 1
                 result.files_skipped += 1
-                last_progress = _maybe_print_progress(
-                    quiet, last_progress, result.files_seen, files_total
-                )
+                last_progress = _maybe_print_progress(quiet, last_progress, db, session_id, result.files_seen)
                 continue
 
             raw = RawItem(path=root / rel_path, drive_id=drive_id, rel_path=rel_path, stat=stat)
@@ -230,7 +237,7 @@ def _run_scan_locked(cfg: AppConfig, db: MetadataDB, drive_id: int, root: Path,
             fut.add_done_callback(on_feature_done)
             result.files_seen += 1
 
-            last_progress = _maybe_print_progress(quiet, last_progress, result.files_seen, files_total)
+            last_progress = _maybe_print_progress(quiet, last_progress, db, session_id, result.files_seen)
 
         pool.shutdown(wait=True)
         queues.q_feature.put(SENTINEL)
@@ -241,10 +248,12 @@ def _run_scan_locked(cfg: AppConfig, db: MetadataDB, drive_id: int, root: Path,
         if writer_error:
             raise writer_error[0]
 
+        count_stop.set()
         missing_count = db.sweep_missing(drive_id, seen_rel_paths)
         db.finish_scan_session(session_id, "completed")
     except KeyboardInterrupt:
         aborted = True
+        count_stop.set()
         writer_abort.set()
         pool.shutdown(wait=False, cancel_futures=True)
         queues.q_feature.put(SENTINEL)
@@ -252,6 +261,7 @@ def _run_scan_locked(cfg: AppConfig, db: MetadataDB, drive_id: int, root: Path,
         db.finish_scan_session(session_id, "aborted")
         print("\n中断しました。次回scanで差分から自動的に再開できます。", file=sys.stderr)
     except BaseException as e:
+        count_stop.set()
         writer_stop.set()
         writer_thread.join(timeout=30)
         db.finish_scan_session(session_id, "failed", error_message=str(e))
@@ -264,12 +274,17 @@ def _run_scan_locked(cfg: AppConfig, db: MetadataDB, drive_id: int, root: Path,
     return 0
 
 
-def _maybe_print_progress(quiet: bool, last_progress: float, files_seen: int, files_total: int) -> float:
+def _maybe_print_progress(quiet: bool, last_progress: float, db: MetadataDB, session_id: int,
+                           files_seen: int) -> float:
     if quiet:
         return last_progress
     now = time.monotonic()
     if now - last_progress < 2.0:
         return last_progress
-    pct = f"{min(100.0, 100.0 * files_seen / files_total):.1f}%" if files_total else "?"
-    print(f"[scan] {files_seen}/{files_total} ({pct})", end="\r", file=sys.stderr)
+    files_total = db.get_scan_files_total(session_id)
+    if files_total:
+        pct = f"{min(100.0, 100.0 * files_seen / files_total):.1f}%"
+        print(f"[scan] {files_seen}/{files_total} ({pct})", end="\r", file=sys.stderr)
+    else:
+        print(f"[scan] {files_seen} 件処理(対象ファイル数を計測しています...)", end="\r", file=sys.stderr)
     return now
