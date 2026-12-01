@@ -233,6 +233,9 @@ class SearchBody(BaseModel):
     top_k: int = 30
     camera: str | None = None
     after: str | None = None
+    before: str | None = None
+    name: str | None = None
+    drive_label: str | None = None
     phash_threshold: int = 6
 
 
@@ -248,6 +251,15 @@ def search(body: SearchBody):
         args += ["--file-id", str(body.file_id)]
     elif body.type == "dup":
         args += ["--phash-threshold", str(body.phash_threshold)]
+        if body.file_id is not None:
+            args += ["--file-id", str(body.file_id)]
+    elif body.type == "meta":
+        if body.name:
+            args += ["--name", body.name]
+        if body.before:
+            args += ["--before", body.before]
+        if body.drive_label:
+            args += ["--drive-label", body.drive_label]
     if body.camera:
         args += ["--camera", body.camera]
     if body.after:

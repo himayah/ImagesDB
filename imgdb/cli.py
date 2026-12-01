@@ -71,6 +71,7 @@ def build_parser() -> argparse.ArgumentParser:
     s_similar.add_argument("--top-k", type=int, default=30)
     s_similar.add_argument("--format", choices=["table", "json"], default="table")
     s_dup = search.add_parser("dup")
+    s_dup.add_argument("--file-id", type=int, default=None)
     s_dup.add_argument("--phash-threshold", type=int, default=6)
     s_dup.add_argument("--top-k", type=int, default=30)
     s_dup.add_argument("--format", choices=["table", "json"], default="table")
@@ -332,13 +333,27 @@ def _cmd_search(args, cfg: AppConfig) -> int:
             q = SearchQuery(meta_filters=filters, top_k=args.top_k)
             results = run_meta_search(q, db)
         elif args.subcommand == "dup":
-            canonical_rows = db.conn.execute(
-                "SELECT phash FROM files WHERE canonical_file_id IS NULL AND phash IS NOT NULL LIMIT 1"
-            ).fetchall()
-            if not canonical_rows:
+            if args.file_id is not None:
+                # 利用者が起点ファイルを明示した場合(GUIマニュアル確認時の要望:
+                # 重複検索の起点が毎回DB内の任意の1件になり指定できないのは分かりにくい)。
+                base_row = db.get_file(args.file_id)
+                if base_row is None:
+                    print(t("file_id_not_found"), file=sys.stderr)
+                    return 1
+                if base_row.phash is None:
+                    print(t("file_has_no_phash"), file=sys.stderr)
+                    return 1
+                base_phash = base_row.phash
+            else:
+                # 起点を指定しない場合は従来どおりDB内から任意の1件を選ぶ(手早く試す用)
+                canonical_rows = db.conn.execute(
+                    "SELECT phash FROM files WHERE canonical_file_id IS NULL AND phash IS NOT NULL LIMIT 1"
+                ).fetchall()
+                base_phash = canonical_rows[0]["phash"] if canonical_rows else None
+            if base_phash is None:
                 results = []
             else:
-                q = SearchQuery(phash=canonical_rows[0]["phash"], top_k=args.top_k)
+                q = SearchQuery(phash=base_phash, top_k=args.top_k)
                 results = run_phash_search(q, db, max_distance=args.phash_threshold)
         else:
             try:

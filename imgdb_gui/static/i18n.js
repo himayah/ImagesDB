@@ -11,6 +11,9 @@ const STRINGS = {
     "common.load_view_failed": "Failed to load: {error}",
     "common.cancel": "Cancel",
     "common.folder_prompt": "Enter the folder path",
+    "common.copy_btn": "Copy",
+    "common.copied": "Copied to clipboard",
+    "common.copy_failed": "Could not copy",
 
     "nav.dashboard": "Dashboard",
     "nav.drives": "Drives",
@@ -98,10 +101,48 @@ const STRINGS = {
     "search.go_btn": "Search",
     "search.english_note": "Search keywords should generally be in English"
       + " (Japanese may not produce the expected results).",
-    "search.image_placeholder": "Path to the image file",
+    "search.image_drop_hint": "Drag and drop an image file here",
+    "search.image_drop_or": "or",
+    "search.image_pick_btn": "Browse...",
+    "search.image_none_selected": "No image selected",
+    "search.image_drop_multi_warn": "Multiple files were dropped; using only the first one",
+    "search.image_drop_empty": "That could not be read as a file (try dragging it from a folder window)",
+    "search.image_path_prompt": "Enter the path to the image file",
     "search.similar_placeholder": "file_id",
-    "search.dup_placeholder": "pHash distance threshold",
+    "search.similar_note": "Enter the file_id of an image already in the database (shown in the detail"
+      + " panel on the right after you click a thumbnail in another search tab; look for \"file_id:\")."
+      + " This returns images whose CLIP embedding is closest to that file's, i.e. images that look similar"
+      + " in overall content/composition — not necessarily the exact same photo.",
+    "search.dup_file_id_label": "Starting file (optional)",
+    "search.dup_file_id_placeholder": "file_id — leave blank to use an arbitrary file from the database",
+    "search.dup_threshold_label": "pHash distance threshold (0-64; default 6)",
+    "search.dup_note": "Returns files whose perceptual hash (pHash, a 64-bit fingerprint of what the image"
+      + " looks like) differs from the starting file's by at most this many bits (Hamming distance,"
+      + " 0-64) — i.e. near-identical images (resized/recompressed/lightly edited copies of the same"
+      + " shot), not merely similar-looking photos. Rough scale: 0-2 = essentially identical (only"
+      + " resize/recompression-level differences); 3-6 = near-duplicate (default range; may include"
+      + " cropping or light edits); 7-12 = quite loose (unrelated images start to slip in); 13+ = matches"
+      + " broadly, even unrelated images (two random images typically differ by around 32). If you leave"
+      + " the starting file blank, an arbitrary file from the database is picked each run, so results can"
+      + " differ run to run at the same threshold — use \"Find duplicates of this image\" in the detail"
+      + " panel (after clicking a thumbnail in another tab), or type a file_id directly, to pin it down.",
+    "search.meta_name_label": "File name contains",
+    "search.meta_name_placeholder": "e.g. IMG_2024 (matches part of the file name; leave blank for no filter)",
+    "search.meta_camera_label": "Camera contains",
+    "search.meta_camera_placeholder": "e.g. Canon (leave blank for no filter)",
+    "search.meta_after_label": "Taken on/after",
+    "search.meta_before_label": "Taken on/before",
+    "search.meta_drive_label": "Drive",
+    "search.meta_drive_any": "(any drive)",
     "search.meta_show_btn": "Show list",
+    "search.meta_note": "There is no \"starting file\" here, unlike Similar/Duplicates — this simply lists"
+      + " files from the database filtered by the fields above (all optional; leaving every field blank"
+      + " lists everything, most recently taken first). \"File name contains\" and \"Camera contains\" match"
+      + " on part of the value. \"Taken on/after\" and \"Taken on/before\" filter by the photo's capture"
+      + " date (from EXIF), not the scan date. Combine any number of fields to narrow the list further.",
+    "search.detail_file_id": "File ID",
+    "search.use_for_similar_btn": "Find similar images",
+    "search.use_for_dup_btn": "Find duplicates of this image",
     "search.duplicates_title": "Duplicate files",
     "search.no_duplicates": "No other duplicates",
     "search.file_info_title": "File info",
@@ -188,6 +229,9 @@ const STRINGS = {
     "common.load_view_failed": "読み込みに失敗しました: {error}",
     "common.cancel": "キャンセル",
     "common.folder_prompt": "フォルダのパスを入力してください",
+    "common.copy_btn": "コピー",
+    "common.copied": "コピーしました",
+    "common.copy_failed": "コピーできませんでした",
 
     "nav.dashboard": "ダッシュボード",
     "nav.drives": "ドライブ管理",
@@ -274,10 +318,46 @@ const STRINGS = {
     "search.text_placeholder": "検索したい内容(例: children playing on the beach)",
     "search.go_btn": "検索",
     "search.english_note": "検索キーワードは英語を原則とします(日本語では期待通りの結果が得られないことがあります)。",
-    "search.image_placeholder": "画像ファイルのパス",
+    "search.image_drop_hint": "ここに画像ファイルをドラッグ&ドロップ",
+    "search.image_drop_or": "または",
+    "search.image_pick_btn": "参照...",
+    "search.image_none_selected": "画像が選択されていません",
+    "search.image_drop_multi_warn": "複数ファイルがドロップされたため、最初の1件のみ使用します",
+    "search.image_drop_empty": "ファイルとして読み取れませんでした(フォルダのウィンドウからドラッグしてください)",
+    "search.image_path_prompt": "画像ファイルのパスを入力してください",
     "search.similar_placeholder": "file_id",
-    "search.dup_placeholder": "pHash距離の閾値",
+    "search.similar_note": "既にDBに登録済みの画像のfile_idを入力します(他の検索タブでサムネイルをクリックすると"
+      + "右側の詳細パネルに「File ID」として表示されます)。指定した画像とCLIP embeddingが近い画像"
+      + "(全体的な内容・構図が似ている画像)を返します。同一の写真そのものとは限りません。",
+    "search.dup_file_id_label": "起点ファイル(省略可)",
+    "search.dup_file_id_placeholder": "file_id(空欄ならDB内の適当な1件を使用)",
+    "search.dup_threshold_label": "pHash距離の閾値(0〜64、既定6)",
+    "search.dup_note": "起点ファイルの知覚ハッシュ(pHash、画像の見た目を表す64bitの指紋)との違い"
+      + "(Hamming距離、0〜64)がこの値以内の画像を返します。つまり「似ている画像」ではなく「同じ写真の"
+      + "リサイズ・再圧縮・軽微な編集版」のようなほぼ同一の画像を探す機能です。目安: 0〜2=ほぼ完全に同一"
+      + "(リサイズ・再圧縮程度の差のみ)/ 3〜6=近似重複(既定値の範囲。切り出しや軽微な編集を含むことが"
+      + "ある)/ 7〜12=かなり緩い一致(無関係な画像が混ざり始める)/ 13以上=無関係な画像まで広く一致し"
+      + "やすい(無関係な2枚の画像同士の距離は平均32程度)。起点ファイルを空欄にした場合、DB内の任意の"
+      + "1件が毎回選ばれるため、同じ閾値でも実行ごとに結果が変わることがあります。起点を固定したい場合は、"
+      + "他のタブでサムネイルをクリックして開く詳細パネルの「この画像の重複を探す」ボタンを使うか、"
+      + "file_idを直接入力してください。",
+    "search.meta_name_label": "ファイル名に含む文字列",
+    "search.meta_name_placeholder": "例: IMG_2024(ファイル名の一部に一致。空欄なら絞り込まない)",
+    "search.meta_camera_label": "カメラに含む文字列",
+    "search.meta_camera_placeholder": "例: Canon(空欄なら絞り込まない)",
+    "search.meta_after_label": "撮影日時(この日以降)",
+    "search.meta_before_label": "撮影日時(この日以前)",
+    "search.meta_drive_label": "ドライブ",
+    "search.meta_drive_any": "(すべてのドライブ)",
     "search.meta_show_btn": "一覧を表示",
+    "search.meta_note": "類似・重複検索のような「起点ファイル」はありません。上の各項目(すべて省略可)で"
+      + "DB内のファイルを絞り込んで一覧表示するだけの機能です(すべて空欄なら全件を撮影日時の新しい順に"
+      + "表示します)。「ファイル名に含む文字列」「カメラに含む文字列」はそれぞれの値の一部に一致します。"
+      + "「この日以降」「この日以前」はスキャンした日時ではなく、EXIFに記録された撮影日時で絞り込みます。"
+      + "複数の項目を組み合わせて、さらに絞り込むこともできます。",
+    "search.detail_file_id": "File ID",
+    "search.use_for_similar_btn": "類似画像を探す",
+    "search.use_for_dup_btn": "この画像の重複を探す",
     "search.duplicates_title": "重複しているファイル",
     "search.no_duplicates": "他に重複はありません",
     "search.file_info_title": "ファイル情報",

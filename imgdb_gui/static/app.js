@@ -37,6 +37,34 @@ function escapeHtml(s) {
   return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
 
+// file_id・pHashのような桁数が多く手入力に向かない値を、詳細パネルの「コピー」
+// ボタンからクリップボードへ渡す(GUI試運転時の要望: 長いpHashを選択してコピーする
+// 操作が手間だった)。navigator.clipboard(WebView2のセキュアコンテキストでのみ動く)が
+// 使えない場合は、非表示のtextarea+execCommand("copy")にフォールバックする。
+async function copyToClipboard(text) {
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(text);
+      toast(t("common.copied"));
+      return;
+    }
+  } catch (e) { /* 下のフォールバックへ */ }
+  try {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.focus();
+    ta.select();
+    document.execCommand("copy");
+    ta.remove();
+    toast(t("common.copied"));
+  } catch (e) {
+    toast(t("common.copy_failed"), "error");
+  }
+}
+
 // inputDefaultを指定すると入力欄付きモーダルになり、onConfirmにその入力値が渡される
 // (表示名変更など、確認だけでなく値の入力も求める操作で使う)。
 function showModal(message, { confirmLabel = "OK", cancelLabel = t("common.cancel"), onConfirm, confirmOnly = false,
@@ -94,6 +122,19 @@ function fmtBytes(n) {
   return v.toFixed(1) + " " + units[i];
 }
 
+// --- 画像ファイルのドラッグ&ドロップ(app.py側のwindow.dom.bodyリスナーから中継される) ---
+// ブラウザの標準File APIはセキュリティ上ドロップされたファイルの絶対パスを渡さないため、
+// 実際のパス取得(pywebviewFullPath)はPython側(imgdb_gui/app.py)で行い、ここへは
+// evaluate_jsで発火されたCustomEventとして届く。画像検索タブを表示している間だけ
+// imageDropHandlerが設定され、他のタブ・他の画面を見ている間はnullのまま無視する。
+let imageDropHandler = null;
+window.addEventListener("imgdb-image-dropped", (e) => {
+  if (typeof imageDropHandler === "function") imageDropHandler(e.detail);
+});
+window.addEventListener("imgdb-image-drop-empty", () => {
+  toast(t("search.image_drop_empty"), "warn");
+});
+
 // --- ルーター ---
 
 const views = {};
@@ -106,6 +147,7 @@ let activePoller = null;
 
 async function render(view) {
   if (activePoller) { clearInterval(activePoller); activePoller = null; }
+  imageDropHandler = null; // 画面を離れると画像検索タブのドロップゾーンは存在しなくなる
   currentView = view;
   document.querySelectorAll(".nav-item").forEach((b) => b.classList.toggle("active", b.dataset.view === view));
   const content = document.getElementById("content");
@@ -403,25 +445,106 @@ views.search = async (el) => {
   let currentTopK = PAGE_SIZE;
   let type = "text";
   let selectedFileId = null;
+  let driveOptionsHtml = null; // メタデータタブのドライブ選択肢(タブ切替のたびに取り直さない)
   const formEl = document.getElementById("search-form");
 
-  function renderForm() {
+  function setImagePath(path) {
+    document.getElementById("q").value = path;
+    document.getElementById("image-path-display").textContent = path;
+  }
+
+  async function renderForm() {
+    imageDropHandler = null; // 他タブへ切替えた後はドロップを受け取っても反映先が無い
     if (type === "text") {
       formEl.innerHTML = `<input id="q" placeholder="${t("search.text_placeholder")}" style="width:60%"><button class="btn" id="go">${t("search.go_btn")}</button>
         <p class="muted">${t("search.english_note")}</p>`;
     } else if (type === "image") {
-      formEl.innerHTML = `<input id="q" placeholder="${t("search.image_placeholder")}"><button class="btn" id="go">${t("search.go_btn")}</button>`;
+      formEl.innerHTML = `
+        <div class="dropzone" id="image-dropzone">
+          <p>${t("search.image_drop_hint")}</p>
+          <p class="muted">${t("search.image_drop_or")}</p>
+          <button class="btn secondary" id="pick-image-file">${t("search.image_pick_btn")}</button>
+          <div class="muted" id="image-path-display" style="margin-top:8px; word-break:break-all;">${t("search.image_none_selected")}</div>
+        </div>
+        <input type="hidden" id="q">
+        <div style="margin-top:8px"><button class="btn" id="go">${t("search.go_btn")}</button></div>`;
+      document.getElementById("pick-image-file").onclick = async () => {
+        if (window.pywebview && window.pywebview.api) {
+          const path = await window.pywebview.api.pick_file();
+          if (path) { setImagePath(path); currentTopK = PAGE_SIZE; doSearch(); }
+        } else {
+          const path = prompt(t("search.image_path_prompt"));
+          if (path) setImagePath(path);
+        }
+      };
+      // ドロップゾーン自身でもdragover時にpreventDefault+枠線強調する(実際のパス取得は
+      // app.py側のwindow.dom.body「drop」リスナーが行い、CustomEvent経由でここへ届く。
+      // 通常のHTML5 File APIはブラウザのセキュリティ上、絶対パスを一切渡さないため)。
+      const zone = document.getElementById("image-dropzone");
+      zone.addEventListener("dragover", (e) => { e.preventDefault(); zone.classList.add("drag-active"); });
+      zone.addEventListener("dragleave", () => zone.classList.remove("drag-active"));
+      zone.addEventListener("drop", (e) => { e.preventDefault(); zone.classList.remove("drag-active"); });
+      imageDropHandler = (detail) => {
+        if (detail.multiple) toast(t("search.image_drop_multi_warn"), "warn");
+        setImagePath(detail.path);
+        currentTopK = PAGE_SIZE;
+        doSearch();
+      };
     } else if (type === "similar") {
-      formEl.innerHTML = `<input id="q" placeholder="${t("search.similar_placeholder")}" type="number"><button class="btn" id="go">${t("search.go_btn")}</button>`;
+      formEl.innerHTML = `<input id="q" class="no-spin" placeholder="${t("search.similar_placeholder")}" type="number"><button class="btn" id="go">${t("search.go_btn")}</button>
+        <p class="muted">${t("search.similar_note")}</p>`;
     } else if (type === "dup") {
-      formEl.innerHTML = `<input id="q" placeholder="${t("search.dup_placeholder")}" type="number" value="6"><button class="btn" id="go">${t("search.go_btn")}</button>`;
+      formEl.innerHTML = `
+        <label>${t("search.dup_file_id_label")}</label>
+        <input id="dup-file-id" class="no-spin" type="number" placeholder="${t("search.dup_file_id_placeholder")}" style="width:100%">
+        <label>${t("search.dup_threshold_label")}</label>
+        <input id="q" type="number" min="0" max="64" value="6">
+        <div style="margin-top:8px"><button class="btn" id="go">${t("search.go_btn")}</button></div>
+        <p class="muted">${t("search.dup_note")}</p>`;
     } else {
-      formEl.innerHTML = `<button class="btn" id="go">${t("search.meta_show_btn")}</button>`;
+      if (driveOptionsHtml === null) {
+        try {
+          const drivesData = await api.get("/api/drives");
+          driveOptionsHtml = (drivesData.drives || [])
+            .map((dr) => `<option value="${escapeAttr(dr.label)}">${escapeHtml(dr.label)}</option>`).join("");
+        } catch (e) {
+          driveOptionsHtml = "";
+        }
+      }
+      formEl.innerHTML = `
+        <label>${t("search.meta_name_label")}</label>
+        <input id="meta-name" placeholder="${t("search.meta_name_placeholder")}">
+        <label>${t("search.meta_camera_label")}</label>
+        <input id="meta-camera" placeholder="${t("search.meta_camera_placeholder")}">
+        <div style="display:flex; gap:12px; flex-wrap:wrap;">
+          <div style="flex:1; min-width:140px">
+            <label>${t("search.meta_after_label")}</label>
+            <input id="meta-after" type="date" style="width:100%">
+          </div>
+          <div style="flex:1; min-width:140px">
+            <label>${t("search.meta_before_label")}</label>
+            <input id="meta-before" type="date" style="width:100%">
+          </div>
+        </div>
+        <label>${t("search.meta_drive_label")}</label>
+        <select id="meta-drive" style="width:100%"><option value="">${t("search.meta_drive_any")}</option>${driveOptionsHtml}</select>
+        <div style="margin-top:8px"><button class="btn" id="go">${t("search.meta_show_btn")}</button></div>
+        <p class="muted">${t("search.meta_note")}</p>`;
     }
     document.getElementById("go").onclick = () => {
       currentTopK = PAGE_SIZE; // タブ切替・新しい条件での検索は常に1ページ目から
       doSearch();
     };
+    // どのタブでもEnterキーで「検索」を実行できるようにする(GUI試運転時の要望)。
+    // フォームは<form>要素ではないため、Enterキーの既定動作(フォーム送信)と衝突しない。
+    formEl.querySelectorAll("input, select").forEach((inputEl) => {
+      inputEl.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          document.getElementById("go").click();
+        }
+      });
+    });
   }
 
   function closeDetail() {
@@ -453,13 +576,34 @@ views.search = async (el) => {
           <tr><td>${t("search.taken_at")}</td><td>${escapeHtml(d.exif_taken_at || "-")}</td></tr>
           <tr><td>${t("search.camera")}</td><td>${escapeHtml(d.exif_camera || "-")}</td></tr>
           <tr><td>${t("search.size")}</td><td>${fmtBytes(d.size_bytes)}${d.width && d.height ? ` (${d.width}x${d.height})` : ""}</td></tr>
+          <tr><td>${t("search.detail_file_id")}</td><td class="mono">${d.file_id}
+            ${d.file_id != null ? `<button class="btn-icon copy-btn" data-copy="${escapeAttr(String(d.file_id))}">${t("common.copy_btn")}</button>` : ""}</td></tr>
         </table>
-        <div style="margin-top:12px; display:flex; gap:8px;">
+        <div style="margin-top:12px; display:flex; gap:8px; flex-wrap:wrap;">
           <button class="btn" id="open-full">${t("search.open_full_btn")}</button>
           <button class="btn secondary" id="download-full">${t("search.download_btn")}</button>
+          <button class="btn secondary" id="use-for-similar">${t("search.use_for_similar_btn")}</button>
+          <button class="btn secondary" id="use-for-dup">${t("search.use_for_dup_btn")}</button>
         </div>
         <div id="open-full-result" class="muted"></div>
         ${dupHtml}`;
+      panel.querySelectorAll(".copy-btn").forEach((btn) => {
+        btn.onclick = () => copyToClipboard(btn.dataset.copy);
+      });
+      document.getElementById("use-for-similar").onclick = () => {
+        const simTab = document.querySelector('.tab[data-t="similar"]');
+        simTab.click();
+        document.getElementById("q").value = fileId;
+        currentTopK = PAGE_SIZE;
+        doSearch();
+      };
+      document.getElementById("use-for-dup").onclick = () => {
+        const dupTab = document.querySelector('.tab[data-t="dup"]');
+        dupTab.click();
+        document.getElementById("dup-file-id").value = fileId;
+        currentTopK = PAGE_SIZE;
+        doSearch();
+      };
       document.getElementById("open-full").onclick = async () => {
         try {
           await api.post(`/api/files/${fileId}/open`, {});
@@ -509,7 +653,24 @@ views.search = async (el) => {
     const qEl = document.getElementById("q");
     if (type === "text" || type === "image") body.query = qEl.value;
     if (type === "similar") body.file_id = parseInt(qEl.value, 10);
-    if (type === "dup") body.phash_threshold = parseInt(qEl.value, 10) || 6;
+    if (type === "dup") {
+      body.phash_threshold = parseInt(qEl.value, 10) || 6;
+      const dupFileIdEl = document.getElementById("dup-file-id");
+      const dupFileId = parseInt(dupFileIdEl.value, 10);
+      if (!isNaN(dupFileId)) body.file_id = dupFileId;
+    }
+    if (type === "meta") {
+      const name = document.getElementById("meta-name").value.trim();
+      const camera = document.getElementById("meta-camera").value.trim();
+      const after = document.getElementById("meta-after").value;
+      const before = document.getElementById("meta-before").value;
+      const driveLabel = document.getElementById("meta-drive").value;
+      if (name) body.name = name;
+      if (camera) body.camera = camera;
+      if (after) body.after = after;
+      if (before) body.before = before;
+      if (driveLabel) body.drive_label = driveLabel;
+    }
     try {
       const data = await api.post("/api/search", body);
       const results = data.results || [];

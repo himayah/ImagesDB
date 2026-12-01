@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import socket
 import sys
@@ -135,6 +136,14 @@ def _main() -> None:
             result = webview.windows[0].create_file_dialog(webview.FOLDER_DIALOG)
             return result[0] if result else None
 
+        def pick_file(self) -> str | None:
+            """画像検索タブの「ファイルを選択」ボタン(5.4章)用。"""
+            result = webview.windows[0].create_file_dialog(
+                webview.OPEN_DIALOG,
+                file_types=("Image Files (*.jpg;*.jpeg;*.png;*.bmp;*.gif;*.webp;*.tiff)", "All files (*.*)"),
+            )
+            return result[0] if result else None
+
         def confirm_and_exit(self) -> None:
             """サイドバーの「終了」ボタン、またはX([中断して終了]確認後)から呼ばれる。
             jobが実行中かどうかの確認はJS側で既に済んでいる前提で、ここでは
@@ -145,6 +154,31 @@ def _main() -> None:
     window = webview.create_window(
         "imgdb", f"http://127.0.0.1:{port}/", width=1200, height=800, js_api=Api()
     )
+
+    def _on_image_dropped(event) -> None:
+        """画像検索タブのドロップゾーン(5.4章)へのファイルドロップを処理する。
+        通常のHTML5 File APIではブラウザのセキュリティ上絶対パスが取得できないため、
+        pywebviewのDOM API(webview.dom、OSごとのネイティブドラッグ監視と連携して
+        ドロップされたFileオブジェクトに`pywebviewFullPath`を補う仕組み)を使う。
+        ここはPython側のイベントスレッドで実行されるため、取得したパスをフロントの
+        JSへ渡すにはevaluate_jsでCustomEventを発火するほかない(JSから直接は読めない)。"""
+        files = (event.get("dataTransfer") or {}).get("files") or []
+        paths = [f["pywebviewFullPath"] for f in files if f.get("pywebviewFullPath")]
+        if not paths:
+            window.evaluate_js("window.dispatchEvent(new CustomEvent('imgdb-image-drop-empty'))")
+            return
+        window.evaluate_js(
+            "window.dispatchEvent(new CustomEvent('imgdb-image-dropped', "
+            f"{{detail: {{path: {json.dumps(paths[0])}, multiple: {json.dumps(len(paths) > 1)} }} }}))"
+        )
+
+    def _setup_drag_and_drop() -> None:
+        from webview.dom import DOMEventHandler
+
+        window.dom.body.on("dragover", DOMEventHandler(lambda e: None, prevent_default=True))
+        window.dom.body.on("drop", DOMEventHandler(_on_image_dropped, prevent_default=True))
+
+    window.events.loaded += _setup_drag_and_drop
 
     def on_closing():
         """ウィンドウ右上のXが押された時の処理。実行中ジョブがあれば一旦閉じるのを

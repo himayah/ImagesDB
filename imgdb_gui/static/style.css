@@ -31,6 +31,18 @@ button.btn:disabled { background: #9ca3af; cursor: not-allowed; }
 input, select { padding: 6px 8px; border: 1px solid #ccc; border-radius: 4px; font-size: 13px; }
 label { font-size: 13px; display: block; margin: 8px 0 4px; }
 
+.mono { font-family: Consolas, "Courier New", monospace; }
+.btn-icon { background: #eef2ff; color: #2563eb; border: 1px solid #c7d2fe; border-radius: 4px;
+  padding: 1px 6px; font-size: 11px; cursor: pointer; margin-left: 6px; }
+.btn-icon:hover { background: #dbeafe; }
+
+/* file_idのようなID値は、ブラウザ既定の上下矢印(ステッパー)で1つずつ増減させる
+   使い方が無い(既定値からの見当たりで増減させても意味のあるIDに辿り着けない)ため
+   非表示にする(pHash距離の閾値のように増減が意味を持つ数値入力には付けたままにする)。 */
+input.no-spin::-webkit-outer-spin-button,
+input.no-spin::-webkit-inner-spin-button { -webkit-appearance: none; margin: 0; }
+input.no-spin[type=number] { -moz-appearance: textfield; }
+
 .progress-bar { height: 10px; background: #e5e7eb; border-radius: 6px; overflow: hidden; margin: 8px 0; }
 .progress-bar-fill { height: 100%; background: #2563eb; transition: width .2s; }
 
@@ -45,6 +57,10 @@ label { font-size: 13px; display: block; margin: 8px 0 4px; }
 .tabs { display: flex; gap: 6px; margin-bottom: 10px; }
 .tab { padding: 6px 12px; border-radius: 6px; cursor: pointer; background: #e5e7eb; font-size: 13px; }
 .tab.active { background: #2563eb; color: #fff; }
+
+.dropzone { border: 2px dashed #ccc; border-radius: 8px; padding: 24px; text-align: center; }
+.dropzone p { margin: 4px 0; }
+.dropzone.drag-active { border-color: #2563eb; background: #eff6ff; }
 
 .toast { position: fixed; bottom: 20px; right: 20px; background: #1f2937; color: #fff; padding: 10px 16px;
   border-radius: 6px; margin-top: 8px; font-size: 13px; max-width: 360px; }

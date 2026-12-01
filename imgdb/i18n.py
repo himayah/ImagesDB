@@ -69,6 +69,10 @@ _MESSAGES: dict[str, dict[str, str]] = {
         "en": "file_id not found",
         "ja": "file_idが見つかりません",
     },
+    "file_has_no_phash": {
+        "en": "This file has no perceptual hash (pHash) yet; run a scan first",
+        "ja": "このファイルには知覚ハッシュ(pHash)がありません(先にスキャンを実行してください)",
+    },
     "unknown_search_subcommand": {
         "en": "Unknown search subcommand",
         "ja": "不明なsearchサブコマンド",
