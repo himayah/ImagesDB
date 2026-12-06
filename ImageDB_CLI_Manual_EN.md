@@ -5,7 +5,7 @@
 User manual for "imgdb", the CLI (command-line tool) of the external HDD image management / similarity search system.
 
 > [!NOTE]
-> This manual is based on the specifications finalized in the [Basic Design](./ImageDB_BasicDesign_EN.md) (Rev.5) and [Detailed Design](./ImageDB_DetailedDesign_EN.md) (Rev.21). Phase 1 implementation (the imgdb core) is complete. If any discrepancy is found with actual behavior (error message wording, output format details, etc.), update this manual to match the real system. See the "Change Log" at the end for past revision history and rationale.
+> This manual is based on the specifications finalized in the [Basic Design](./ImageDB_BasicDesign_EN.md) (Rev.8) and [Detailed Design](./ImageDB_DetailedDesign_EN.md) (Rev.24). Phase 1 implementation (the imgdb core) is complete. If any discrepancy is found with actual behavior (error message wording, output format details, etc.), update this manual to match the real system. See the "Change Log" at the end for past revision history and rationale.
 
 ---
 

@@ -1,8 +1,8 @@
-# 外付けHDD画像管理・類似検索システム 詳細設計書(Rev.21)
+# 外付けHDD画像管理・類似検索システム 詳細設計書(Rev.24)
 
 [English version](./ImageDB_DetailedDesign_EN.md)
 
-基本設計書([ImageDB_BasicDesign.md](./ImageDB_BasicDesign.md) Rev.5)で確定した仕様に基づく詳細設計書。Phase1(imgdbパッケージ、CLI本体)・imgdb_gui(GUIラッパー)ともに実装済みで、試運転可能な段階にある。過去の検討経緯・各決定の背景は巻末の「変更履歴」を参照。
+基本設計書([ImageDB_BasicDesign.md](./ImageDB_BasicDesign.md) Rev.8)で確定した仕様に基づく詳細設計書。Phase1(imgdbパッケージ、CLI本体)・imgdb_gui(GUIラッパー)ともに実装済みで、試運転可能な段階にある。過去の検討経緯・各決定の背景は巻末の「変更履歴」を参照。
 
 ---
 
@@ -342,6 +342,13 @@ class VectorIndexCheckpointConfig:
     growth_ratio: float = 0.02    # 現在のベクトル数に対する比率で閾値を決める(下記参照)
 
 @dataclass
+class SharingConfig:
+    mode: Literal["owner", "readonly", "collaborative"] = "owner"   # 基本設計書21章
+    shared_dest: str | None = None   # mode=="collaborative"の場合の共有先パス(21.4章)
+    publish_recheck_delay_seconds: float = 10.0   # 版番号確保後の再確認までの待機時間
+                                                   # (クラウド同期フォルダでの残存競合対策、21.4章3項)
+
+@dataclass
 class AppConfig:
     ssd_root: Path
     clip: ClipConfig          # name, pretrained, device, batch_size, max_wait_ms, warmup_batches
@@ -350,18 +357,44 @@ class AppConfig:
     pipeline: PipelineConfig  # reader_threads, feature_backend, feature_workers, queue_sizes
     hashing: HashingConfig    # content_hash_algo='blake3', phash_hash_size
     lifecycle: LifecycleConfig
+    sharing: SharingConfig    # mode='owner'|'readonly'|'collaborative'(基本設計書21章)
     # 登録済みドライブはconfig.yamlでは持たず、metadata.dbのdrivesテーブルで管理する
     # (基本設計書10章)。AppConfigにdrivesフィールドは存在しない。
 ```
 
 **チェックポイント頻度(`vector_index.checkpoint`)**: インデックスへの書込みを永続化する間隔は、`every_n_vectors`件を固定の閾値として使うのではなく、`max(every_n_vectors, 現在のベクトル数 × growth_ratio)`を閾値とする。インデックスが成長するにつれて永続化1回あたりの書込み量(索引全体の再シリアライズ)も大きくなるため、固定の件数間隔のままだと累積の書込みI/O量がインデックス規模の2乗で増大する。閾値を現在件数に比例させることで、累積I/O量をインデックス規模に対して線形に抑える。小規模なインデックスでは`every_n_vectors`が下限として働き、クラッシュ時の再処理(redo)範囲が過度に大きくなることはない。
 
+**読み取り専用プロファイル(`sharing.mode == "readonly"`、基本設計書21章・計画)**: `load_config()`は、`mode == "readonly"`の場合、`HF_HOME`/`TORCH_HOME`を`cfg.models_dir`(=`ssd_root/models`)ではなく、固定のローカル専用ディレクトリ(`~/.imgdb/shared_cache/{huggingface,torch}`)へ設定し、`ssd_root`配下には一切ディレクトリを作成・書込みしない。理由: `ssd_root`が共有ドライブ・クラウドストレージの同期フォルダを指す運用を想定しており、各閲覧者のCLIPモデルキャッシュ(数百MB〜)を共有先へ書き込んでしまうと、共有ストレージの消費・クラウド同期対象の肥大化・複数閲覧者間での書込み競合を招くため。モデルキャッシュはモデル名・版数単位で内容が決まり閲覧者間で共有しても問題ないため、プロファイルごとに分けず単一のローカル専用ディレクトリに統一する。`logs_dir`(現状ロギングに未使用、8.1章のプロパティのみ)についても、将来ファイル出力を追加する場合は同様にローカル専用ディレクトリへ切り替えること。
+
+**共同編集プロファイル(`sharing.mode == "collaborative"`、基本設計書21章・計画)**: `ssd_root`自体は`"owner"`と同じくローカルのPC/外付けSSD上にあり(共有先を直接指すのではない)、`sharing.shared_dest`に共有先パスを別途持つ。モデルキャッシュのリダイレクトは行わない(`"readonly"`と異なり、通常のスキャン・推論をローカルで行うプロファイルであるため)。ローカルの`metadata.db`に、直近でチェックアウト/公開した共有先の履歴版番号を保持する1行限りの状態テーブル`sync_state(shared_dest TEXT, base_seq INTEGER, publisher_id TEXT)`を新設し、`imgdb share checkout`/`imgdb share publish`(8.7章)がこれを読み書きする。`publisher_id`はプロファイル初回チェックアウト時に生成するランダムなUUIDで、公開履歴(21.4章)に記録する発行者識別、および21.4章3項のタイブレークの決定的な基準に使う。
+
+あわせて、チェックアウト/公開成功時点の`files`/`drives`の内容を軽量に保持するテーブル`checkout_baseline_files(file_id, content_hash, status, canonical_file_id)`・`checkout_baseline_drives(drive_id, volume_guid, subpath)`を新設する(基本設計書21.4章)。公開直前の差分計算(8.7章の`check_and_merge`)はこの基準テーブルと現在の`files`/`drives`を比較するだけで行う。thumbnails.dbは複製しない(file_id・content_hash・状態列のみの軽量なテーブルであり、1000万件規模でも数百MB程度に収まる)。チェックアウト/公開が成功するたびに最新状態へ置き換える1世代分のみを保持し、履歴として積み上げない。
+
 ### 8.2 db/metadata.py
 
 ```python
+# 基本設計書21.3章・計画。グローバルID計算の共通関数(migrate_ids(8.7章)・
+# register_drive/insert_file(移行済みDBの場合、下記)の両方から呼ばれる)。
+def compute_drive_id(volume_guid: str, subpath: str, salt: int = 0) -> int:
+    """(volume_guid, subpath, salt)から決定的なハッシュ値を計算し、faissが要求する
+    int64の範囲に収める(64bitへの切り詰め)。salt=0が既定。衝突時のみ呼び出し側が
+    saltを変えて再計算する(下記)。"""
+
+def compute_file_id(volume_guid: str, subpath: str, rel_path: str, salt: int = 0) -> int:
+    """(volume_guid, subpath, rel_path, salt)から決定的なハッシュ値を計算する。
+    衝突確率はごくわずか(数百万〜1000万件規模で数十万分の1程度、基本設計書21.5章)
+    だが、呼び出し側(register_drive/insert_file/migrate_ids)は既存行との衝突を
+    確認し、衝突時のみsaltを1増やして再計算する(無衝突時は常にsalt=0の結果を使うため、
+    同じ入力からは常に同じIDが決定的に得られる)。"""
+
 class MetadataDB:
     def register_drive(self, volume_guid: str, label: str, capacity_bytes: int,
-                        subpath: str = "") -> int: ...
+                        subpath: str = "") -> int:
+        """グローバルID移行済みのDB(基本設計書21.3章)では、drive_idをAUTOINCREMENTに
+        任せず、compute_drive_id(volume_guid, subpath)で計算してから挿入する。
+        計算結果が既存の別の(volume_guid, subpath)の行と衝突していた場合のみ、
+        saltを変えて再計算する(ローカル内の衝突、移行ツールと同じ対策を恒常的に適用する、
+        基本設計書21.5章)。未移行のDB(既定)では従来どおりAUTOINCREMENTに任せる。"""
     def resolve_drive_root(self, volume_guid: str, subpath: str) -> Path | None: ...
     def rename_drive(self, drive_id: int, new_label: str) -> None:
         """新しいラベルが別のdrive_idで既に使われている場合は呼び出し側
@@ -378,7 +411,12 @@ class MetadataDB:
         """new_canonical_file_id.canonical_file_id を NULL にし、
         同じグループの他の行のcanonical_file_idをnew_canonical_file_idへ更新する。"""
     def insert_file(self, drive_id: int, rel_path: str, stat: os.stat_result,
-                     content_hash: str, canonical_file_id: int | None) -> int: ...
+                     content_hash: str, canonical_file_id: int | None) -> int:
+        """グローバルID移行済みのDBでは、file_idをAUTOINCREMENTに任せず、
+        compute_file_id(volume_guid, subpath, rel_path)で計算してから挿入する
+        (volume_guid/subpathはdrive_idから解決する)。register_driveと同様、
+        既存行との衝突時のみsaltを変えて再計算する。未移行のDBでは従来どおり
+        AUTOINCREMENTに任せる(基本設計書21.3章・21.5章)。"""
     def update_feature_result(self, file_id: int, phash: str, width: int,
                                height: int, exif: dict) -> None: ...
     def set_status(self, file_id: int, status: str) -> None:
@@ -638,6 +676,168 @@ def run_backup(cfg: AppConfig, dest: Path,
 ```
 
 ```python
+# ops/share.py(基本設計書21章・計画。現時点では未実装)
+def publish_share(cfg: AppConfig, dest: Path) -> ShareResult:
+    """`imgdb share publish --dest <dest>`の実体。`dest`配下に、`cfg.ssd_root`と
+    同一のディレクトリ構成(`db/metadata.db`・`db/thumbnails.db`・`index/`)で
+    スナップショットをアトミックに書き出す。閲覧者はこの`dest`をそのまま
+    `paths.ssd_root`に指定した`sharing.mode: "readonly"`のconfig.yamlを
+    用意するだけで閲覧できる(AppConfigのパス解決プロパティは無改修)。
+
+    run_backup()(本章)と同じ`_vacuum_into_atomic`/`_copy_atomic`ヘルパーを
+    再利用し、個々のファイルはVACUUM INTO(metadata.db/thumbnails.db)または
+    tmp名へのコピー+`os.replace`(index/配下、`imgdb.lock`を除く)でアトミックに
+    置き換える。run_backup()と同様にVACUUM INTOは排他ロックを要求しないため、
+    scan実行中でも整合性のあるスナップショットを公開できる(本章のrun_backup
+    docstring、基本設計書14章)。
+
+    run_backup()とは目的・出力先のディレクトリ構成が異なる独立したコマンドで
+    ある。run_backup()はdest直下にフラットに書き出す(災害対策用バックアップ、
+    `dest`をそのまま`ssd_root`として開くことは想定しない)のに対し、
+    publish_share()は`dest/db/...`・`dest/index/...`という`ssd_root`と
+    同一レイアウトで書き出す(共有先をそのまま開けることを想定する)。
+    この違いにより、既存のrun_backup()の出力形式・タスクスケジューラでの
+    週次運用には一切影響を与えない。
+
+    cfg.sharing.mode == "owner"の場合はここで説明したとおりの単純な上書き公開
+    のみを行う。cfg.sharing.mode == "collaborative"の場合は、公開前に
+    check_and_merge()(下記)による差分計算・競合検知・自動マージ/部分除外判定を
+    行い、claim_seq()(下記)による版番号の確保を経て書き出す(21.4章)。
+    "readonly"の場合は呼び出し側(cli.py)が実行前にReadOnlyModeError(9章)で
+    拒否するため、この関数自体には到達しない。
+
+    既知の限界(基本設計書21.5章): `db/metadata.db`・`db/thumbnails.db`・
+    `index/`の複数ファイルを横断したアトミック性は持たない(個々のファイルは
+    アトミックに置き換わるが、複数ファイル全体としては一瞬だけ新旧が混在する
+    可能性がある)。クラウド同期フォルダ上でのこの限界への対応は運用上の
+    注意に留める(コードでは解決しない、基本設計書21.5章)。"""
+
+def checkout_share(cfg: AppConfig, dest: Path) -> CheckoutResult:
+    """`imgdb share checkout --dest <dest>`の実体(`"collaborative"`モードの
+    初回セットアップ)。`dest`配下の現在のスナップショットをローカルの
+    `cfg.ssd_root`へコピーし、`dest/history/`(下記ShareHistory)の現在の
+    最大版番号を`sync_state.base_seq`としてmetadata.dbへ記録する。同時に
+    現在の`files`/`drives`の内容を`checkout_baseline_files`/
+    `checkout_baseline_drives`(8.1章)へ保存する(公開直前の差分計算に使う、
+    下記check_and_merge)。同時にconfig.yamlの`sharing.mode`を
+    `"collaborative"`へ書き換え、`sharing.shared_dest`に`dest`を設定する。
+
+    `dest/history/`がまだ存在しない場合(そのdestへの最初の参加者)も
+    特別扱いはしない。base_seq=0とみなし、ローカルの既存DBをそのまま
+    下記claim_seq(dest, 1, entry)の対象としてpublish_share()と全く同じ経路で
+    版番号1の確保を試みる。これにより、複数人がほぼ同時に同じ空のdestへ
+    チェックアウトを試みても、実際に版番号1を確保できるのは一方だけになる
+    (「履歴が無いことの確認」と「自分が最初を名乗る」の間にアトミック性が
+    無い、という21.2章でクラウド同期ベースのセマフォ方式を排除した理由と
+    同種のレースが、チェックアウトの入口にだけ特別扱いとして残ることを
+    避ける)。claim_seqが失敗した場合(他の参加者が先に版番号1を確保した
+    場合)は、その時点の最新スナップショットを土台としてコピーをやり直す。
+
+    事前条件: ローカルDBが21.3章のグローバルID(file_id/drive_id)へ既に
+    移行済みであること(未移行の場合はConfigErrorで拒否し、先に
+    `imgdb maintenance migrate-ids`の実行を案内する)。"""
+
+@dataclass
+class ShareHistoryEntry:
+    seq: int                       # 公開の版番号(1から始まる連番)。history/<seq>.jsonのファイル名と一致
+    base_seq: int                  # この公開時点での土台の版番号
+    publisher_id: str              # 公開したプロファイルのsync_state.publisher_id
+    published_at: str              # ISO8601(参考情報。タイブレークの基準には使わない、下記)
+    added_content_hashes: list[str]     # 新規追加されたファイルのcontent_hash
+    changed_content_hashes: list[str]   # 状態が変化した既存ファイルのcontent_hash
+    added_drive_guids: list[str]        # 新規登録されたドライブのvolume_guid
+
+def claim_seq(dest: Path, seq: int, entry: ShareHistoryEntry) -> bool:
+    """`dest/history/<seq>.json`を排他的に新規作成する(一時ファイルへ書いてから
+    対象ファイル名への`os.replace`を試み、既に同名のファイルが存在する場合は
+    `FileExistsError`相当で失敗する)。成功時はTrue(版番号`seq`の確保に成功)、
+    失敗時はFalseを返す。
+
+    公開履歴を単一の追記ログではなく版番号ごとの個別ファイルにしているのは、
+    この関数1つに「版番号を名乗る」という操作をアトミックな新規作成として
+    一本化するためである。`publish_share()`の通常の公開・自動マージの再試行、
+    および`checkout_share()`の初回ブートストラップ(版番号1の確保)は、
+    いずれも例外扱いの経路を持たず、この関数だけを通じて版番号を確保する。
+
+    NAS/SMB等の本物の共有ファイルシステムでは、ファイル作成の成否がそのまま
+    確定的な競合判定になる。クラウド同期フォルダは結果整合のため、2つの
+    作成が一時的に両方成功したように見える(同期時に競合コピーとして分岐する)
+    余地が残る。この残存ケースは`check_and_merge()`側の再確認ロジック
+    (下記)で扱う。"""
+
+def check_and_merge(cfg: AppConfig, dest: Path) -> MergeDecision:
+    """`"collaborative"`モードのpublish_share()が公開直前に呼ぶ。
+
+    **差分計算**: ローカルの現在の`files`/`drives`テーブルと、チェックアウト/
+    前回公開成功時に保存した`checkout_baseline_files`/`checkout_baseline_drives`
+    (8.1章)を比較し、`added_content_hashes`/`changed_content_hashes`/
+    `added_drive_guids`を求める。スキャンによる追加だけでなく、
+    `confirm-delete`による状態変化やcanonical委譲も同じ比較で等しく捕捉できる
+    (`scan_sessions`の集計はこれらを網羅できないため不採用、基本設計書21.4章)。
+
+    `dest/history/`を読み、`sync_state.base_seq`より新しいエントリが無ければ
+    `claim_seq(dest, base_seq+1, entry)`を試みる。成功すれば
+    `MergeDecision(action="publish")`を返す。
+
+    claim_seqが失敗した場合、またはチェック時点で既に新しいエントリが
+    あった場合は、新しいエントリ群の`added_content_hashes`/
+    `changed_content_hashes`/`added_drive_guids`の和集合と自分の差分を比較する。
+    - 重なりが無ければ`MergeDecision(action="merge")`(21.3章のグローバルID
+      により、IDの振り直しなしに新しいtipのスナップショットへ自分の新規行を
+      そのまま合算できる)
+    - 重なりがあれば、重なった`content_hash`集合(`conflicting_hashes`)**だけ**
+      を自分の差分から除外し、`MergeDecision(action="partial_merge",
+      conflicting_hashes=[...])`を返す。除外後に残る差分が無い(自分の差分の
+      全部が重なっていた)場合は`MergeDecision(action="partial_merge",
+      conflicting_hashes=[...], remaining_empty=True)`を返し、公開するものが
+      無いことを呼び出し側に伝える(21.4章2項)
+
+    publish_share()は"publish"/"merge"/"partial_merge"(remaining_emptyでない
+    場合)のいずれでも、除外分を除いた差分を新しい版番号でclaim_seqする。
+    claim_seqが成功した場合でも、`cfg.sharing.publish_recheck_delay_seconds`
+    (既定10秒、8.1章)待った後に同じ`seq`のファイルをもう一度読み直し、
+    自分が書いた内容と異なっていれば(クラウド同期フォルダがこの間に競合コピーを
+    生成した場合)、**`publisher_id`の文字列比較のような決定的な基準**
+    (`published_at`のようなウォールクロックには依存しない)でどちらを有効とするか
+    機械的に決める。負けた側は何も変更せず終了し、次回の`check_and_merge()`
+    呼び出しで新しいtipを土台として上記のmerge/partial_merge判定を再実行する。
+    "partial_merge"かつ`remaining_empty=True`の場合は何も書き出さず、
+    `sync_state`も更新しない(除外された`conflicting_hashes`のみを呼び出し元
+    経由で利用者へ伝える)。"""
+```
+
+```python
+# ops/idmigrate.py(基本設計書21.3章・計画。現時点では未実装)
+def migrate_ids(cfg: AppConfig) -> IdMigrationResult:
+    """`imgdb maintenance migrate-ids`の実体。既存のローカル連番ID
+    (`files.file_id`・`drives.drive_id`、いずれも`INTEGER PRIMARY KEY
+    AUTOINCREMENT`)を、21.3章のグローバルID(`drives.volume_guid`+`subpath`、
+    `files`は`volume_guid`+`subpath`+`rel_path`から決定的に計算した64bit値)へ
+    付け替える1回限りの移行処理。再スキャンは行わない。
+
+    手順: ①drives・filesの全行を読み、db/metadata.pyの`compute_drive_id`/
+    `compute_file_id`(8.2章。衝突検出時のsalt再計算を含む、以後の通常運用で
+    `register_drive`/`insert_file`が使うのと同じ共通関数)で新IDを計算して
+    旧ID→新IDの対応表を作る。②新しい
+    metadata.dbを別ファイルとして構築し、`files.drive_id`・
+    `files.canonical_file_id`等の参照を対応表に従って付け替える。
+    `canonical_file_id`の選定も、発見順ではなく「同じcontent_hashを持つ
+    候補群の中で新file_idが最小」という決定的な基準へ再計算する(21.3章)。
+    ③faissインデックスの全ベクトルを`iter_reconstruct`で読み出し、
+    対応表で変換したIDで新しいインデックスへ`add_with_ids`し直す
+    (`index migrate`(8.5章)のバックエンド移行と同じ「全件読み出し→
+    新IDで入れ直し」の手順を再利用する)。`vectors.wal`も同様にID変換して
+    書き直す。④`thumbnails.db`は`content_hash`キーのため変更しない。
+    ⑤検証(新DBの行数・検索結果が旧DBと一致することを確認)後、
+    `os.replace`で新metadata.db・新インデックスへ原子的に切り替える。
+
+    `ops/lock.py`の排他ロックを処理開始時に取得する(構造を書き換える操作
+    のため)。検証に失敗した場合は旧DB・旧インデックスを一切変更せず終了する
+    (config relocate-ssdと同様の「検証成功時のみ切替、失敗時は移行元が無傷」
+    という安全性、8.6章)。"""
+```
+
+```python
 # ops/licenses.py
 @dataclass
 class ThirdPartyPackage:
@@ -677,10 +877,13 @@ def acquire_exclusive_lock(ssd_root: Path) -> Iterator[None]:
     OSがプロセス終了時にファイルハンドルを回収してロックを解放するため、
     手動でのロック解除やimgdb.lockファイルの削除は不要(そのファイル自体は
     常に存在してよい無害な0バイトマーカーであり、ロック保持者がいなければ
-    単なる空ファイル)。backup run・maintenance gc-thumbnails/check-consistency/
-    review-missing、drives rename、各dry-runはfaissインデックス本体を
-    書き換えないため対象外とし、scan実行中でも並行実行できる性質
-    (backup run・基本設計書14章)を損なわない。"""
+    単なる空ファイル)。backup run・share publish(基本設計書21章・計画)・
+    maintenance gc-thumbnails/check-consistency/review-missing、drives rename、
+    各dry-runはfaissインデックス本体を書き換えないため対象外とし、scan実行中
+    でも並行実行できる性質(backup run・基本設計書14章)を損なわない。
+    一方、share checkout・maintenance migrate-ids(いずれも基本設計書21章・
+    計画)はローカルのfaissインデックス本体を書き換えるため、scan等と同様に
+    このロックを処理開始前に取得する。"""
 ```
 
 faissインデックス・`vectors.wal`はSQLiteと異なり複数プロセスからの同時書込みに対する保護を持たない。GUIラッパー(ImageDB_GUI_Design.md)がimgdb CLIを`subprocess`として起動する構成では、GUI自身が強制終了された場合に子プロセスがOSに孤立して残り続け、GUI再起動後にその存在を知る手段が無いまま利用者が新たな書込み操作を開始してしまう恐れがある。本ロックはそのような多重起動を検出してfaissインデックスの破損を防ぐための最終防御であり、GUI側の対策(GUIラッパー設計書のWindows Job Object採用)と合わせて二重に保護する。
@@ -755,6 +958,9 @@ class AlreadyRunningError(ImgDBError): pass   # 同一ssd_rootへのscan/index m
 class RelocationError(ImgDBError): pass       # config relocate-ssdの移行先検証失敗
                                                # (空でない/空き容量不足/移行元と同一パス)、
                                                # またはコピー後の整合性検証失敗。ops.relocate.relocate_ssd_root()が発生させる
+class ReadOnlyModeError(ImgDBError): pass     # sharing.mode=="readonly"のconfig.yamlに対して
+                                               # 書込み系サブコマンドが指定された
+                                               # (基本設計書21章・計画)。cli.pyのmain()が発生させる
 ```
 
 - ロガーはモジュール単位(imgdb.scan, imgdb.pipeline, imgdb.search 等)
@@ -765,6 +971,8 @@ class RelocationError(ImgDBError): pass       # config relocate-ssdの移行先�
 - `GpuNotAvailableError`はCLIPモデルをロードする直前(load_clip_model()内)でのみ判定する遅延チェック。`drives`/`maintenance`/`backup`/`index status`/`status`等、CLIPを使わないコマンドでは判定自体が行われないため、GPU非搭載機でも支障なく動作する
 - `AlreadyRunningError`は処理開始前(パイプライン起動・インデックス移行・削除実行・移行コピー開始のいずれも始める前)に判定するため、ロック競合時はDB・faissインデックスへの書込みが一切発生しない状態で即座に終了する
 - `RelocationError`はコピー開始前(移行先検証)またはコピー完了後(整合性検証)のいずれかの境界でのみ判定し、コピーの最中に判定することはない。いずれの場合も移行元のconfig.yaml・DB・faissインデックスには一切書き込みが発生しない(8.7章のops/relocate.py参照)
+- `ReadOnlyModeError`(基本設計書21章・計画)は`main()`がサブコマンドを解析した直後、処理を何も開始する前に一元的に判定する(個々のops/*.pyやハンドラ側では判定しない)。このため、読み取り専用プロファイルに対して書込み系コマンドを実行しても、DB・faissインデックス・config.yamlへの書込みは一切発生しない(終了コード7、10.1章)。終了コード6(`AlreadyRunningError`)とは独立した判定であり、両方に該当する状況は起こらない(読み取り専用プロファイルではこれらのコマンド自体が常に即時拒否されるため、ロック取得の機会自体が無い)。`sharing.mode == "collaborative"`はローカルで通常の書込みを行うプロファイルであり、このエラーの対象ではない(`"readonly"`のみが対象)
+- `sharing.mode == "collaborative"`を指定したプロファイルのローカルDBが21.3章のグローバルIDへ未移行の場合は、既存の`ConfigError`を再利用して起動直後に拒否する(新しい例外クラスは設けない。「設定と実体の不整合」という点で既存のConfigErrorの用途と同種のため)。`imgdb share publish`が21.4章の判定で競合を検出し、競合した分(`conflicting_hashes`)だけを除外して残りを公開・マージする場合(全てが競合して何も公開するものが無い場合を含む)は、エラーではなく正常な結果(終了コード3、10.1章)として扱う(scanの「一部スキップ」等、既存の終了コード3の用法と揃える)
 - `scan`・`config relocate-ssd`はいずれも起動直後に、Windows環境でのみ存在する`signal.SIGBREAK`を`signal.default_int_handler`(`Ctrl+C`=`SIGINT`受信時にPythonが内部で使う、`KeyboardInterrupt`を発生させる標準関数)へ割り当てる。対話シェルから直接実行した場合は何も変わらない(`Ctrl+C`は元からこの経路を通る)。GUIラッパー(`CREATE_NO_WINDOW`+`CREATE_NEW_PROCESS_GROUP`で起動したコンソールを持たないサブプロセス)が`CTRL_BREAK_EVENT`を送った場合も、これにより全く同じ`KeyboardInterrupt`経路(`scan`は8.3章の再開性保証、`config relocate-ssd`は8.7章の二段階ガード)へ合流する。`config relocate-ssd`は`SIGINT`(対話シェルでの誤操作防止、二段階)と`SIGBREAK`(GUIは確認ダイアログを経てから送るため即時)でガードの強さを区別する(8.7章のops/relocate.py参照)
 - GUIがCLIサブプロセスを起動する際は、`sys.executable`ではなく`sys._base_executable`(Python 3.12のvenv特有の中継バイナリ=venvlauncherを介さない実体のpython.exe)を直接起動する(`imgdb_gui/pyexec.py`)。`sys.executable`で起動すると中継バイナリがもう1段子プロセスを起動してしまい、`imgdb.cli`本体(≒SIGBREAKハンドラの登録先)が「孫」プロセスになってしまうため、GUIが`CREATE_NEW_PROCESS_GROUP`で直接起動したつもりの「子」プロセスへ`CTRL_BREAK_EVENT`を送っても、実際にSIGBREAKハンドラを持つ孫プロセスには届かない。
 
@@ -809,31 +1017,38 @@ imgdb = "imgdb.cli:main"
 
 **表示言語(`imgdb/i18n.py`)**: `print()`で出力する進捗・結果メッセージ、および各モジュール(`scan/runner.py`・`ops/*.py`・`vectorindex/migrate.py`・`db/metadata.py`・`config.py`・`ui/html_export.py`)が送出する例外のmessageは、キー付きの辞書(`_MESSAGES: dict[str, dict[str, str]]`、言語ごとの文言)を介して取得する。`main()`はargparseでの解析直後に`set_lang(args.lang)`をプロセスグローバルに一度だけ呼び、以降は`t(key, **kwargs)`で現在の言語の文言を取得する。英語版Windows環境でも素直に動作するよう既定は`en`とした。内部コメント・docstringは翻訳対象としない(ユーザーには表示されないため)。GUIラッパー(`imgdb_gui/app.py`)も同じ`--lang`・同じ`imgdb.i18n`モジュールを使い、GUIが起動するCLIサブプロセスにも同じ`--lang`をそのまま渡す(GUIラッパー設計書6章・10章)。
 
-**出力形式の一般原則**: *読み取り専用の全コマンド*(表に◆で示す)は`--format table|json`を持つ(既定`table`)。操作系コマンド(scan, drives register/rename/delete, maintenance confirm-delete/gc-thumbnails, backup run, index migrate, config relocate-ssd)は結果が成否(終了コード)に尽きるため対象外。JSON出力の具体的なスキーマは10.3章で定義する。この原則はGUIラッパー(ImageDB_GUI_Design.md)が標準出力のテキストをパースせずに結果を描画できるようにするため採用した。
+**出力形式の一般原則**: *読み取り専用の全コマンド*(表に◆で示す)は`--format table|json`を持つ(既定`table`)。操作系コマンド(scan, drives register/rename/delete, maintenance confirm-delete/gc-thumbnails/migrate-ids, backup run, index migrate, config relocate-ssd, share checkout/publish(基本設計書21章・計画))は結果が成否(終了コード)に尽きるため対象外。JSON出力の具体的なスキーマは10.3章で定義する。この原則はGUIラッパー(ImageDB_GUI_Design.md)が標準出力のテキストをパースせずに結果を描画できるようにするため採用した。
 
 | コマンド | 主な引数 | 終了コード |
 |---|---|---|
-| drives register | --path(ドライブのルート、または任意のフォルダ), --label | 0=成功, 2=パス不正 |
+| drives register | --path(ドライブのルート、または任意のフォルダ), --label | 0=成功, 2=パス不正, 7=sharing.mode=="readonly"のプロファイルで実行 |
 | drives list ◆ | --format table\|json | 0 |
-| drives rename | --drive-id, --label(新しい表示名) | 0=成功, 2=drive_id未登録またはラベル重複 |
-| drives delete | --drive-id, --yes(無指定ならdry-runで対象件数のみ表示), --format table\|json(dry-run・実行結果の件数表示用) | 0=成功(dry-run含む), 2=drive_id未登録, 6=--yes指定時のみ、他の書込み操作が実行中 |
-| scan --drive &lt;label&gt; または --drive-id &lt;id&gt; | --full(明示フルスキャン), --quiet(進捗1行表示を抑制) | 0=成功, 1=利用者によるCtrl+C中断, 2=--drive/--drive-idが未登録, 3=一部スキップあり, 4=ドライブ/フォルダ未接続, 5=GPU利用不可, 6=他の書込み操作が実行中 |
+| drives rename | --drive-id, --label(新しい表示名) | 0=成功, 2=drive_id未登録またはラベル重複, 7=sharing.mode=="readonly"のプロファイルで実行 |
+| drives delete | --drive-id, --yes(無指定ならdry-runで対象件数のみ表示), --format table\|json(dry-run・実行結果の件数表示用) | 0=成功(dry-run含む), 2=drive_id未登録, 6=--yes指定時のみ、他の書込み操作が実行中, 7=--yes指定時のみ、sharing.mode=="readonly"のプロファイルで実行 |
+| scan --drive &lt;label&gt; または --drive-id &lt;id&gt; | --full(明示フルスキャン), --quiet(進捗1行表示を抑制) | 0=成功, 1=利用者によるCtrl+C中断, 2=--drive/--drive-idが未登録, 3=一部スキップあり, 4=ドライブ/フォルダ未接続, 5=GPU利用不可, 6=他の書込み操作が実行中, 7=sharing.mode=="readonly"のプロファイルで実行 |
 | search text/image/similar/dup/meta ◆ | --top-k, --after, --camera, --phash-threshold, --format table\|json | 0, 1, 2=search imageで指定した画像が存在しない/読み込めない, 5=GPU利用不可(text/image/similarのみ。dup/metaはCLIP不使用のため対象外) |
 | export --query-id --out | (検索結果のHTML出力。生成されたHTMLをブラウザで開く行為自体は人間が行うものであり、CLI一貫性の対象外とする) | 0, 1 |
 | maintenance check-consistency ◆ | --format table\|json | 0=問題なし, 3=問題検出(ログ参照) |
 | maintenance review-missing ◆ | --retention-days(既定はlifecycle.missing_retention_days), --format table\|json。**読み取り専用**、何も変更しない | 0 |
-| maintenance confirm-delete | --file-id(複数指定可) または --all-reviewed のいずれか必須、--yes(無指定ならdry-runで対象一覧のみ表示) | 0=成功(dry-run含む), 1=対象なし, 2=引数不正(--file-id/--all-reviewedどちらも未指定), 6=--yes指定時のみ、他の書込み操作が実行中 |
-| maintenance gc-thumbnails | (孤立サムネイルの削除) | 0 |
+| maintenance confirm-delete | --file-id(複数指定可) または --all-reviewed のいずれか必須、--yes(無指定ならdry-runで対象一覧のみ表示) | 0=成功(dry-run含む), 1=対象なし, 2=引数不正(--file-id/--all-reviewedどちらも未指定), 6=--yes指定時のみ、他の書込み操作が実行中, 7=--yes指定時のみ、sharing.mode=="readonly"のプロファイルで実行 |
+| maintenance gc-thumbnails | (孤立サムネイルの削除) | 0, 7=sharing.mode=="readonly"のプロファイルで実行 |
+| maintenance migrate-ids(基本設計書21.3章・計画) | (ローカルDBをグローバルIDへ1回限り移行。`"collaborative"`モードの前提条件) | 0=成功, 1=検証失敗(移行元は無傷), 6=他の書込み操作が実行中, 7=sharing.mode=="readonly"のプロファイルで実行 |
 | backup run | --dest(既定はconfig.yamlのbackup.dest), --tier 1\|2\|all(既定1) | 0=成功, 1=コピー失敗, 2=引数不正(--dest未解決) |
-| index status ◆ / migrate --to | --format table\|json(statusのみ。migrateは操作系のため対象外) | 0, 1, migrateのみ6=他の書込み操作が実行中 |
+| share checkout --dest &lt;path&gt;(基本設計書21.4章・計画) | --dest(共有先フォルダ) | 0=成功(sharing.mode を collaborative へ切替), 1=コピー失敗, 2=引数不正(--dest未指定)またはローカルDBがグローバルID未移行, 6=他の書込み操作が実行中 |
+| share publish --dest &lt;path&gt;(基本設計書21章・計画) | --dest(既定はsharing.shared_dest) | 0=成功(公開または自動マージ、競合なし), 1=コピー失敗, 2=引数不正(--dest未指定), 3=collaborativeモードで競合検出・競合した分だけ除外して公開(全て競合した場合は何も公開されない、21.4章), 6=他の書込み操作が実行中, 7=sharing.mode=="readonly"のプロファイルで実行 |
+| index status ◆ / migrate --to | --format table\|json(statusのみ。migrateは操作系のため対象外) | 0, 1, migrateのみ6=他の書込み操作が実行中, migrateのみ7=sharing.mode=="readonly"のプロファイルで実行 |
 | status ◆ | --format table\|json。実行中のscan_sessionがあれば進捗も表示する | 0 |
 | licenses ◆ | --format table\|json。config.yamlの有無・妥当性に関わらず実行できる(config読込より前に処理する) | 0 |
 | config validate ◆ | --config(省略時は10.0.1章の探索順序)、--format table\|json | 0=有効, 2=ConfigError(詳細をメッセージ表示) |
-| config relocate-ssd --dest &lt;path&gt; | --dest(移行先フォルダ) | 0=成功(切替完了), 1=コピー失敗または整合性検証失敗【RelocationError、destはそのまま残り移行元は無傷】, 2=移行先が不正(空でない/空き容量不足/移行元と同一)【RelocationError】, 3=利用者が中断(二段階Ctrl+Cガード、移行元は無傷・次回は最初から), 6=他の書込み操作が実行中 |
+| config relocate-ssd --dest &lt;path&gt; | --dest(移行先フォルダ) | 0=成功(切替完了), 1=コピー失敗または整合性検証失敗【RelocationError、destはそのまま残り移行元は無傷】, 2=移行先が不正(空でない/空き容量不足/移行元と同一)【RelocationError】, 3=利用者が中断(二段階Ctrl+Cガード、移行元は無傷・次回は最初から), 6=他の書込み操作が実行中, 7=sharing.mode=="readonly"のプロファイルで実行 |
 
 > 終了コード6(`AlreadyRunningError`、8.7章のops/lock.py)は、`scan`/`index migrate`/`maintenance confirm-delete --yes`/`drives delete --yes`/`config relocate-ssd`が同一`ssd_root`に対して多重起動された場合に、処理を一切開始せず即座に返す。`backup run`・`maintenance gc-thumbnails`/`check-consistency`/`review-missing`・`drives register`/`list`/`rename`はこの対象外であり、`scan`実行中に実行しても従来通りブロックされない。`drives rename`・`drives delete`のdry-run(--yes無し)はDB書込みを一切行わないためロック対象外。
 >
 > `config relocate-ssd`の終了コード1〜3はいずれも「移行元データは無傷」という点で共通する。1と2はコピー自体が始まらない、または始まってもconfig.yamlを切り替える前に止まるケース、3は利用者自身が明示的に(二段階Ctrl+Cガードを経て)中断したケースである。中断・失敗後にdestへ残った不完全なコピーは、同じ`--dest`で再実行すれば自動的に消去されて最初からやり直される(8.7章のops/relocate.py)。
+>
+> 終了コード7(`ReadOnlyModeError`、9章・基本設計書21章・計画)は、`sharing.mode: "readonly"`のconfig.yamlに対して書込み系コマンド(drives register/rename/delete、scan、maintenance confirm-delete/gc-thumbnails/migrate-ids、index migrate、config relocate-ssd、share publish)を実行した場合に、処理を一切開始せず即座に返す。`backup run`・`drives list`・`search *`・`maintenance check-consistency`/`review-missing`・`index status`・`status`・`licenses`・`config validate`は読み取り専用操作であり、`sharing.mode`の値に関わらず常に実行できる。終了コード6(多重起動)とは独立した判定であり、両方に該当する状況は起こらない(読み取り専用プロファイルではこれらのコマンド自体が常に即時拒否されるため、ロック取得の機会自体が無い)。`share checkout`はそもそも`"readonly"`プロファイルに対する操作ではないため終了コード7の対象に含めない。
+>
+> 終了コード3は`share publish`では「collaborativeモードで公開直前に競合を検出し、競合した分(`conflicting_hashes`)だけを取り込まずに除外した」ことを示す(21.4章)。除外されなかった分は正常に公開・自動マージされる(全ての差分が競合した場合のみ、公開するものが無いため共有先は変更されない)。いずれもエラーではなく、他の誰かが同じ対象を先に公開していたという正常な結果である。
 
 ### 10.2 進捗表示
 
@@ -912,6 +1127,9 @@ imgdb = "imgdb.cli:main"
 - thumbnail.format は `"jpeg"` であること(それ以外はConfigError)。imgdb_gui側のサムネイル配信が`image/jpeg`固定のため、ここで食い違いを検出する
 - drives[].volume_guid は `{xxxxxxxx-xxxx-...}` 形式の正規表現で検証
 - backup.dest はCLIの`--dest`未指定時のみ参照する既定値。指定されている場合はssd_rootと異なるドライブ(volume_guidが一致しない)であることを警告レベルで確認する(同一ドライブへのバックアップはSSD故障対策として無意味なため)
+- sharing.mode は `"owner"`・`"readonly"`・`"collaborative"` のいずれかであること(それ以外はConfigError、既定`"owner"`。基本設計書21章・計画)
+- sharing.mode が `"collaborative"` の場合: sharing.shared_dest が設定されていること、かつローカルDBが21.3章のグローバルIDへ移行済みであること(metadata.dbの`schema_meta`相当の行で判定。いずれか不足時はConfigError。基本設計書21.3章・計画)
+- sharing.publish_recheck_delay_seconds は0より大きい数値であること(既定10.0、基本設計書21.4章3項・計画)
 
 > load_config()内でこれらをpydantic相当のバリデータ(詳細設計では型のみ規定、実装時にpydantic導入かdataclass+手動検証かを選択)で検証し、違反時はConfigErrorとして起動を中止する(サイレントに不正な設定で動かさない)。
 >
@@ -935,6 +1153,14 @@ imgdb = "imgdb.cli:main"
 - ops.maintenance.delete_drive / confirm_delete: チャンク処理の途中で例外が発生した場合、そのチャンク分のDB変更のみロールバックされ、それより前のチャンクの削除は保持されること。チャンクをまたいでベクトル削除がバッチでまとめて呼ばれること
 - ops.backup.run_backup: Tier1実行後、dest側のmetadata.dbが元のmetadata.dbと同一内容であること(VACUUM INTO結果の検証)。スキャン実行中(ファイルロック中)でもバックアップが失敗しないこと。移行先パスにシングルクオートを含む場合でも成功すること
 - ops.backup.run_backup: 同じdestに対して正常終了後に**2回目のbackup runを実行しても成功すること**(1回目の出力を上書きできること)。destに`.tmp`ファイルを事前に作っておいた(前回の中断を模した)状態で実行しても、それを消してから成功すること
+- ops.share.publish_share(基本設計書21章・計画): 実行後、`dest/db/metadata.db`・`dest/db/thumbnails.db`・`dest/index/`が元のssd_root配下と同一内容であること。出力先のディレクトリ構成が`ssd_root`そのものと同一(`db/`・`index/`)であり、run_backup()の出力(dest直下にフラット)とは異なること。同じdestへの2回目以降の実行も成功すること(run_backupと同じtmp+os.replace方式の確認)
+- ops.share.claim_seq(基本設計書21.4章・計画): 対象の`history/<seq>.json`が存在しない場合は作成に成功しTrueを返すこと。既に存在する場合は何も変更せずFalseを返すこと(既存ファイルの内容が変化しないこと)
+- ops.share.check_and_merge(基本設計書21.4章・計画): 差分計算が`checkout_baseline_files`/`checkout_baseline_drives`との比較のみで行われ、`scan_sessions`を参照しないこと(スキャン以外の変更種別―`confirm-delete`による状態変化・canonical委譲―も差分として正しく捕捉されることを含む)。`sync_state.base_seq`と`dest/history/`の最大版番号が一致する場合は`action="publish"`を返すこと。自分の差分と他者の新しい公開分のcontent_hashが重ならない場合は`action="merge"`を返すこと。一部が重なる場合は`action="partial_merge"`かつ重なった分のみを`conflicting_hashes`に含め、重ならなかった分は実際に公開・マージされること。自分の差分の全部が重なる場合は`remaining_empty=True`を返し、共有先には何も書き出されないこと
+- ops.share.check_and_merge のクラウド同期残存競合: `claim_seq`成功直後に同じ`seq`のファイル内容を別プロセスが書き換えた状況を模して注入し、`publish_recheck_delay_seconds`後の再確認で差異を検出し、`publisher_id`の文字列比較という決定的な基準でどちらが有効かが常に同じ結果になること(タイムスタンプの前後関係をわざと逆転させた状態でも結果が変わらないこと)
+- db.metadata.compute_file_id / compute_drive_id(基本設計書21.3章・計画): 同じ入力(salt=0)からは常に同じIDが得られること(決定性)。既存行と衝突する入力を与えた場合、saltを変えて別のIDが計算されること
+- db.metadata.insert_file / register_drive(グローバルID移行済みDB、基本設計書21.3章・計画): 移行済みのDBでは、挿入されるfile_id/drive_idがAUTOINCREMENTではなくcompute_file_id/compute_drive_idの結果になること。ローカル内で衝突する入力を与えた場合、saltを変えて別のIDが採番され挿入が成功すること。未移行のDBでは従来どおりAUTOINCREMENTのままであること
+- ops.idmigrate.migrate_ids(基本設計書21.3章・計画): 移行後、`files`/`drives`の件数・`content_hash`→thumbnail/embeddingの対応が移行前と一致すること。同一の`(volume_guid, subpath, rel_path)`を持つ行が無条件に同一file_idへ移行されること(決定性の確認)。`canonical_file_id`の選定が移行後も「新file_idが最小」の基準で一貫すること。検証失敗を注入した場合、旧metadata.db・旧インデックスが一切変更されないこと
+- config.load_config: `sharing.mode: "readonly"`の場合、`HF_HOME`/`TORCH_HOME`が`cfg.models_dir`(ssd_root配下)ではなくローカル専用ディレクトリに設定されること。この場合、`ssd_root`配下に`models/`ディレクトリが作成されないこと(`mode: "owner"`では従来どおり作成されること)。`sharing.mode`に`"owner"`/`"readonly"`/`"collaborative"`以外の値を指定するとConfigErrorになること。`"collaborative"`かつローカルDBがグローバルID未移行の場合にConfigErrorになること
 - config.resolve_config_path: `--config`指定時はそれを最優先、未指定時は`IMGDB_CONFIG`、さらに未指定時はカレントディレクトリの`.\config.yaml`の順で解決されること。いずれも無ければConfigErrorになること
 - config.load_clip_model: device="cuda"でtorch.cuda.is_available()をFalseにモックした場合にGpuNotAvailableErrorが発生すること。device="cpu"の場合は同条件でも例外にならず警告ログのみで続行すること。model.clip.name/pretrainedがopen_clip.list_pretrained()に含まれない組み合わせの場合、モデルのダウンロードを試みずにConfigErrorが発生すること
 - 進捗表示のレート制限: 200件未満の更新間隔、または2秒未満の時間間隔では進捗行が出力されないこと(過剰な出力の防止)
@@ -966,6 +1192,14 @@ imgdb = "imgdb.cli:main"
 - `imgdb config relocate-ssd`実行中のプロセスを`taskkill /F`で終了させ、同じ`--dest`で再実行すると、残っていた不完全なコピーが自動的に消去されたうえで最初からやり直され、最終的に正常完了すること。移行元は終始無傷であること
 - `imgdb config relocate-ssd`実行中に`Ctrl+C`を1回だけ送っても処理が継続すること、短時間内に2回目を送ると終了コード3で安全に中断し、destの不完全なコピーが残らないこと
 - `imgdb config relocate-ssd`実行中に別プロセスから同じssd_rootへ`imgdb scan`を実行すると終了コード6で即座に失敗すること。逆に`imgdb scan`実行中に`imgdb config relocate-ssd`を実行しても同様に終了コード6になること
+- (基本設計書21章・計画)`sharing.mode: "readonly"`のconfig.yamlで、書込み系コマンド(drives register/rename/delete、scan、maintenance confirm-delete/gc-thumbnails/migrate-ids、index migrate、config relocate-ssd、share publish)それぞれを実行すると、全て終了コード7で即座に拒否され、DB・faissインデックス・config.yamlのいずれも変更されないこと。`drives list`・`search *`・`maintenance check-consistency`/`review-missing`・`backup run`・`index status`・`status`・`licenses`・`config validate`は同じconfig.yamlで正常に実行できること
+- (基本設計書21章・計画)オーナー側で`imgdb share publish --dest <共有先>`を実行し、生成された`<共有先>`を`paths.ssd_root`に指定した`sharing.mode: "readonly"`のconfig.yamlで`imgdb status`/`imgdb search text ...`を実行すると、公開時点のオーナー側の件数・検索結果と一致すること
+- (基本設計書21.4章・計画、2者の競合シナリオ)それぞれグローバルID移行済みの同一DBを土台にA・B 2つの`"collaborative"`プロファイルを`share checkout`で作成し、Aが**別々のドライブに新規ファイルを追加**して`share publish`した後、Bが**Aが触っていない別のドライブに新規ファイルを追加**して`share publish`すると、Bの公開が終了コード0で成功し、自動マージされた共有先には両者の新規ファイルが両方とも存在すること(file_id/drive_idが衝突しないこと)
+- (基本設計書21.4章・計画、部分競合シナリオ)A・Bが同一の土台から`share checkout`した後、Aは**別のドライブに新規ファイルを追加**し、Bは**Aが触っていない別のドライブに新規ファイルを追加したうえで、Aと同一の既存ファイルの状態も変更**(例: `confirm-delete`)してから、両者が`share publish`すると、先に公開した側は終了コード0で成功する。後から公開した側は終了コード3で終了するが、**Bが新規追加した別ドライブの分は正常に公開・マージされ**、共有先に反映されること。競合した既存ファイルの分だけが「取り込まれませんでした」と一覧表示され、Bのローカルの当該ファイルの状態は変更されないこと(次回チェックアウトで共有先の内容に上書きされる)。共有先・両者のローカルDBのいずれも不整合な状態にならないこと
+- (基本設計書21.4章・計画、全部競合シナリオ)A・Bが同一の土台から`share checkout`した後、**双方が同一ファイルの状態のみを別々に変更**してから両者が`share publish`すると、後から公開した側は終了コード3で終了し、共有先には何も書き出されないこと(除外後に残る差分が無いため版番号を確保しないこと)
+- (基本設計書21.4章・計画、チェックアウト競合シナリオ)A・Bが、履歴がまだ存在しない同一の空の共有先に対しほぼ同時に`share checkout`を実行すると、一方は版番号1の確保に成功して`"collaborative"`モードへの切替が完了するが、他方はclaim_seqの失敗を検知し、成功した側の公開済みスナップショットを土台として自動的にコピーをやり直したうえで`"collaborative"`モードへの切替が完了すること(両者のローカルDBが異なる「版番号1」を名乗る状態にならないこと)
+- (基本設計書21.3章・計画)グローバルID未移行のDBに対して`sharing.mode: "collaborative"`を設定した状態で任意のコマンドを実行すると、`imgdb maintenance migrate-ids`の実行を促すConfigErrorメッセージとともに終了コード2で拒否されること。`migrate-ids`実行後は同じプロファイルで`share checkout`が成功すること
+- (基本設計書21.3章・計画)グローバルID移行済みの`"collaborative"`プロファイルで、既存の別ファイルとfile_idが衝突する(人工的に衝突するよう仕込んだ)新規ファイルを`scan`すると、saltを変えた再計算により衝突せず別のfile_idが採番され、スキャン自体は正常終了すること
 
 ### 12.3 受け入れテスト(基本設計15章の運用化)
 
@@ -1026,3 +1260,6 @@ flowchart LR
 - **Rev.19**: 「使用している外部ツールの名前・版数・ライセンス種別を列挙するオプションが欲しい。一覧は決め打ちにせず、その都度ツール自体から取り出してほしい」という要望を受け、`imgdb licenses`(8.7章のops/licenses.py・10.1章・10.3章)を追加した。`importlib.metadata`経由で現在のPython環境にインストール済みの全パッケージ(pyproject.tomlの直接の依存関係に限らず、torch・numpy等の間接的な依存先も含む)を対象に、名前・版数・ライセンスを実行時に都度取得する(ソースコード中に固定の一覧は持たない)。GUIラッパーにも「情報」画面(GUIラッパー設計書参照)を追加し、同じ`imgdb licenses --format json`の結果を表示する。
 - **Rev.20**: 実装との再照合により、本文が実装より先行して書かれたまま更新されていなかった箇所を修正した: 8.1章`VectorIndexCheckpointConfig`の既定値を実装(`every_n_vectors=5000`/`every_seconds=300.0`、基本設計10章と同一)に合わせて修正、`AppConfig`から存在しない`drives`フィールドを削除し登録ドライブはmetadata.dbで管理する旨を明記、3章の`drives`テーブルDDLに`volume_serial`・`notes`列を追加し`label`/`last_seen_at`のNOT NULL制約を外して実装(`schema_metadata.sql`)と一致させた、8.2章`register_drive`の引数順を実装(`volume_guid, label, capacity_bytes, subpath=""`)に合わせて修正、8.5章のインデックス移行検証は件数一致のみを行いサンプルクエリ比較は実装していないことを明記、10.3章`status --format json`の例から実際には出力されない`last_scan`キーを削除、10.1章の終了コード表に`scan`の1(Ctrl+C中断)・2(--drive/--drive-id未登録)と`search`の2(画像読み込み失敗)を追記した。
 - **Rev.21**: 「英語版Windows環境でもそのまま使えるようにしてほしい」という要望を受け、表示言語切り替え機構(`imgdb/i18n.py`)を新設し、`--lang {en,ja}`(既定`en`)をグローバルオプションに追加した(10.1章)。GUIラッパー(`imgdb_gui/app.py`・Rev.17)にも同じオプションを追加し、同じ`imgdb.i18n`モジュールを共有する。
+- **Rev.22**: 「私用/仕事用(クライアント別)でDBを切り替えたい。DBの保存先に共有ドライブ/クラウドストレージを指定し、他の人と共有したい」という要望(基本設計書21章・Phase5・計画)を受け、詳細設計を追加した。**本リビジョンは方針確定のみであり、実装はまだ行っていない。** config.pyに`SharingConfig`(`mode: "owner"|"readonly"`)を追加し、`"readonly"`時はHF_HOME/TORCH_HOMEをssd_root配下ではなくローカル専用ディレクトリへリダイレクトする(8.1章)。`ReadOnlyModeError`(終了コード7)を新設し、`main()`が書込み系サブコマンド(drives register/rename/delete、scan、maintenance confirm-delete/gc-thumbnails、index migrate、config relocate-ssd、新設`share publish`)の処理開始前に一元的に判定するようにした(9章・10.1章)。`ops/share.py`に`publish_share()`を新設し、既存の`ops/backup.py`のアトミック書込みヘルパーを再利用して、`ssd_root`と同一のディレクトリ構成(`db/`・`index/`)のスナップショットを共有先へ書き出す(8.7章)。既存の`backup run`(災害対策用、destへフラットに書き出す)とは目的・出力レイアウトが異なる独立したコマンドとし、既存の運用(タスクスケジューラでの週次実行)には影響を与えない。11章に`sharing.mode`の検証ルールを追加し、12章にテストケースを追加した。GUIラッパー側の詳細はGUIラッパー設計書Rev.21を参照。
+- **Rev.23**: Rev.22の「1人(オーナー)固定・他は読み取り専用」という方式について、「複数人が交代で更新できるようにしたい」という要望(基本設計書21章Rev.7・計画)を受け、`SharingConfig.mode`に`"collaborative"`を追加した3値化を行った(8.1章)。`"collaborative"`では共有先に`sharing.shared_dest`で別途接続し、ローカルの`metadata.db`に新設の`sync_state`テーブル(`shared_dest`・`base_seq`・`publisher_id`)で直近のチェックアウト/公開の版番号を保持する。`ops/share.py`に`checkout_share()`・`check_and_merge()`を新設し、`publish_share()`を拡張して、公開直前に共有先の公開履歴(`history/`、追記専用)を確認し、競合が無ければ公開、別々のファイル/ドライブの追加のみで競合しなければ自動マージ、状態変更が重なって競合すれば自分の更新を破棄する楽観的並行性制御を追加した(8.7章・終了コード3)。この自動マージを安全にするため、ローカル連番だった`file_id`/`drive_id`を`volume_guid`・相対パス等から決定的に計算するグローバルなハッシュ値へ置き換える方針を確定し、既存DBを再スキャンなしで移行する`imgdb maintenance migrate-ids`(`ops/idmigrate.py`)を新設した(8.7章・10.1章)。11章に`"collaborative"`時の検証ルール(`shared_dest`必須、グローバルID移行済みであること)を追加し、12章に2者の競合シナリオを含む結合テストを追加した。**本リビジョンも方針確定のみであり、実装はまだ行っていない。** GUIラッパー側の詳細はGUIラッパー設計書Rev.22を参照。
+- **Rev.24**: 経験豊富なプロジェクトマネジメント経験者の視点での第三者レビュー(基本設計書21章Rev.8)を受け、Rev.23の実装方針を以下のとおり見直した。**本リビジョンも方針確定のみであり、実装はまだ行っていない。** (1) 衝突検出(ソルト再計算)を移行ツール専用の処理から、`db/metadata.py`の共通関数`compute_drive_id`/`compute_file_id`へ切り出し、移行済みDBの`register_drive`/`insert_file`(8.2章)・`migrate_ids`(8.7章)の全てがこれを使う恒常的な仕組みに変更した。(2) 公開直前の差分計算を、曖昧だった「`scan_sessions`集計、またはローカル基準スナップショットとの比較」という両論併記から、チェックアウト/公開成功時点の軽量な基準テーブル`checkout_baseline_files`/`checkout_baseline_drives`(8.1章、thumbnails.dbは複製しない)との比較に一本化した。(3) 公開履歴(`history/`)を単一の追記ログから版番号ごとの排他的新規作成ファイルへ変更し、新設の`claim_seq()`(8.7章)に一本化した。`checkout_share()`の「最初の参加者」判定も特別扱いをやめ、claim_seqによる版番号1の確保という同じ経路に統一し、チェックアウト時に残っていたtest-and-set的な競合窓を解消した。(4) `check_and_merge()`の競合解決を、`conflicting_hashes`を実際に使った部分マージ(`action="partial_merge"`)に変更し、重なった`content_hash`だけを除外して残りは公開・マージするようにした(全差分が重なる場合のみ何も公開されない)。(5) 版番号確定の残存競合(クラウド同期フォルダ向け)のタイブレークを、`published_at`のようなウォールクロックから`publisher_id`の文字列比較のような決定的な基準へ変更した。(6) 公開後の再確認までの待機時間を`sharing.publish_recheck_delay_seconds`(既定10.0秒、8.1章・11章)としてconfig.yamlに明示した。9章・10.1章の終了コード3の説明、12章のテスト計画をいずれも上記に合わせて更新した。GUIラッパー側の詳細はGUIラッパー設計書Rev.24を参照。

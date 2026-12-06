@@ -7,7 +7,7 @@ Manual for the GUI wrapper application (imgdb-gui) of the external HDD image man
 > [!NOTE]
 > **The screenshots in this manual are from an actual capture of the English-language UI (`--lang en`, the default), registered and scanned with dummy test data (solid-color shapes).** They are not the user's own actual photo collection. The DB-storage migration wizard (§4.7.1) and the sidebar's "Exit" button (§5) have no screenshots, so they are described in text only.
 >
-> This document is a manual assuming **Phase 1 implementation is complete**, based on the specifications finalized in the [Basic Design Document](./ImageDB_BasicDesign_EN.md) (Rev.5), the [Detailed Design Document](./ImageDB_DetailedDesign_EN.md) (Rev.21), the [CLI Manual](./ImageDB_CLI_Manual_EN.md) (Rev.14), and the [GUI Wrapper Design Document](./ImageDB_GUI_Design_EN.md) (Rev.17). See the "Change Log" at the end for past discussion history and the background of each decision.
+> This document is a manual assuming **Phase 1 implementation is complete**, based on the specifications finalized in the [Basic Design Document](./ImageDB_BasicDesign_EN.md) (Rev.8), the [Detailed Design Document](./ImageDB_DetailedDesign_EN.md) (Rev.24), the [CLI Manual](./ImageDB_CLI_Manual_EN.md) (Rev.14), and the [GUI Wrapper Design Document](./ImageDB_GUI_Design_EN.md) (Rev.24). This manual documents only already-implemented behavior: §21/§12 of the documents above (Profile Management / Multi-Person Sharing, Phase5, planned) and the revised starting-point-selection flow for the Similar/Duplicates tabs in §5.4 (Rev.23) are all policy-only and not yet implemented, so none of them are covered here. See the "Change Log" at the end for past discussion history and the background of each decision.
 
 ---
 

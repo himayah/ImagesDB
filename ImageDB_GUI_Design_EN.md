@@ -1,11 +1,11 @@
-# External HDD Image Management / Similarity Search System — GUI Wrapper Design Document (Rev.20)
+# External HDD Image Management / Similarity Search System — GUI Wrapper Design Document (Rev.24)
 
 [Japanese version](./ImageDB_GUI_Design.md)
 
 Design document for a desktop GUI application that wraps the imgdb CLI.
 
 > [!NOTE]
-> This document assumes the specifications finalized in the [Basic Design Document](./ImageDB_BasicDesign_EN.md) (Rev.5), the [Detailed Design Document](./ImageDB_DetailedDesign_EN.md) (Rev.21), and the [CLI Manual](./ImageDB_CLI_Manual_EN.md) (Rev.14). Both the imgdb CLI itself (Phase 1) and this GUI (imgdb_gui) are implemented and at the trial-run stage. See the "Change Log" at the end of this document for past discussion history and the background of each decision.
+> This document assumes the specifications finalized in the [Basic Design Document](./ImageDB_BasicDesign_EN.md) (Rev.8), the [Detailed Design Document](./ImageDB_DetailedDesign_EN.md) (Rev.24), and the [CLI Manual](./ImageDB_CLI_Manual_EN.md) (Rev.14). Both the imgdb CLI itself (Phase 1) and this GUI (imgdb_gui) are implemented and at the trial-run stage. **§12 (Profile Management and Shared Profiles) corresponds to the planned work in Basic Design §21 (Phase5): policy only, not yet implemented. Likewise, the part of §5.4 describing how the starting point is set on the Similar/Duplicates tabs (Rev.23) is a target spec after revision that the implementation (imgdb_gui) has not caught up with yet** (see the [GUI Manual](./ImageDB_GUI_Manual_EN.md) for the actual current behavior). See the "Change Log" at the end of this document for past discussion history and the background of each decision.
 
 ---
 
@@ -22,6 +22,7 @@ Design document for a desktop GUI application that wraps the imgdb CLI.
 9. [Settings Screen](#9-settings-screen)
 10. [Distribution and Launch Method](#10-distribution-and-launch-method)
 11. [Out of Scope / Future Considerations](#11-out-of-scope--future-considerations)
+12. [Profile Management and Shared Profiles (Planned)](#12-profile-management-and-shared-profiles-planned)
 
 ---
 
@@ -48,12 +49,13 @@ Every Phase 1 CLI subcommand must be operable from the GUI.
 | export | △ Since the GUI itself provides grid display, HTML export is left as an optional "Export" button |
 | maintenance check-consistency/review-missing/confirm-delete/gc-thumbnails | ○ Maintenance screen |
 | backup run | ○ Backup screen |
+| share checkout/publish (Basic Design §21, planned; not implemented) | △ Planned: add a "Publish to Shared Folder" (owner) / "Sync with Shared Destination" (collaborative) section to the Backup screen. checkout is planned to be invoked from the add-profile wizard (§12) |
 | index status/migrate | △ The `status`-equivalent type/count is shown on the dashboard. The backend API (`POST /api/index/migrate`) is implemented, but there is no button/screen yet that calls it |
 | status | ○ Dashboard |
 | config relocate-ssd | ○ DB storage migration wizard inside the Settings screen (§9.2) |
 | licenses | ○ "Info" screen (§5.8) |
 
-Out of scope (future consideration, §11): simultaneous access from multiple PCs/users, mobile support, cloud integration.
+Out of scope (future consideration, §11): simultaneous **write** access from multiple PCs/users, mobile support. Switching DBs between personal and work use, **asynchronous read-only sharing** to a shared drive/cloud storage, and **collaborative editing where multiple people take turns updating it**, had their policy finalized in §12 (planned, not implemented).
 
 ## 3. Architectural Policy
 
@@ -153,6 +155,9 @@ A drive-selection dropdown (the value is `drive_id`, not the display name, so th
 
 ### 5.4 Search
 
+> [!NOTE]
+> The part of this section describing how the starting point is set on the Similar/Duplicates tabs (revised in Rev.23, below) is the **target spec** after that revision; as of this revision, the imgdb_gui implementation itself has not been changed yet (it still behaves as of Rev.18-20, with the `file_id` number field still present). Until the implementation catches up, the [GUI Manual](./ImageDB_GUI_Manual_EN.md) describes the actual current behavior.
+
 Tab switcher: Text / Image / Similar / Duplicates / Metadata. The query input differs per tab (see each tab's description at the end of this section). Filters (date range, camera, drive). Pressing Enter in any tab's input fields runs the same search as clicking "Search" (a `keydown` listener on every input/select element in the active tab's form just calls the "Search" button's `click()`; there is no `<form>` element, so this doesn't collide with the default form-submission behavior). Results are shown as a grid of thumbnails. Since a single `POST /api/search` returns at most `top_k` results (default 30), if the result count is exactly `top_k` (meaning there may be more), a "Load 30 more" button is shown below the grid. Clicking it increases `top_k` by 30 and re-runs the search with the same conditions, redrawing the result grid with the full set returned (there is no offset/cursor: since the data being searched can change, rather than appending a diff per page, simply re-fetching "the first `top_k` items" in full each time and redrawing is simpler and avoids duplicates/gaps). The Text tab always shows a note that search keywords should generally be in English (see the reason at the end of this section).
 
 ```mermaid
@@ -192,7 +197,9 @@ Clicking a thumbnail highlights the selected image with a border and opens a det
 
 If thumbnails are clicked in quick succession, the displayed panel always reflects the "last-clicked file" (if the detail fetch for an earlier click returns after a later click has already switched the selection, the stale response is not reflected in the render).The file name, drive label, capture date, and other metadata shown in the panel are rendered after escaping HTML special characters (so that HTML symbols in a file or folder name don't break the screen's structure).
 
-The panel also shows `file_id`. Alongside it, a "Find similar images" button switches to the Similar tab and immediately runs a search with this `file_id` already filled in (closing a gap where the Similar tab's file_id had no other way to be discovered inside the GUI). Likewise, a "Find duplicates of this image" button switches to the Duplicates tab and immediately runs a search with this `file_id` already filled in as the starting file (see the Duplicates tab change below). Since selecting and copying a long `file_id` value by hand was tedious, a "Copy" button next to it copies it to the clipboard via `navigator.clipboard.writeText()` (falling back to a hidden `<textarea>` + `execCommand("copy")` if that fails).
+The panel has a "Find similar images" button and a "Find duplicates of this image" button. Clicking one holds this file internally as the search's starting point (the reference file) and switches to the Similar/Duplicates tab, running a search immediately.
+
+(Revised in Rev.23: the starting point is not placed on the Similar/Duplicates tab's screen as a numeric `file_id` input field, and the user never types or copies a `file_id` directly. A search's starting point is always decided by the flow of "find an image via Text/Image/Metadata search, pick one result, and press one of the two buttons above." Since the same detail panel and the same buttons are available on the Similar/Duplicates tabs' own result grids too, the user can select a different thumbnail there and press the same button to pivot the starting point further. If either of these tabs is opened directly while no starting point has yet been set, it shows only guidance — "find an image via Text/Image/Metadata search and pick one of the results" — instead of a search field, and runs no search. With this change, the feature that showed `file_id` in the panel with a Copy button (there being no longer any field to paste it into) has been removed.)
 
 (Change from an earlier version: for a while the panel also showed the pHash (perceptual hash; a `phash` field on the `GET /api/files/{file_id}/detail` response) with its own Copy button, as the only human-readable per-file feature value stored in metadata.db. This was removed in response to the feedback "I assumed duplicate search would take the pHash value itself, but it doesn't — if there's nowhere to paste a pHash, there's no need to show it." Duplicate search takes a `file_id`, and neither the CLI nor the GUI has a way to feed in a raw pHash hex string directly (the "Find duplicates of this image" button above covers that use case via `file_id` instead). It was a defensible way to let a human read a stored feature value, but showing a value with no actual place to use it wasn't judged worth keeping.)
 
@@ -200,8 +207,8 @@ The panel also shows `file_id`. Alongside it, a "Find similar images" button swi
 
 - **Text**: a text box (unchanged).
 - **Image**: specified not by typing a file path but by dragging a file onto a drop zone, or via a "Browse..." button (the OS file picker, `Api.pick_file()`). Either way, the search runs immediately once a file is selected. Since the standard HTML5 File API never exposes a dropped file's absolute path for security reasons, the actual path is obtained via pywebview's DOM API (`window.dom.body.on("drop", ...)`, `imgdb_gui/app.py`) — pywebview's own mechanism, tied into each OS's native drag monitoring, that attaches `pywebviewFullPath` to the dropped `File` object. This is registered once on `document.body` when the window loads (`window.events.loaded`), so it does not need re-registering when the frontend re-renders `#content` on tab switches (`body` itself is never replaced). Because the path is obtained on a Python-side event thread, it is relayed to the frontend by firing an `imgdb-image-dropped` CustomEvent via `evaluate_js` (there is no way for Python to write a JS variable directly).
-- **Similar**: a `file_id` (number). Since there was previously no way to discover one, an always-shown explanatory note and the "Find similar images" button described above were added below the field. The browser's default up/down spinner is hidden via a `no-spin` class (`imgdb_gui/static/style.css`): stepping through an unknown ID one at a time can't lead you to a meaningful ID, so the spinner would only invite misclicks.
-- **Duplicates**: a starting file (`file_id`, optional) and the pHash distance threshold (0-64, default 6). In response to "how do I specify the starting file," `--file-id`/`file_id` was added to both the CLI (`imgdb/cli.py`'s `_cmd_search`, the `dup` branch) and `SearchBody` (`imgdb_gui/server.py`): when given, it uses that file as the starting point instead of an arbitrary database row (when omitted, the previous behavior — picking one arbitrary row from the database via `canonical_file_id IS NULL AND phash IS NOT NULL LIMIT 1` — is kept, useful for a quick try). The "Find duplicates of this image" button in the detail panel (paired with "Find similar images" above) switches to the Duplicates tab and runs an immediate search with that file_id pre-filled. In response to "what is this distance a measure of, and on what scale," an always-shown note documents that pHash is an 8x8 = **64-bit fingerprint** and the distance (Hamming distance) ranges 0-64, with a rough scale (0-2 = essentially identical, 3-6 = near-duplicate — the default range, 7-12 = quite loose, 13+ = matches broadly even unrelated images, since two random images typically differ by around 32). The underlying behavior — a nearest-neighbor search around one arbitrary starting point each run, not an exhaustive scan of every duplicate cluster in the database — is unchanged. The starting-file `file_id` field hides its spinner the same way as the Similar tab's, for the same reason (the pHash-threshold field keeps its spinner, since stepping through 0-64 one at a time is meaningful there).
+- **Similar** (revised in Rev.23): has no way to type a starting file in directly as a number. The starting point can only be set via the "Find similar images" button described above. While no starting point has been set, it shows only the guidance "find an image via Text/Image/Metadata search, pick one of the results, and press 'Find similar images'" (the `file_id` number field introduced in Rev.18-20, and the `no-spin` class that hid its spinner, are no longer needed now that the field itself has been removed).
+- **Duplicates** (revised in Rev.23): the pHash distance threshold (0-64, default 6) remains an editable number field as before, but the starting file, like on the Similar tab, can now only be set via the "Find duplicates of this image" button — there is no way to type it in directly as a number. While no starting point has been set, it shows the same guidance as the Similar tab. The GUI has dropped the old quick-try fallback of "pick one arbitrary row from the database when no starting file is given" (`canonical_file_id IS NULL AND phash IS NOT NULL LIMIT 1`), since a search's starting point is now always a specific file the user picked, making an arbitrary suggestion less meaningful. The CLI's own behavior (`imgdb search dup` picking an arbitrary row when `--file-id` is omitted) is unchanged — the GUI simply now always passes the already-selected file_id. In response to "what is this distance a measure of, and on what scale," an always-shown note documents that pHash is an 8x8 = **64-bit fingerprint** and the distance (Hamming distance) ranges 0-64, with a rough scale (0-2 = essentially identical, 3-6 = near-duplicate — the default range, 7-12 = quite loose, 13+ = matches broadly even unrelated images, since two random images typically differ by around 32) (unchanged from Rev.19). The underlying behavior — a nearest-neighbor search around one arbitrary starting point each run, not an exhaustive scan of every duplicate cluster in the database — is unchanged.
 - **Metadata**: alongside an always-shown note stating plainly that this tab has no "starting file" concept, it now has five optional filter fields: file name (substring match), camera (substring match), taken on/after, taken on/before, and drive (a dropdown populated from `GET /api/drives`). Leaving all of them blank lists everything, most recently taken first (unchanged from before). This was implemented purely by passing the CLI's (`imgdb search meta`) already-supported `--name`/`--camera`/`--after`/`--before`/`--drive-label` through via `SearchBody` (`imgdb_gui/server.py`) — no CLI-side change was needed. The drive dropdown's options are cached on the frontend for as long as the Search view is open, rather than re-fetched every time the tab is opened.
 
 Text search assumes English keywords, since the default CLIP model's (ViT-B-32/laion2b_s34b_b79k) text encoder is English-centric. Japanese keywords get split into meaningless byte fragments and produce off-target results, because the correspondence with image embeddings was never learned for them (a known limitation stemming from model choice, not a bug).
@@ -320,11 +327,183 @@ sequenceDiagram
 
 ## 11. Out of Scope / Future Considerations
 
-- Simultaneous access from multiple PCs/users (currently assumes a single user, local only)
-- Mobile support, cloud integration
+- Simultaneous **write** access from multiple PCs/users (currently assumes a single user, local only; SQLite WAL/faiss do not assume concurrent writes from multiple processes/machines, so this remains out of scope under the §12 plan as well)
+- Mobile support
 - Support for languages other than English and Japanese (§10's `--lang {en,ja}` already covers switching between English and Japanese; switching while running, without a restart, is out of scope — it's a startup option only)
 - A first-run setup wizard (guiding drive registration and config creation on a single screen) would be useful, but Phase 1 settles for manual setup (performing the same steps as CLI Manual §3 through the GUI's Settings screen), leaving it as a future improvement
 - An exe build / installer distribution
+
+> Switching DBs between personal and work use (per client), asynchronous read-only sharing to a shared drive/cloud storage, and collaborative editing where multiple people take turns updating it, were previously listed as "out of scope," but §12 (planned, not implemented) has now finalized their requirements and architectural policy. **Simultaneous** write access, mobile support, runtime UI-language switching, and exe builds remain out of scope.
+
+## 12. Profile Management and Shared Profiles (Planned)
+
+> **This section corresponds to the planned work in Basic Design §21 (Phase5): policy only, nothing has been implemented.** Implementation details (class breakdown, etc.) may reasonably change at implementation time, the same caveat as at the start of §8.
+
+### 12.1 The Profile Concept
+
+A "profile" is a GUI-only concept; it doesn't exist in the imgdb CLI or config.yaml itself (the CLI still only knows about whatever config.yaml is given via `--config <path>`). The GUI manages a profile as a (name, config.yaml path) pair, and loads the config.yaml of whichever profile the user picked into `imgdb_gui/state.py`'s `AppState`.
+
+- The profile list is stored in `~/.imgdb/profiles.yaml` (GUI-only; the imgdb CLI has nothing to do with it).
+  ```yaml
+  profiles:
+    - name: "Personal"
+      config_path: "C:\\Users\\<user>\\.imgdb\\config.yaml"
+    - name: "Work - Client A"
+      config_path: "C:\\Users\\<user>\\.imgdb\\profiles\\client_a\\config.yaml"
+    - name: "Work - Client B (shared, view-only)"
+      config_path: "C:\\Users\\<user>\\.imgdb\\profiles\\client_b_shared\\config.yaml"
+    - name: "Work - Client C (collaborative)"
+      config_path: "C:\\Users\\<user>\\.imgdb\\profiles\\client_c_collab\\config.yaml"
+  active: "Personal"
+  ```
+- **Backward compatibility**: if `profiles.yaml` does not exist (an existing user), the GUI behaves as if there is a single implicit profile (displayed as "Default") pointing at whatever `--config` was given at launch (or `_default_config_path()` = `~/.imgdb/config.yaml` if omitted). `profiles.yaml` itself is not created until the user explicitly adds a profile (so existing users see no change in behavior at all)
+- Adding or removing a profile never changes config.yaml itself or any data under ssd_root. "Removing" a profile means only unregistering it from `profiles.yaml`; it never deletes the DB itself (the same philosophy as the delete confirmations in §5.2/§5.5 — never lose real data to a careless action)
+
+### 12.2 The Add-Profile Wizard
+
+Launched from "Add Profile" in the sidebar. The user only needs to supply a name, the DB's storage folder, and a type. There are three types: "Normal (read/write)," "Shared (read-only)," and "Collaborative (multiple people take turns updating it, Basic Design §21, planned)."
+
+```mermaid
+sequenceDiagram
+    participant U as User
+    participant FE as Frontend
+    participant BE as FastAPI Backend
+    participant CLI as imgdb share checkout (subprocess)
+
+    U->>FE: Click "Add Profile"
+    FE->>FE: Enter a name
+    U->>FE: Pick a storage folder (Api.pick_folder())
+    U->>FE: Pick a type ("Normal" / "Shared (read-only)" / "Collaborative")
+    alt Type is "Collaborative"
+        U->>FE: Pick a shared destination folder (Api.pick_folder())
+        FE->>BE: POST /api/profiles/new {name, folder, mode: "collaborative", shared_dest}
+        BE->>BE: Generate a new config.yaml (paths.ssd_root=folder, sharing.mode left unset)
+        BE->>BE: Register it in profiles.yaml
+        BE->>CLI: Launches a subprocess (with a Job Object, as in §3; `imgdb share checkout --dest <shared_dest>`)
+        BE-->>FE: Returns a job_id (shows a progress bar, since this can take a while depending on the shared destination's size)
+        CLI->>CLI: Copies the shared destination's snapshot into folder, rewrites config.yaml's sharing.mode to collaborative (Detailed Design §8.7)
+        CLI-->>BE: Exit code
+        BE-->>FE: Completion notice (success/failure). On failure (e.g. global IDs not yet migrated), follows the error-display mapping in §8
+    else Type is "Normal" or "Shared (read-only)"
+        FE->>BE: POST /api/profiles/new {name, folder, mode}
+        BE->>BE: Generate a new config.yaml (paths.ssd_root=folder, sharing.mode=mode)
+        BE->>BE: Register it in profiles.yaml
+        BE-->>FE: {ok: true}
+    end
+    FE->>FE: Re-fetch the profile list and switch to the new profile
+```
+
+- If "Shared (read-only)" is chosen, the generated config.yaml has `sharing.mode: "readonly"`. The user picks the shared drive's or cloud storage's sync folder (the destination the owner published to via `share publish`) as the storage folder
+- If "Normal (read/write)" is chosen, `sharing.mode` is left at its default (`"owner"`) and omitted, and behavior is unchanged from the current GUI
+- If "Collaborative" is chosen, the user supplies both a new local storage folder and an existing shared destination folder (either already started by another collaborator via `share checkout`, or started fresh by the user as the first collaborator). The underlying operation is `imgdb share checkout` (Detailed Design §8.7), which assumes the local DB has already been migrated to global IDs (Basic Design §21.3). If not, it fails with guidance to "run `maintenance migrate-ids` first," routed from the Maintenance screen (§5.5)
+- A way to later "register an existing config.yaml as a profile" (picking the config.yaml file itself rather than a folder) is also provided (`POST /api/profiles` `{name, config_path}`), as an on-ramp for users who were already managing multiple config.yaml files by hand and want to move to the GUI's profile feature
+- The checkout itself can take longer than usual due to a very brief contention with another participant against the same shared destination (Detailed Design §8.7's `checkout_share` automatically redoing the copy after a failed claim on version 1). From the user's perspective this just looks like a slightly longer progress bar, not a failure (the copy still completes successfully, based on whichever side's snapshot ended up published)
+
+### 12.3 Switching Profiles from the Sidebar
+
+A profile-selection dropdown is placed at the top of the sidebar (above the navigation). Next to the current display name, a "Shared (read-only)" badge is shown at all times if the active profile is `readonly`, and a "Collaborative" badge if it is `collaborative` (so the user can always tell, from anywhere on screen, which profile is open and whether it is writable).
+
+```mermaid
+sequenceDiagram
+    participant U as User
+    participant FE as Frontend
+    participant BE as FastAPI Backend
+
+    U->>FE: Picks a different profile from the dropdown
+    FE->>BE: GET /api/jobs/running
+    alt A job is running
+        BE-->>FE: {running: true}
+        FE->>FE: Shows "Please wait for the running operation to finish before switching" and cancels the switch
+    else No job running
+        BE-->>FE: {running: false}
+        FE->>BE: POST /api/profiles/switch {name}
+        BE->>BE: state.switch_profile(new config_path) -> AppState.reload()
+        BE-->>FE: {ok: true, access_mode}
+        FE->>FE: Returns to the dashboard and re-renders the whole screen
+    end
+```
+
+- Switching only needs to swap `imgdb_gui/state.py`'s `AppState`-held `config_path`/`cfg`. Since every API route reopens `MetadataDB`/`ThumbnailDB` fresh for each request (§6, §7), with nothing keeping the old profile's DB connection or an in-memory cache alive inside the process, **the GUI process itself never needs to restart** (the same reasoning as after a successful `config relocate-ssd` in §9.2)
+- Switching is refused while a job (scan/backup run/share publish/index migrate, etc.) is running (simply reusing `job_manager.has_running_job()` from §7). A running subprocess was already launched with the old `config_path` as its `--config`, so switching the GUI's own profile mid-flight wouldn't affect the subprocess itself, but switching is paused anyway to avoid confusing the user about which DB the progress belongs to
+- `access_mode: "owner" | "readonly" | "collaborative" | null` is added to `GET /api/bootstrap` (§3), and the frontend consults it on every screen render to drive the gating in §12.4
+
+### 12.4 Screen Gating for a Read-Only or Collaborative Profile
+
+While `access_mode == "readonly"`, the UI is gated as follows. `access_mode == "collaborative"` is a profile that performs ordinary local writes, and is gated exactly like `owner` except for the Backup screen's publish section (§12.5). Since the backend's CLI calls themselves are also protected by `ReadOnlyModeError` (exit code 7, Detailed Design §9, §10.1), this gating is purely a courtesy to prevent user mistakes — the actual safety guarantee rests on the CLI side (the same owner/CLI vs. GUI double-defense philosophy as the duplicate-launch prevention in §8).
+
+| Screen | owner (normal) | collaborative | readonly (shared, view-only) |
+|---|---|---|---|
+| Drives (§5.2) | List + add/rename/delete | List + add/rename/delete (same as owner) | List only (add/rename/delete buttons hidden) |
+| Scan (§5.3) | ○ | ○ (same as owner) | Screen itself hidden (removed from the side nav) |
+| Search (§5.4) | ○ | ○ | ○ (unchanged) |
+| Maintenance (§5.5) | ○ | ○ (`migrate-ids` is normally hidden, since the DB is already migrated) | Screen itself hidden |
+| Backup (§5.6) | Run backup + Publish to shared folder (§12.5, owner only) | Run backup + Sync with shared destination (§12.5, collaborative only) | Run backup only (publish/sync section hidden) |
+| Settings (§5.7, §9) | Form editing + storage migration wizard | Form editing + storage migration wizard (same as owner; `sharing.shared_dest` is shown but not editable) | Form editing only (storage migration wizard hidden) |
+| Info (§5.8) | ○ | ○ | ○ (unchanged) |
+
+The Dashboard (§5.1) shows a "Shared (read-only)" or "Collaborative" badge alongside the running-scan progress bar (surfacing the same information as the sidebar badge in §12.3 on the main screen as well).
+
+### 12.5 Publishing (Owner Side) / Syncing (Collaborative Side)
+
+Adds one section to the Backup screen (§5.6), whose content depends on `access_mode`.
+
+**When `access_mode == "owner"` (the "Publish to Shared Folder" section)**: built almost identically to the existing backup-run UI: just a destination-folder picker (folder dialog) and a "Publish" button (no tier selection — `share publish` always publishes metadata.db + thumbnails.db + the full index).
+
+```mermaid
+sequenceDiagram
+    participant U as User
+    participant FE as Frontend
+    participant BE as FastAPI Backend
+    participant CLI as imgdb share publish (subprocess)
+
+    U->>FE: Picks a shared destination folder, clicks "Publish"
+    FE->>BE: POST /api/share/publish {dest}
+    BE->>CLI: Launches a subprocess (with a Job Object, as in §3)
+    BE-->>FE: Returns a job_id
+    CLI-->>BE: Exit code
+    BE-->>FE: Completion notice (success/failure)
+```
+
+- As with the existing backup-run UI (§5.6), only a "Running..." indicator is shown while it runs, with no progress bar. Completion is announced only via a toast
+- On failure, follows the error-display mapping in §8 (exit code 1 is an error dialog plus a log excerpt)
+- For an `access_mode == "readonly"` profile, `share publish` itself is already rejected on the CLI side with exit code 7, so this section is not shown by the GUI either (§12.4)
+
+**When `access_mode == "collaborative"` (the "Sync with Shared Destination" section, Basic Design §21.4, planned)**: no destination picker is needed (`sharing.shared_dest` is already set); just a "Sync" button. The underlying operation is `imgdb share publish` (with `--dest` omitted, using `sharing.shared_dest`), which performs the optimistic-merge check from Detailed Design §21.4 internally.
+
+```mermaid
+sequenceDiagram
+    participant U as User
+    participant FE as Frontend
+    participant BE as FastAPI Backend
+    participant CLI as imgdb share publish (subprocess)
+
+    U->>FE: Clicks "Sync"
+    FE->>BE: POST /api/share/publish {}
+    BE->>CLI: Launches a subprocess (with a Job Object, as in §3)
+    BE-->>FE: Returns a job_id
+    CLI-->>BE: Exit code (0=published/auto-merged, no conflict, 3=some or all excluded due to conflict, 1=failure)
+    BE-->>FE: Completion notice (for exit code 3, includes the list of excluded files)
+    alt Exit code 0
+        FE->>FE: Toast notice: "Synced"
+    else Exit code 3
+        FE->>FE: Not a toast — an explicit dialog instead:<br/>"The following files conflicted with someone else's update and were<br/>not incorporated:<br/>- &lt;filename 1&gt;<br/>- &lt;filename 2&gt;<br/>...<br/>Everything else was synced successfully. The conflicting files will be<br/>replaced with the other side's content the next time you check out."<br/>(if everything excluded was the entirety of my own update, shows "Every file conflicted, so nothing was synced this time" instead)
+    else Exit code 1
+        FE->>FE: Follows the error-display mapping in §8 (error dialog + log excerpt)
+    end
+```
+
+- Exit code 3 (some or all excluded due to conflict) is not a failure but a normal outcome; however, since an unobtrusive display like a toast risks the user missing it and not noticing which files were excluded, it is shown as explicitly as an ordinary error, via a dialog naming the affected files (handled separately from the §8 error-display mapping). Whatever did not conflict is already reflected in the same sync round, so "get the latest state and redo" is only needed for the individual excluded files
+- This chapter does not specify a dedicated UI for re-incorporating excluded files (for now, re-running `scan` on the drive/folder containing the excluded files is expected to surface them as a diff again on the next sync; the steps will be documented in the manual)
+
+### 12.6 Known Limitations
+
+Same as Basic Design §21.5.
+
+- Right after publishing to a cloud-sync folder, before the sync has finished, a viewer who opens it may briefly see a mix of old and new data (this is not a fatal corruption). The GUI has no feature to detect or warn about this in code (to be documented as an operational caveat in the manuals)
+- If a "sync" on a `collaborative` profile results in exit code 3 (some or all excluded due to conflict), the individual excluded files still require redoing the update work (a re-scan, etc.). The Detailed Design §21.4 revision means unrelated, non-conflicting work is no longer thrown away wholesale, but the cost of the excluded portion itself is not eliminated. The GUI has no feature to prevent this; it only surfaces the affected files via the §12.5 dialog
+- Hash collisions (Basic Design §21.3, §21.5) can occur at low frequency not just during migration but also during ordinary file additions and publishing after migration, but since both are resolved automatically by recomputing with a different salt, no dedicated GUI-side handling is introduced. Contention at the moment a version number is finalized is judged almost entirely on genuine shared filesystems such as NAS/SMB via exclusive file creation, but a small residual window remains on cloud-sync folders due to their eventually-consistent nature (Basic Design §21.4); the residual tie-break is decided mechanically by a deterministic criterion based on publisher IDs and requires no user action
+
+Sharing the original full-size images themselves is out of scope. For a viewer to "open the full-size image" or "download" it, the relevant drive must also be connected on the viewer's own PC; if it isn't, the existing error display (§5.4) appears as-is (no change needed).
 
 ## Change Log
 
@@ -350,3 +529,7 @@ This section records what changed in each revision and why; refer to the body te
 - **Rev.18**: In response to the feedback "please revisit the search tabs other than Text. Image search should let me specify the query image by drag-and-drop or a file picker instead of typing a path. I have no idea what to enter for Similar/Duplicates search or what results to expect. Doesn't the Metadata search detail panel show a summary of the feature data stored in the DB?", made the following changes (§5.4). (1) Image tab: this section had always described "drag-and-drop of an image file" as the design, but it was never implemented — only a text field for typing a file path existed. Closed that gap: the query image can now be given via drop-zone drag-and-drop or a "Browse..." button (the OS file picker), working around the standard HTML5 File API's refusal to expose an absolute path via pywebview's DOM API (`window.dom.body.on("drop", ...)`, `imgdb_gui/app.py`). (2) Similar/Duplicates tabs: since how to use them and what to expect was unclear, added always-shown explanatory notes without changing any behavior. In particular, documented in-place that the Duplicates tab's existing behavior is a nearest-neighbor search around one arbitrary row in the database, not an exhaustive sweep of every duplicate cluster. (3) Search-result detail panel: added a `phash` field to the `GET /api/files/{file_id}/detail` response, showing pHash — the only human-readable per-file feature value stored in metadata.db (the CLIP embedding vector itself lives only in the faiss index and cannot be read back per file). Also added a `file_id` display and a "Find similar images" button (switches to the Similar tab and runs an immediate search with that file_id), closing the gap where the Similar tab's file_id had no other way to be discovered inside the GUI. Keyword-filtering UI for the Metadata tab itself (the CLI's `--name`/`--drive-label`, etc.) was left out of scope for this revision; only the always-shown note documents that limitation.
 - **Rev.19**: In response to further feedback on Rev.18's Duplicates tab and detail panel — "how do I specify the starting file for duplicate search? What is the 'nearest neighbor' distance a measure of, and on what scale (I can't tell if a single digit is right or if I need something like 10)?" and "the pHash in the detail panel has too many digits to be usable without a way to copy it" — made the following changes. (1) Added a starting-file (`file_id`, optional) field to the Duplicates tab, and `--file-id`/`file_id` to both the CLI (`imgdb/cli.py`'s `_cmd_search`, the `dup` branch) and `SearchBody` (`imgdb_gui/server.py`). When given, it uses that file as the starting point instead of an arbitrary database row (when omitted, the previous "pick one arbitrary row" behavior is kept, useful for a quick try). When the given file_id doesn't exist or has no pHash yet, it returns the `file_id_not_found` message or the newly added `file_has_no_phash` message, respectively. (2) Added a "Find duplicates of this image" button to the detail panel (paired with "Find similar images"), which switches to the Duplicates tab and runs an immediate search with that file_id pre-filled as the starting file. (3) In response to "what is the distance a measure of and on what scale," an always-shown note now documents that pHash is an 8x8 = 64-bit fingerprint, the distance (Hamming distance) ranges 0-64, and a rough scale (0-2 = essentially identical, 3-6 = near-duplicate — the default range, 7-12 = quite loose, 13+ = matches broadly even unrelated images, since two random images typically differ by around 32). (4) Added a "Copy" button next to each of the detail panel's `file_id` and pHash values, copying it to the clipboard via `navigator.clipboard.writeText()` (falling back to a hidden `<textarea>` + `execCommand("copy")` if that fails). The underlying behavior — duplicate search is a nearest-neighbor search around one arbitrary starting point each run, not an exhaustive sweep of every duplicate cluster in the database — remains unchanged.
 - **Rev.20**: In response to four further points of feedback on Rev.19 — "I assumed duplicate search would take the pHash value itself, but it doesn't; if there's nowhere to use a pHash, no need to show it in the detail panel," "Metadata search is still unclear on how to specify a starting point or narrow results," "pressing Enter should run the search in every tab," and "do the file_id fields on the Similar/Duplicates tabs need increment/decrement spinners?" — made the following changes. (1) Removed the pHash display and its Copy button from the detail panel (and the `phash` field from `GET /api/files/{file_id}/detail`), since duplicate search takes a `file_id` and neither the CLI nor the GUI has any way to feed in a raw pHash value directly. (2) Added a note to the Metadata tab stating that it has no "starting file" concept, plus five optional filter fields — file name (substring), camera (substring), taken on/after, taken on/before, and drive (dropdown) — implemented by passing the CLI's already-supported `--name`/`--camera`/`--after`/`--before`/`--drive-label` straight through via `SearchBody`. (3) Made Enter in any tab's input fields trigger the same search as clicking "Search" (no `<form>` element is used, so there's no collision with default form submission). (4) Hid the browser's default spinner on the Similar tab's `file_id` field and the Duplicates tab's starting-file `file_id` field via a `no-spin` class, reasoning that stepping through an unknown ID one at a time can't lead you to a meaningful ID and the spinner would only invite misclicks; the Duplicates tab's pHash-threshold field keeps its spinner, since stepping through its 0-64 range one at a time is meaningful.
+- **Rev.21**: In response to a request to "switch DBs between personal and work use (per client), and be able to point the DB's storage location at a shared drive/cloud storage to share it with other people" (Basic Design §21, Phase5, planned), added §12. **This revision is a finalized policy only; nothing has been implemented yet.** Planned a profile (a name + config.yaml-path pair) managed in a GUI-only `~/.imgdb/profiles.yaml`, switchable from a sidebar dropdown. An existing user (with no `profiles.yaml` yet) behaves as a single implicit profile, with no change in behavior. Switching only needs to swap `AppState`'s `config_path`/`cfg`, and thanks to the existing design where every API route reopens the DB fresh per request (§6, §7), the GUI process itself never needs to restart. For a `sharing.mode: "readonly"` profile (introduced in Detailed Design Rev.22), planned to hide the Scan, Maintenance, and storage-migration-wizard screens (§12.4), and to add an owner-only "Publish to Shared Folder" section to the Backup screen (calling the newly added `imgdb share publish`, §12.5). Updated the scope table in §2 and the out-of-scope list in §11.
+- **Rev.22**: In response to a request to revisit Rev.21's "single fixed owner, others read-only" model so that "multiple people can take turns updating it" (Basic Design §21 Rev.7, Detailed Design Rev.23, planned), updated §12. **This revision, too, is a finalized policy only; nothing has been implemented yet.** Added a "Collaborative" type to the add-profile wizard (§12.2); choosing it supplies both a local storage folder and a shared destination folder, and invokes the newly added `imgdb share checkout` (Detailed Design §8.7) as a background job (shown with a progress bar, since this can take a while depending on the shared destination's size). Added a "Collaborative" badge to the sidebar (§12.3) and `"collaborative"` to the `access_mode` type. Added a `collaborative` column to the screen-gating table (§12.4), gated identically to `owner` except for the Backup screen. Added a collaborative-only "Sync with Shared Destination" section to the Backup screen (§12.5, no destination picker needed — just a "Sync" button), and planned that when `imgdb share publish` returns exit code 3 (discarded due to conflict), it is shown via an explicit dialog rather than a toast. Added a note to Known Limitations (§12.6) that the cost of discarded work on conflict, hash collisions, and the version-finalization contention window all receive no dedicated GUI-side handling. Updated the scope table in §2 and the out-of-scope list in §11. See the corresponding Basic Design Rev.7 and Detailed Design Rev.23 for details.
+- **Rev.23**: Revisited §5.4 in response to the observation that "`file_id` is never actually typed in by hand, so there's no need to let that constrain the design; the real flow is to narrow things down first via Text/Image/Metadata search, then pick one result and run a Similar or Duplicates search from it." **This revision revisits an already-implemented Phase 1 feature (§5.4); it is a documentation-only change — the implementation (the imgdb_gui code) has not been touched yet.** Removed the numeric `file_id` input field from the Similar and Duplicates tabs; the starting file is now set only via the "Find similar images"/"Find duplicates of this image" buttons in the search-result detail panel (an internal reference, not an editable on-screen field). If either tab is opened with no starting point set, it only shows guidance to search via Text/Image/Metadata first, without running a search. Accordingly, removed the `file_id` number field and the `no-spin`-class spinner-hiding introduced in Rev.18-20, and the detail panel's `file_id` display-and-copy feature (Rev.18), since there is no longer a field to paste it into. Also dropped the Duplicates tab's "pick an arbitrary row from the DB when no starting file is given" quick-try fallback from the GUI (the CLI's own `imgdb search dup` behavior is unchanged). Note that the global-ID plan for `file_id`/`drive_id` examined in Basic Design Rev.7/Detailed Design Rev.23 was grounded solely in faiss's `int64` requirement, never in GUI display/copy convenience, so it is unaffected by this revision.
+- **Rev.24**: Following a third-party review from the perspective of an experienced project-management professional (Basic Design §21 Rev.8, Detailed Design Rev.24), updated §12. **This revision, too, is a finalized policy only; nothing has been implemented yet.** Since the meaning of exit code 3 from `imgdb share publish` changed from "my entire update was discarded" to "only the conflicting portion was excluded, and the rest was published/merged," changed the §12.5 "Sync with Shared Destination" dialog to concretely list the conflicting files (showing "nothing was synced" only when everything conflicted). Added a note to the §12.2 add-profile wizard that checkout itself can take longer than usual due to a very brief contention with another participant (Detailed Design §8.7's `checkout_share` redoing its copy). Updated §12.6's known limitations to match the move to partial exclusion (lowering the cost of a conflict, though the cost of the excluded portion itself remains), the fact that hash-collision handling is now a standing mechanism that keeps working after migration, and the fact that residual contention in finalizing a version number is now resolved mechanically via a deterministic tie-break on publisher IDs.
