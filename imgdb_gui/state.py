@@ -24,6 +24,18 @@ class AppState:
             self.cfg = None
             self.config_error = str(e)
 
+    @property
+    def access_mode(self) -> str | None:
+        """"owner"|"readonly"|"collaborative"(GUIラッパー設計書12.3章・12.4章)。
+        config.yaml未設定/読込エラー時はNone(画面出し分けは行わない)。"""
+        return self.cfg.sharing.mode if self.cfg else None
+
+    def switch_profile(self, config_path: Path) -> None:
+        """プロファイル切替(12.3章)。各APIルートがリクエストごとにDB接続を
+        開き直す設計(6章・7章)のため、GUIプロセス自身の再起動は不要。"""
+        self.config_path = config_path
+        self.reload()
+
 
 state: AppState | None = None
 

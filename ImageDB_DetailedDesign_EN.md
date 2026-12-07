@@ -1,8 +1,8 @@
-# External HDD Image Management / Similarity Search System — Detailed Design Document (Rev.25)
+# External HDD Image Management / Similarity Search System — Detailed Design Document (Rev.26)
 
 [Japanese version](./ImageDB_DetailedDesign.md)
 
-Detailed design document based on the specification finalized in the Basic Design Document ([ImageDB_BasicDesign_EN.md](./ImageDB_BasicDesign_EN.md), Rev.9). Phase 1 (the imgdb package, the CLI itself) and imgdb_gui (the GUI wrapper) are both implemented and at the stage where a trial run can begin. Phase 5 (multi-profile management and multi-person sharing, ch. 8.7 and others) is also implemented on the imgdb package side (the imgdb_gui side's profile-management/sharing UI is not yet implemented). Past deliberation history and the background of each decision are in the "Change Log" at the end of this document.
+Detailed design document based on the specification finalized in the Basic Design Document ([ImageDB_BasicDesign_EN.md](./ImageDB_BasicDesign_EN.md), Rev.10). Phase 1 (the imgdb package, the CLI itself) and imgdb_gui (the GUI wrapper) are both implemented and at the stage where a trial run can begin. Phase 5 (multi-profile management and multi-person sharing, ch. 8.7 and others) is implemented on both the imgdb package side and the imgdb_gui side (profile-management/sharing UI). Past deliberation history and the background of each decision are in the "Change Log" at the end of this document.
 
 ---
 
@@ -593,7 +593,10 @@ Processing in `vector_index.migrate_chunk_size`-sized chunks (config.yaml, defau
 class SearchQuery:
     vector: np.ndarray | None = None
     phash: str | None = None
-    meta_filters: dict | None = None   # date_from/date_to, camera, drive_label, name_like
+    meta_filters: dict | None = None   # date_from/date_to, camera, drive_label, name_like,
+                                       # width/height/size (each value is the dict returned by
+                                       # cli.py's _parse_range_expr: {"op1","val1","logic","op2","val2"},
+                                       # see ch. 10.1)
     top_k: int = 30
 
 @dataclass
@@ -614,7 +617,11 @@ class SearchResult:
     exif_taken_at: str | None
     width: int | None
     height: int | None
+    size_bytes: int
     duplicate_count: int            # number of other rows sharing the same content_hash (0 = no duplicates)
+    full_path: str | None           # None if the drive/folder is not currently connected (Rev.26,
+                                     # MetadataDB.resolve_full_path()); cached per search the same way
+                                     # as drive_label_cache etc. to avoid an N+1 query problem
 
 def run_vector_search(q: SearchQuery, index: VectorIndexBackend,
                        meta_db: MetadataDB) -> list[SearchResult]:
@@ -631,10 +638,21 @@ def run_phash_search(q: SearchQuery, meta_db: MetadataDB,
     """Hamming distance is computed for all rows at once, vectorized with
     np.unpackbits/np.count_nonzero (does NOT compare row-by-row in a Python
     loop)."""
+def _range_condition(column: str, cond: dict | None) -> tuple[str | None, list]:
+    """For width/height/size. Returns (None, []) if cond (the dict _parse_range_expr
+    returns) is absent. With no logic, a single op1/val1 SQL condition; with
+    "and", rows satisfying both (inside a range); with "or", rows satisfying
+    either (outside a range — the reason "or" exists as an option alongside
+    "and" once at-least/at-most became an explicit dropdown)."""
 def run_meta_search(q: SearchQuery, meta_db: MetadataDB) -> list[SearchResult]:
     """A name_like search over the file name/path uses files_fts (FTS5) with
     MATCH, LIMITed to top_k on the SQL side (does NOT fetch everything and
-    then truncate on the Python side)."""
+    then truncate on the Python side). Every meta_filters entry, including
+    name_like, is combined with AND (before Rev.26, the other fields were
+    silently ignored whenever name_like was given, which was a bug). width/
+    height/size each go through _range_condition(): different dimensions are
+    ANDed together, while the two conditions within one dimension combine via
+    AND/OR as cond["logic"] says."""
 
 def embed_query_text(text: str, cfg: ClipConfig) -> np.ndarray: ...
 def embed_query_image(path: Path, cfg: ClipConfig) -> np.ndarray:
@@ -1200,7 +1218,7 @@ No interactive prompt (such as a y/n confirmation) is ever used. Operations that
 | drives rename | --drive-id, --label (new display name) | 0=success, 2=drive_id not registered or label already in use, 7=run against a sharing.mode=="readonly" profile |
 | drives delete | --drive-id, --yes (omit for a dry run showing only the affected count), --format table\|json (for displaying the count in dry-run/execution results) | 0=success (including dry-run), 2=drive_id not registered, 6=(only with --yes) another write operation is in progress, 7=(only with --yes) run against a sharing.mode=="readonly" profile |
 | scan --drive &lt;label&gt; or --drive-id &lt;id&gt; | --full (explicit full scan), --quiet (suppresses the one-line progress display) | 0=success, 1=aborted by the user via Ctrl+C, 2=--drive/--drive-id not registered, 3=some items were skipped, 4=drive/folder not connected, 5=GPU unavailable, 6=another write operation is in progress, 7=run against a sharing.mode=="readonly" profile |
-| search text/image/similar/dup/meta ◆ | --top-k, --after, --camera, --phash-threshold, --format table\|json | 0, 1, 2=the image given to search image does not exist/cannot be read, 5=GPU unavailable (text/image/similar only; dup/meta don't use CLIP so this is excluded) |
+| search text/image/similar/dup/meta ◆ | --top-k, --after, --camera, --phash-threshold, --format table\|json (meta also adds --name, --before, --drive-label, --width/--height/--size (a range expression, e.g. ">=72", ">=72 and <=144", "<=72 or >=144"; --size is in bytes)) | 0, 1, 2=the image given to search image does not exist/cannot be read, or a --width/--height/--size expression is malformed (argparse ArgumentTypeError), 5=GPU unavailable (text/image/similar only; dup/meta don't use CLIP so this is excluded) |
 | export --query-id --out | (exports search results as HTML; the act of opening the generated HTML in a browser is something a human does, and is outside the scope of CLI consistency) | 0, 1 |
 | maintenance check-consistency ◆ | --format table\|json | 0=no issues, 3=issues detected (see the log) |
 | maintenance review-missing ◆ | --retention-days (defaults to lifecycle.missing_retention_days), --format table\|json. **Read-only**, changes nothing | 0 |
@@ -1249,7 +1267,8 @@ Defines the JSON format written to standard output when a ◆-marked command fro
         {"file_id": 12345, "canonical_file_id": 12345, "content_hash": "blake3:...",
          "score": 0.8732, "rel_path": "2020\\summer\\IMG_001.jpg", "drive_label": "HDD-01",
          "drive_id": 1, "exif_taken_at": "2020-07-15T10:22:00", "width": 4032,
-         "height": 3024, "duplicate_count": 0}
+         "height": 3024, "size_bytes": 5242880, "duplicate_count": 0,
+         "full_path": "D:\\2020\\summer\\IMG_001.jpg"}
     ],
     "count": 30
 }
@@ -1438,3 +1457,4 @@ This chapter records what changed in each revision and why; the current specific
 - **Rev.23**: In response to a request to revisit Rev.22's "single fixed owner, others read-only" model so that "multiple people can take turns updating it" (Basic Design ch. 21 Rev.7, planned), extended `SharingConfig.mode` to a 3-valued type by adding `"collaborative"` (ch. 8.1). Under `"collaborative"`, a profile connects to a shared destination separately via `sharing.shared_dest`, and a new `sync_state` table (`shared_dest`, `base_seq`, `publisher_id`) in the local `metadata.db` tracks the version number of the most recent checkout/publish. Added `checkout_share()`/`check_and_merge()` to `ops/share.py` and extended `publish_share()` with optimistic concurrency control: right before publishing, it checks the shared destination's append-only publish history (`history/`), publishes if there is no conflict, auto-merges if the only changes are disjoint file/drive additions, and otherwise discards its own update when a state change genuinely conflicts (ch. 8.7, exit code 3). To make this auto-merge safe, finalized a plan to replace the locally sequential `file_id`/`drive_id` with globally deterministic hash values computed from `volume_guid`, relative paths, etc., and added `imgdb maintenance migrate-ids` (`ops/idmigrate.py`) to migrate existing DBs with no re-scan required (ch. 8.7, ch. 10.1). Added validation rules for `"collaborative"` mode to ch. 11 (requiring `shared_dest`, requiring migration to global IDs), and added integration tests covering a two-person conflict scenario to ch. 12. **This revision, too, is a finalized policy only; nothing has been implemented yet.** See GUI Wrapper Design Rev.22 for the GUI-side details.
 - **Rev.24**: Following a third-party review from the perspective of an experienced project-management professional (Basic Design ch. 21 Rev.8), revised Rev.23's implementation plan as follows. **This revision, too, is a finalized policy only; nothing has been implemented yet.** (1) Moved collision detection (salt recomputation) out of the migration tool's own special-cased logic into shared functions `compute_drive_id`/`compute_file_id` in `db/metadata.py`, used uniformly by a migrated DB's `register_drive`/`insert_file` (ch. 8.2) and by `migrate_ids` (ch. 8.7), making it a standing mechanism. (2) Unified the pre-publish diff computation — previously left as an undecided either/or between "aggregating `scan_sessions`" and "comparing against a local baseline snapshot" — on comparison against lightweight baseline tables, `checkout_baseline_files`/`checkout_baseline_drives` (ch. 8.1, thumbnails.db is not duplicated). (3) Changed the publish history (`history/`) from a single append-only log to one exclusively-created file per version number, consolidated into the new `claim_seq()` (ch. 8.7). Also removed the special case for `checkout_share()`'s "first participant" decision, unifying it onto the same path (claiming version 1 via claim_seq), eliminating the test-and-set-like race window that had remained at checkout. (4) Changed `check_and_merge()`'s conflict resolution to an actual partial merge (`action="partial_merge"`) that uses `conflicting_hashes`: only the overlapping `content_hash` values are excluded, and the rest is published/merged (nothing is published only when the entire diff overlaps). (5) Changed the tie-break for the residual conflict (for cloud-sync folders) in finalizing a version number, from a wall-clock value such as `published_at` to a deterministic criterion such as comparing `publisher_id` strings. (6) Made the wait before the post-publish re-check an explicit config.yaml setting, `sharing.publish_recheck_delay_seconds` (default 10.0 seconds, ch. 8.1/ch. 11). Updated ch. 9's and ch. 10.1's description of exit code 3, and ch. 12's test plan, to match all of the above. See GUI Wrapper Design Rev.24 for the GUI-side details.
 - **Rev.25**: Completed the imgdb package (CLI core) implementation based on the policy finalized in Rev.22-24. Removed every "planned"/"not yet implemented" marker throughout this chapter (ch. 3's schema, ch. 8.1, ch. 8.2, ch. 8.7, ch. 9, ch. 10.1, ch. 11, ch. 12), rewriting it to describe the now-implemented specification. During implementation, two points changed from the body's stated policy: (1) `claim_seq()` (ch. 8.7) had been specified in ch. 21.4 and as of this chapter's Rev.24 as "write to a temp file, then attempt `os.replace`," but since a rename does not guarantee the "fail if it already exists" exclusivity needed here, it was changed to a direct `os.open(path, os.O_CREAT|os.O_EXCL|os.O_WRONLY)` creation (ch. 8.7). (2) An implementation review found that `migrate_ids()` (ch. 8.7) failed to include `vectors.wal` (the write-ahead log holding not-yet-checkpointed vectors; `scan/runner.py` replays this only at the start of the next `scan`) in the migration when the prior `scan` had been interrupted before its index checkpoint; this was fixed by replaying the WAL into the old index before `iter_reconstruct`, and truncating it once the migration succeeds (ch. 8.7). Also added the following implementation details that the body had omitted: `checkout_share()`'s signature requires a `config_path` argument (the path to the caller's own config.yaml), the `MergeDecision` dataclass's definition (`claimed_seq`, `publish_file_ids`, `publish_drive_ids`), the actual write-out procedure for collaborative mode (the "scratch merge," `_write_merged_snapshot()`), and `_rewrite_index_file_path()`, which rewrites `vector_index_state.index_file_path` after a snapshot is copied to a different directory (all in ch. 8.7). Added 23 new tests (`tests/test_global_ids.py`, `tests/test_idmigrate.py`, `tests/test_sharing_config.py`, `tests/test_share.py`, `tests/test_cli_sharing.py`) and confirmed the full test suite, including the existing tests, passes. The GUI wrapper side (GUI Wrapper Design, chapter 12) is out of scope for this revision and remains not started. See Basic Design Rev.9 and CLI Manual Rev.15.
+- **Rev.26**: Addressed requests to "also show the file's full path in search results" and to "let metadata search filter by the image's width/height in pixels and by file size, each with an independent at-least/at-most bound." Added `MetadataDB.resolve_full_path(drive_id, rel_path, cache=None)` (ch. 8.2), which returns an absolute path string only when `resolve_drive_root` can determine that the drive/folder is currently connected (None otherwise; callers fall back to showing rel_path + drive_label). Added `size_bytes` and `full_path` to `SearchResult` (ch. 8.6); `_to_result()` caches `full_path` per search the same way it already does for `drive_label_cache` etc., to avoid an N+1 query problem. Added `--width`/`--height`/`--size` (`--size` in bytes) to `search meta` (ch. 10.1). Each takes a range expression (`cli.py`'s `_parse_range_expr`, validated with a regex): a single condition (`">=72"`), or two conditions joined by `and` (rows satisfying both — inside a range, e.g. `">=72 and <=144"`) or `or` (rows satisfying either — outside a range, e.g. `"<=72 or >=144"`, which `and` cannot express — this is why the GUI's at-least/at-most dropdown also offers `or`). The new `_range_condition()` in `run_meta_search()` (ch. 8.6) converts this into SQL (`op1`/`op2` are restricted by the regex to exactly `">="`/`"<="`, so embedding them directly in the SQL string carries no injection risk). This was first implemented as `--width-min`/`--width-max` (AND-only), but user feedback reported that there was no way to express "outside a range" and that the two plain boxes were confusing about which meant at-least vs. at-most, so it was replaced with the range-expression design within this same revision (a CLI flag change, superseding the implementation as of GUI Wrapper Design Rev.27). Also fixed a bug where `run_meta_search()` silently ignored the other filters (`--camera`/`--after`/`--before`/`--drive-label`) whenever `--name` (name_like) was given — the user-facing copy had always claimed these could be combined, so this was treated as an implementation defect — so that name_like now combines with every other filter via AND. See GUI Wrapper Design Rev.27 for the GUI-side details.

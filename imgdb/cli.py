@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import re
 import sys
 from pathlib import Path
 
@@ -44,6 +45,31 @@ def _print(obj, fmt: str) -> None:
                 print(row)
         else:
             print(obj)
+
+
+# search metaの--width/--height/--sizeが受け取る範囲式(基本設計書未記載、GUIラッパー設計書
+# 12章相当のメタデータ検索条件ビルダーに対応)。例: ">=72"、">=72 and <=144"、"<=72 or >=144"。
+# andは両条件を満たす行、orはいずれかを満たす行(範囲の「外側」を指定する場合に使う)。
+_RANGE_EXPR_RE = re.compile(
+    r"^\s*(>=|<=)\s*(\d+(?:\.\d+)?)\s*(?:(and|or)\s+(>=|<=)\s*(\d+(?:\.\d+)?))?\s*$", re.IGNORECASE
+)
+
+
+def _parse_range_expr(value: str) -> dict:
+    """argparseのtype=として使う。戻り値は{"op1","val1","logic","op2","val2"}
+    (logic/op2/val2は2つ目の条件が無い場合None)。search/meta_search.pyの
+    _range_conditionがそのままSQLへ変換する。"""
+    m = _RANGE_EXPR_RE.match(value)
+    if not m:
+        raise argparse.ArgumentTypeError(
+            f"invalid range expression: {value!r} (expected e.g. '>=72', '>=72 and <=144', '<=72 or >=144')"
+        )
+    op1, val1, logic, op2, val2 = m.groups()
+    return {
+        "op1": op1, "val1": float(val1),
+        "logic": logic.lower() if logic else None,
+        "op2": op2, "val2": float(val2) if val2 is not None else None,
+    }
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -102,6 +128,10 @@ def build_parser() -> argparse.ArgumentParser:
     s_meta.add_argument("--after", default=None)
     s_meta.add_argument("--before", default=None)
     s_meta.add_argument("--drive-label", default=None)
+    s_meta.add_argument("--width", type=_parse_range_expr, default=None,
+                         help="e.g. '>=72', '>=72 and <=144', '<=72 or >=144' (pixels)")
+    s_meta.add_argument("--height", type=_parse_range_expr, default=None, help="same syntax as --width (pixels)")
+    s_meta.add_argument("--size", type=_parse_range_expr, default=None, help="same syntax as --width (bytes)")
     s_meta.add_argument("--top-k", type=int, default=30)
     s_meta.add_argument("--format", choices=["table", "json"], default="table")
 
@@ -134,8 +164,10 @@ def build_parser() -> argparse.ArgumentParser:
     share = sub.add_parser("share").add_subparsers(dest="subcommand")
     shc = share.add_parser("checkout")
     shc.add_argument("--dest", required=True, type=Path)
+    shc.add_argument("--format", choices=["table", "json"], default="table")
     shp = share.add_parser("publish")
     shp.add_argument("--dest", type=Path, default=None)
+    shp.add_argument("--format", choices=["table", "json"], default="table")
 
     sub.add_parser("status").add_argument("--format", choices=["table", "json"], default="table")
 
@@ -367,7 +399,8 @@ def _cmd_search(args, cfg: AppConfig) -> int:
     with MetadataDB(cfg.metadata_db_path) as db:
         if args.subcommand == "meta":
             filters = {"camera": args.camera, "date_from": args.after, "date_to": args.before,
-                       "drive_label": args.drive_label, "name_like": args.name}
+                       "drive_label": args.drive_label, "name_like": args.name,
+                       "width": args.width, "height": args.height, "size": args.size}
             q = SearchQuery(meta_filters=filters, top_k=args.top_k)
             results = run_meta_search(q, db)
         elif args.subcommand == "dup":
@@ -445,7 +478,7 @@ def _cmd_search(args, cfg: AppConfig) -> int:
             query_id = save_query_cache(cfg, results)
             print(f"query_id={query_id}")
             for r in results:
-                print(f"{r.file_id}\t{r.score}\t{r.rel_path}\t{r.drive_label}")
+                print(f"{r.file_id}\t{r.score}\t{r.rel_path}\t{r.drive_label}\t{r.full_path or ''}")
     return 0
 
 
@@ -609,12 +642,19 @@ def _cmd_relocate(args, cfg: AppConfig, config_path: Path) -> int:
 
 
 def _cmd_share(args, cfg: AppConfig, config_path: Path) -> int:
+    # --format jsonはimgdb_gui/jobs.pyがsubprocessの標準出力から結果(競合ファイルの
+    # content_hash一覧等)を取得するために追加した(GUIラッパー設計書12.5章)。
+    # 既存のtable向け出力・終了コードは変えない(後方互換)。
+    fmt = getattr(args, "format", "table")
+
     if args.subcommand == "checkout":
         from imgdb.ops.share import checkout_share
 
         with acquire_exclusive_lock(cfg.ssd_root):
             result = checkout_share(cfg, config_path, args.dest)
         print(t("share_checkout_done", dest=result.dest, seq=result.seq))
+        if fmt == "json":
+            print(json.dumps({"dest": str(result.dest), "seq": result.seq}, ensure_ascii=False))
         return 0
 
     if args.subcommand == "publish":
@@ -623,24 +663,46 @@ def _cmd_share(args, cfg: AppConfig, config_path: Path) -> int:
         dest = args.dest or (Path(cfg.sharing.shared_dest) if cfg.sharing.shared_dest else None)
         if dest is None:
             print(t("share_publish_dest_missing"), file=sys.stderr)
+            if fmt == "json":
+                print(json.dumps({"error": t("share_publish_dest_missing")}, ensure_ascii=False))
             return 2
         try:
             result = publish_share(cfg, dest)
         except Exception as e:
             print(t("share_publish_failed", error=e), file=sys.stderr)
+            if fmt == "json":
+                print(json.dumps({"error": str(e)}, ensure_ascii=False))
             return 1
 
         if result.invalidated:
             print(t("share_publish_invalidated"), file=sys.stderr)
+            if fmt == "json":
+                print(json.dumps({"dest": str(result.dest), "invalidated": True,
+                                   "nothing_published": False, "conflicting_hashes": [],
+                                   "published": False}, ensure_ascii=False))
             return 1
         conflicts = ", ".join(result.conflicting_hashes)
         if result.nothing_published:
             print(t("share_publish_nothing", conflicts=conflicts))
+            if fmt == "json":
+                print(json.dumps({"dest": str(result.dest), "invalidated": False,
+                                   "nothing_published": True,
+                                   "conflicting_hashes": result.conflicting_hashes,
+                                   "published": False}, ensure_ascii=False))
             return 3
         if result.conflicting_hashes:
             print(t("share_publish_partial", conflicts=conflicts))
+            if fmt == "json":
+                print(json.dumps({"dest": str(result.dest), "invalidated": False,
+                                   "nothing_published": False,
+                                   "conflicting_hashes": result.conflicting_hashes,
+                                   "published": True}, ensure_ascii=False))
             return 3
         print(t("share_publish_done", dest=result.dest))
+        if fmt == "json":
+            print(json.dumps({"dest": str(result.dest), "invalidated": False,
+                               "nothing_published": False, "conflicting_hashes": [],
+                               "published": True}, ensure_ascii=False))
         return 0
     return 1
 

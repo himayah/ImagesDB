@@ -10,8 +10,11 @@
 """
 from __future__ import annotations
 
+import json
 import os
+import re
 import shutil
+import uuid
 from pathlib import Path
 from typing import Literal
 
@@ -19,11 +22,13 @@ from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel
 
+from imgdb.config import AppConfig, SharingConfig, write_config
 from imgdb.db.metadata import MetadataDB
 from imgdb.db.thumbnails import ThumbnailDB
 from imgdb.i18n import get_lang, t
 from imgdb_gui.cli_bridge import run_cli_json
 from imgdb_gui.jobs import job_manager
+from imgdb_gui.profiles import load_profiles_file, save_profiles_file
 from imgdb_gui.state import get_state
 
 app = FastAPI(title="imgdb-gui")
@@ -40,13 +45,255 @@ def _require_cfg():
     return st.cfg
 
 
+# --- プロファイル管理(GUIラッパー設計書12章) ---
+# 「プロファイル」はGUI専用の概念で、~/.imgdb/profiles.yamlに保存する(imgdb.cli自体は
+# 関与しない)。profiles.yamlが存在しない場合、現在のconfig_pathを指す単一の暗黙
+# プロファイルとして振る舞う(既存利用者の挙動を変えないための後方互換、12.1章)。
+
+def _effective_profiles() -> tuple[list[dict], str, bool]:
+    """戻り値: (プロファイル一覧, アクティブな名前, 暗黙モードかどうか)。"""
+    data = load_profiles_file()
+    entries = data["profiles"]
+    if not entries:
+        name = t("gui_profile_default_name")
+        return [{"name": name, "config_path": str(get_state().config_path)}], name, True
+    names = {p["name"] for p in entries}
+    active = data["active"] if data["active"] in names else entries[0]["name"]
+    return entries, active, False
+
+
+def _profile_config_path(name: str) -> Path:
+    entries, _active, _implicit = _effective_profiles()
+    for p in entries:
+        if p["name"] == name:
+            return Path(p["config_path"])
+    raise HTTPException(status_code=404, detail=t("gui_profile_not_found"))
+
+
+def _slugify(name: str) -> str:
+    slug = re.sub(r"[^A-Za-z0-9_-]+", "_", name).strip("_")
+    return slug or "profile"
+
+
+@app.get("/api/profiles")
+def list_profiles():
+    entries, active, implicit = _effective_profiles()
+    return {"profiles": entries, "active": active, "implicit": implicit}
+
+
+class RegisterProfileBody(BaseModel):
+    name: str
+    config_path: str
+
+
+@app.post("/api/profiles")
+def register_profile(body: RegisterProfileBody):
+    """既存のconfig.yamlファイルをプロファイルとして登録する(12.2章「既存のconfig.yamlを
+    後から登録する手段」)。"""
+    config_path = Path(body.config_path)
+    if not config_path.exists():
+        raise HTTPException(status_code=400, detail=t("gui_profile_config_not_found"))
+    rc, data, err = run_cli_json(["config", "validate", "--format", "json"], config_path)
+    if rc != 0:
+        raise HTTPException(status_code=400, detail=(data or {}).get("error") if data else err)
+
+    entries, active, _implicit = _effective_profiles()
+    if any(p["name"] == body.name for p in entries):
+        raise HTTPException(status_code=400, detail=t("gui_profile_name_duplicate"))
+    entries.append({"name": body.name, "config_path": str(config_path)})
+    save_profiles_file(entries, active)
+    return {"ok": True}
+
+
+class NewProfileBody(BaseModel):
+    name: str
+    folder: str
+    mode: Literal["owner", "readonly", "collaborative"] = "owner"
+    shared_dest: str | None = None
+
+
+@app.post("/api/profiles/new")
+def new_profile(body: NewProfileBody):
+    """新規config.yamlを生成してプロファイルとして登録する(12.2章)。
+    "collaborative"の場合、新プロファイルのconfig_pathに対して`share checkout`を
+    バックグラウンドジョブとして起動する(現在アクティブなプロファイルは切り替えない)。"""
+    entries, active, _implicit = _effective_profiles()
+    if any(p["name"] == body.name for p in entries):
+        raise HTTPException(status_code=400, detail=t("gui_profile_name_duplicate"))
+
+    slug = _slugify(body.name)
+    config_dir = Path.home() / ".imgdb" / "profiles" / slug
+    if config_dir.exists():
+        config_dir = Path.home() / ".imgdb" / "profiles" / f"{slug}_{uuid.uuid4().hex[:8]}"
+    new_config_path = config_dir / "config.yaml"
+
+    sharing = SharingConfig(mode="readonly") if body.mode == "readonly" else SharingConfig()
+    write_config(new_config_path, AppConfig(ssd_root=Path(body.folder), sharing=sharing))
+
+    entries.append({"name": body.name, "config_path": str(new_config_path)})
+    save_profiles_file(entries, active)
+
+    if body.mode == "collaborative":
+        if not body.shared_dest:
+            raise HTTPException(status_code=400, detail=t("gui_share_dest_required"))
+        job_id = job_manager.start(
+            ["share", "checkout", "--dest", body.shared_dest, "--format", "json"],
+            new_config_path, capture_stdout=True,
+        )
+        return {"job_id": job_id, "profile": {"name": body.name, "config_path": str(new_config_path)}}
+    return {"ok": True}
+
+
+class SwitchProfileBody(BaseModel):
+    name: str
+
+
+@app.post("/api/profiles/switch")
+def switch_profile(body: SwitchProfileBody):
+    if job_manager.has_running_job():
+        raise HTTPException(status_code=409, detail=t("gui_profile_switch_job_running"))
+    config_path = _profile_config_path(body.name)
+    get_state().switch_profile(config_path)
+
+    data = load_profiles_file()
+    if data["profiles"]:
+        save_profiles_file(data["profiles"], body.name)
+    return {"ok": True, "access_mode": get_state().access_mode}
+
+
+class DeleteProfileBody(BaseModel):
+    name: str
+
+
+@app.post("/api/profiles/delete")
+def delete_profile(body: DeleteProfileBody):
+    """登録解除のみ(config.yaml本体・ssd_root配下のデータは一切削除しない、12.1章)。"""
+    entries, active, implicit = _effective_profiles()
+    if implicit:
+        raise HTTPException(status_code=400, detail=t("gui_profile_not_found"))
+    if body.name == active:
+        raise HTTPException(status_code=400, detail=t("gui_profile_cannot_delete_active"))
+    if len(entries) <= 1:
+        raise HTTPException(status_code=400, detail=t("gui_profile_cannot_delete_last"))
+    remaining = [p for p in entries if p["name"] != body.name]
+    if len(remaining) == len(entries):
+        raise HTTPException(status_code=404, detail=t("gui_profile_not_found"))
+    save_profiles_file(remaining, active)
+    return {"ok": True}
+
+
+# --- 共有(share checkout/publish、GUIラッパー設計書12.2章・12.5章) ---
+
+class ShareCheckoutBody(BaseModel):
+    dest: str
+
+
+@app.post("/api/share/checkout")
+def share_checkout(body: ShareCheckoutBody):
+    """現在アクティブなプロファイルに対する`share checkout`(設定画面からの単独実行、
+    12.2章のウィザード失敗後の再試行導線)。"""
+    _require_cfg()
+    job_id = job_manager.start(
+        ["share", "checkout", "--dest", body.dest, "--format", "json"],
+        _config_path(), capture_stdout=True,
+    )
+    return {"job_id": job_id}
+
+
+def _parse_job_result(job_id: str) -> dict:
+    status = job_manager.poll(job_id)
+    result = None
+    if status.get("found") and not status.get("running") and status.get("stdout_tail"):
+        try:
+            result = json.loads(status["stdout_tail"][-1])
+        except (json.JSONDecodeError, IndexError):
+            result = None
+    return {"job": status, "result": result}
+
+
+@app.get("/api/share/checkout/{job_id}/status")
+def share_checkout_status(job_id: str):
+    """`share checkout`はconfig.yamlのsharing.modeをcollaborativeへ書き換える
+    (ops/share.py)。このジョブが現在アクティブなプロファイルに対して実行されていた
+    場合(設定画面からの単独実行、12.2章のウィザードは未アクティブな新プロファイルに
+    対して実行するため該当しない)、ジョブ完了を確認した時点でAppStateのキャッシュを
+    再読込しないと、画面を再描画してもaccess_modeが古い"owner"のまま残ってしまう。"""
+    out = _parse_job_result(job_id)
+    if out["result"] is not None:
+        job = job_manager.get(job_id)
+        if job is not None:
+            try:
+                job_config_path = job.command[job.command.index("--config") + 1]
+            except ValueError:
+                job_config_path = None
+            if job_config_path == str(get_state().config_path):
+                get_state().reload()
+    return out
+
+
+class SharePublishBody(BaseModel):
+    dest: str | None = None
+
+
+@app.post("/api/share/publish")
+def share_publish(body: SharePublishBody):
+    """access_mode=="owner"の場合はdest必須(「共有フォルダへ公開」)、
+    "collaborative"の場合は省略(config.yamlのsharing.shared_destを使う、「共有先と同期」、
+    12.5章)。"""
+    _require_cfg()
+    args = ["share", "publish", "--format", "json"]
+    if body.dest:
+        args += ["--dest", body.dest]
+    job_id = job_manager.start(args, _config_path(), capture_stdout=True)
+    return {"job_id": job_id}
+
+
+@app.get("/api/share/publish/{job_id}/status")
+def share_publish_status(job_id: str):
+    out = _parse_job_result(job_id)
+    result = out["result"]
+    if result and result.get("conflicting_hashes"):
+        cfg = _require_cfg()
+        drive_labels = {}
+        conflicting_files = []
+        with MetadataDB(cfg.metadata_db_path) as db:
+            for h in result["conflicting_hashes"]:
+                for rec in db.find_by_content_hash(h):
+                    if not drive_labels:
+                        drive_labels.update({d.drive_id: d.label for d in db.list_drives()})
+                    conflicting_files.append(
+                        {"rel_path": rec.rel_path, "drive_label": drive_labels.get(rec.drive_id, "")}
+                    )
+        result["conflicting_files"] = conflicting_files
+    return out
+
+
+# --- メンテナンス: グローバルID移行(12.2章・12.4章) ---
+
+@app.get("/api/maintenance/migrate-ids-status")
+def migrate_ids_status():
+    cfg = _require_cfg()
+    with MetadataDB(cfg.metadata_db_path) as db:
+        migrated = db.is_global_id_migrated()
+    return {"migrated": migrated}
+
+
+@app.post("/api/maintenance/migrate-ids")
+def run_migrate_ids():
+    _require_cfg()
+    job_id = job_manager.start(["maintenance", "migrate-ids"], _config_path())
+    return {"job_id": job_id}
+
+
 # --- 設定・ブートストラップ ---
 
 @app.get("/api/bootstrap")
 def bootstrap():
     st = get_state()
+    _profiles, active_name, _implicit = _effective_profiles()
     return {"has_config": st.cfg is not None, "config_error": st.config_error,
-            "config_path": str(st.config_path), "lang": get_lang()}
+            "config_path": str(st.config_path), "lang": get_lang(),
+            "access_mode": st.access_mode, "active_profile": active_name}
 
 
 @app.get("/api/config")
@@ -236,6 +483,9 @@ class SearchBody(BaseModel):
     before: str | None = None
     name: str | None = None
     drive_label: str | None = None
+    width: str | None = None   # cli.py _parse_range_exprの式そのまま(例: ">=72 and <=144")
+    height: str | None = None  # 同上
+    size: str | None = None    # 同上(バイト単位。GUIはMB入力をここで変換してから送る)
     phash_threshold: int = 6
 
 
@@ -260,6 +510,12 @@ def search(body: SearchBody):
             args += ["--before", body.before]
         if body.drive_label:
             args += ["--drive-label", body.drive_label]
+        if body.width:
+            args += ["--width", body.width]
+        if body.height:
+            args += ["--height", body.height]
+        if body.size:
+            args += ["--size", body.size]
     if body.camera:
         args += ["--camera", body.camera]
     if body.after:
@@ -293,11 +549,13 @@ def file_detail(file_id: int):
         canonical_id = row.canonical_file_id or row.file_id
         siblings = db.find_active_duplicates(canonical_id, exclude_file_id=file_id)
         drive_labels = {d.drive_id: d.label for d in db.list_drives()}
+        full_path_cache: dict[int, str | None] = {}
         return {
             "file_id": row.file_id,
             "rel_path": row.rel_path,
             "drive_id": row.drive_id,
             "drive_label": drive_labels.get(row.drive_id, ""),
+            "full_path": db.resolve_full_path(row.drive_id, row.rel_path, full_path_cache),
             "size_bytes": row.size_bytes,
             "width": row.width,
             "height": row.height,
@@ -305,7 +563,11 @@ def file_detail(file_id: int):
             "exif_camera": row.exif_camera,
             "status": row.status,
             "duplicates": [
-                {"file_id": s.file_id, "rel_path": s.rel_path, "drive_label": drive_labels.get(s.drive_id, "")}
+                {
+                    "file_id": s.file_id, "rel_path": s.rel_path,
+                    "drive_label": drive_labels.get(s.drive_id, ""),
+                    "full_path": db.resolve_full_path(s.drive_id, s.rel_path, full_path_cache),
+                }
                 for s in siblings
             ],
         }

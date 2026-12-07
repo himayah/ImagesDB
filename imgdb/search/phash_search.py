@@ -47,8 +47,10 @@ def run_phash_search(q: SearchQuery, meta_db: MetadataDB, max_distance: int = 8)
 
     drive_label_cache: dict[int, str] = {}
     dup_count_cache: dict[int, int] = {}
+    full_path_cache: dict[int, str | None] = {}
     return [
         _to_result(row, float(distance), "hamming_distance", meta_db,
-                   drive_label_cache=drive_label_cache, dup_count_cache=dup_count_cache)
+                   drive_label_cache=drive_label_cache, dup_count_cache=dup_count_cache,
+                   full_path_cache=full_path_cache)
         for distance, row in matches[: q.top_k]
     ]

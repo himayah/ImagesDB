@@ -80,7 +80,9 @@ class Job:
     job_handle: int
     returncode: int | None = None
     stderr_tail: list[str] = field(default_factory=list)
+    stdout_tail: list[str] = field(default_factory=list)
     _stderr_lock: threading.Lock = field(default_factory=threading.Lock)
+    _stdout_lock: threading.Lock = field(default_factory=threading.Lock)
 
 
 class JobManager:
@@ -100,7 +102,11 @@ class JobManager:
                 job = self._jobs.pop(jid)
                 ctypes.windll.kernel32.CloseHandle(job.job_handle)
 
-    def start(self, imgdb_args: list[str], config_path: Path) -> str:
+    def start(self, imgdb_args: list[str], config_path: Path, *, capture_stdout: bool = False) -> str:
+        """capture_stdout=True(share checkout/publish専用、GUIラッパー設計書12.5章)の場合、
+        標準出力をDEVNULLへ捨てずに溜め込み、完了後にjob.stdout_tailから結果JSON
+        (--format jsonの1行)を取得できるようにする。他のジョブ(scan/backup等)は
+        進捗をDB直接参照で取るため、既定のDEVNULLのままで変わらない。"""
         self._cleanup_finished()
         command = [python_executable(), "-m", "imgdb.cli", "--config", str(config_path),
                    "--lang", get_lang(), *imgdb_args]
@@ -108,7 +114,7 @@ class JobManager:
         proc = subprocess.Popen(
             command,
             creationflags=CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW,
-            stdout=subprocess.DEVNULL,
+            stdout=subprocess.PIPE if capture_stdout else subprocess.DEVNULL,
             stderr=subprocess.PIPE,
             text=True,
             encoding="utf-8",  # imgdb.cli側は常にUTF-8で書き込む(cli.py main()参照)
@@ -137,6 +143,16 @@ class JobManager:
                     del job.stderr_tail[:-50]
 
         threading.Thread(target=_drain_stderr, daemon=True).start()
+
+        if capture_stdout:
+            def _drain_stdout():
+                for line in proc.stdout:
+                    with job._stdout_lock:
+                        job.stdout_tail.append(line.rstrip())
+                        del job.stdout_tail[:-50]
+
+            threading.Thread(target=_drain_stdout, daemon=True).start()
+
         return job_id
 
     def get(self, job_id: str) -> Job | None:
@@ -158,7 +174,10 @@ class JobManager:
         rc = job.process.poll()
         with job._stderr_lock:
             tail = list(job.stderr_tail)
-        return {"found": True, "running": rc is None, "returncode": rc, "log_tail": tail}
+        with job._stdout_lock:
+            stdout_tail = list(job.stdout_tail)
+        return {"found": True, "running": rc is None, "returncode": rc, "log_tail": tail,
+                "stdout_tail": stdout_tail}
 
     def cancel(self, job_id: str) -> bool:
         """CLIのCtrl+Cと同義の中断信号を送る(GUIラッパー設計書5.3章・9.2章)。

@@ -1,11 +1,11 @@
-# imgdb CLI Manual (Rev.15)
+# imgdb CLI Manual (Rev.16)
 
 [Japanese version](./ImageDB_CLI_Manual.md)
 
 User manual for "imgdb", the CLI (command-line tool) of the external HDD image management / similarity search system.
 
 > [!NOTE]
-> This manual is based on the specifications finalized in the [Basic Design](./ImageDB_BasicDesign_EN.md) (Rev.9) and [Detailed Design](./ImageDB_DetailedDesign_EN.md) (Rev.25). Phase 1 implementation (the imgdb core) is complete. Phase 5 (multi-profile management and multi-person sharing, section 5.11, Basic Design §21) is also implemented on the CLI core (the imgdb package) side. The GUI wrapper's profile-management/sharing UI (GUI Wrapper Design, chapter 12) is not yet implemented, so for now section 5.11's features are used directly from the CLI. If any discrepancy is found with actual behavior (error message wording, output format details, etc.), update this manual to match the real system. See the "Change Log" at the end for past revision history and rationale.
+> This manual is based on the specifications finalized in the [Basic Design](./ImageDB_BasicDesign_EN.md) (Rev.10) and [Detailed Design](./ImageDB_DetailedDesign_EN.md) (Rev.26). Phase 1 implementation (the imgdb core) is complete. Phase 5 (multi-profile management and multi-person sharing, section 5.11, Basic Design §21) is implemented on both the CLI core (the imgdb package) side and the GUI wrapper side (GUI Wrapper Design, chapter 12) — see [GUI Manual](./ImageDB_GUI_Manual_EN.md) §4.9. If any discrepancy is found with actual behavior (error message wording, output format details, etc.), update this manual to match the real system. See the "Change Log" at the end for past revision history and rationale.
 
 ---
 
@@ -323,6 +323,13 @@ imgdb search dup --phash-threshold 6
 
 # Filter by file name, capture date, camera, and storage drive (fast metadata search, no embedding used)
 imgdb search meta --name "IMG_" --camera "Canon" --after 2020-01-01 --before 2020-12-31 --drive-label "HDD-01"
+
+# Can also filter by image width/height in pixels and file size in bytes (--width/--height/--size are all
+# optional; the value is a range expression like ">=72", using "and" for rows inside a range (both
+# conditions) or "or" for rows outside a range (either condition); combines with the filters above via AND)
+imgdb search meta --width ">=3000"
+imgdb search meta --width ">=1920 and <=4000"
+imgdb search meta --width "<=100 or >=4000"
 ```
 
 > **Use English search keywords.** The default CLIP model (ViT-B-32 / laion2b_s34b_b79k) has a text encoder trained on an English-centric vocabulary, so passing Japanese (e.g. "ビーチ") is not recognized as meaningful words and produces results unrelated to the image content. This is a known limitation of the model's characteristics, not a bug (`search image`, `search similar`, `search dup`, and `search meta` use the image/metadata directly, so they are unaffected by this limitation).
@@ -585,3 +592,4 @@ This section records what changed in each revision and why; refer to the chapter
 - **Rev.13**: Re-cross-checked against real hardware and the source code and filled in the following: noted that `--quiet` actually only affects `scan` (the progress displays of `config relocate-ssd`, `index migrate`, and `backup run` are not suppressed by it); added documentation for `maintenance review-missing --retention-days`; added an example showing `--camera` also works with `search text`; documented the fallback of `backup run --dest` to config.yaml's `backup.dest` when omitted, and the error (exit code 2) when neither is set; clarified that `--tier` treats any value other than `1`/`2` as `all` unconditionally (no value validation); clarified in chapter 7 that `DriveNotFoundError` is not actually a raised exception but return-value-driven control that produces exit code 4.
 - **Rev.14**: In response to a request to "make it usable as-is on an English-language Windows environment," added a shared CLI/GUI display-language switching mechanism (`imgdb/i18n.py`) and added `--lang {en,ja}` (default `en`) as a global option (section 4.1). Following the change of default to English, the progress and error messages — previously fixed in Japanese — now appear in the Japanese wording documented in this manual only when `--lang ja` is given explicitly (they appear in English when `--lang` is omitted or `--lang en` is given explicitly). A CLI subprocess launched by the GUI wrapper also inherits the GUI's own `--lang` setting as-is (GUI Wrapper Design Rev.17).
 - **Rev.15**: With the CLI-core (imgdb package) implementation of Phase5 (multi-profile management and multi-person sharing) now complete, added section 5.11: the `sharing` section (config.yaml), `imgdb maintenance migrate-ids` (global-ID migration), `imgdb share checkout`/`imgdb share publish`, and how to set up a `"readonly"` profile. Added rows to chapter 7 for exit code 7 (`ReadOnlyModeError`) and the `migrate-ids`/`share checkout`/`share publish`-related errors and normal-outcome exit code 3. The GUI wrapper's profile-management/sharing UI (GUI Wrapper Design, chapter 12) remains unimplemented and out of scope (see the note at the top). Reflects Detailed Design Rev.25 and Basic Design Rev.9.
+- **Rev.16**: In response to requests to "also show the file's full path in search results" and to "let metadata search filter by the image's width/height in pixels and by file size" (Detailed Design Rev.26), added a `search meta` usage example in §5.3 for `--width`/`--height`/`--size` (`--size` in bytes only). The value is a range expression like `">=72"`, where `"and"` selects rows inside a range (both conditions) and `"or"` selects rows outside a range (either condition); a malformed expression exits with code 2. `--format json`'s `SearchResult` gained `size_bytes` and `full_path` (null when the drive/folder is not connected), and `--format table` rows gained a full-path column, but there is no other change to chapter 7's exit codes or overall behavior. Reflects Detailed Design Rev.26.

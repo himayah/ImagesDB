@@ -1,8 +1,8 @@
-# 外付けHDD画像管理・類似検索システム 詳細設計書(Rev.25)
+# 外付けHDD画像管理・類似検索システム 詳細設計書(Rev.26)
 
 [English version](./ImageDB_DetailedDesign_EN.md)
 
-基本設計書([ImageDB_BasicDesign.md](./ImageDB_BasicDesign.md) Rev.9)で確定した仕様に基づく詳細設計書。Phase1(imgdbパッケージ、CLI本体)・imgdb_gui(GUIラッパー)ともに実装済みで、試運転可能な段階にある。Phase5(マルチプロファイル管理・複数人での共有、8.7章等)もimgdbパッケージ側は実装済み(imgdb_gui側のプロファイル管理・共有UIは未実装)。過去の検討経緯・各決定の背景は巻末の「変更履歴」を参照。
+基本設計書([ImageDB_BasicDesign.md](./ImageDB_BasicDesign.md) Rev.10)で確定した仕様に基づく詳細設計書。Phase1(imgdbパッケージ、CLI本体)・imgdb_gui(GUIラッパー)ともに実装済みで、試運転可能な段階にある。Phase5(マルチプロファイル管理・複数人での共有、8.7章等)もimgdbパッケージ側・imgdb_gui側(プロファイル管理・共有UI)ともに実装済み。過去の検討経緯・各決定の背景は巻末の「変更履歴」を参照。
 
 ---
 
@@ -556,7 +556,9 @@ flowchart TD
 class SearchQuery:
     vector: np.ndarray | None = None
     phash: str | None = None
-    meta_filters: dict | None = None   # date_from/date_to, camera, drive_label, name_like
+    meta_filters: dict | None = None   # date_from/date_to, camera, drive_label, name_like,
+                                       # width/height/size(各値はcli.py _parse_range_exprの
+                                       # 戻り値{"op1","val1","logic","op2","val2"}、10.1章参照)
     top_k: int = 30
 
 @dataclass
@@ -576,7 +578,11 @@ class SearchResult:
     exif_taken_at: str | None
     width: int | None
     height: int | None
+    size_bytes: int
     duplicate_count: int            # 同一content_hashを持つ他行の数(0なら重複無し)
+    full_path: str | None           # 該当ドライブ/フォルダが接続中でなければNone(Rev.26、
+                                     # MetadataDB.resolve_full_path()。drive_label_cache等と同様
+                                     # 検索1回あたりでキャッシュしてN+1問い合わせを避ける)
 
 def run_vector_search(q: SearchQuery, index: VectorIndexBackend,
                        meta_db: MetadataDB) -> list[SearchResult]:
@@ -590,9 +596,18 @@ def run_phash_search(q: SearchQuery, meta_db: MetadataDB,
                       max_distance: int = 8) -> list[SearchResult]:
     """Hamming距離の計算はnp.unpackbits/np.count_nonzeroで全件を一括ベクトル化する
     (1行ずつPythonループで比較する方式は使わない)。"""
+def _range_condition(column: str, cond: dict | None) -> tuple[str | None, list]:
+    """幅・高さ・ファイルサイズ用。cond(_parse_range_exprの戻り値)が無ければ
+    (None, [])。logicが無ければop1/val1のみのSQL条件、"and"なら両方を満たす行
+    (範囲の内側)、"or"ならいずれかを満たす行(範囲の外側。andだけでは表現できない
+    ため、以上/以下をプルダウンの選択肢にした上でorも選べるようにした)。"""
 def run_meta_search(q: SearchQuery, meta_db: MetadataDB) -> list[SearchResult]:
     """ファイル名/パスのname_like検索はfiles_fts(FTS5)をMATCHで使い、SQL側で
-    top_k件にLIMITする(全件取得してからPython側で切り詰める方式は使わない)。"""
+    top_k件にLIMITする(全件取得してからPython側で切り詰める方式は使わない)。
+    name_likeを含むすべてのmeta_filtersはANDで組み合わせられる(Rev.26以前は
+    name_like指定時に他の項目が無視される不具合があった)。width/height/sizeは
+    それぞれ_range_condition()を介して別次元同士はAND、同じ次元内の2条件は
+    cond["logic"]どおりAND/ORで結合する。"""
 
 def embed_query_text(text: str, cfg: ClipConfig) -> np.ndarray: ...
 def embed_query_image(path: Path, cfg: ClipConfig) -> np.ndarray:
@@ -1083,7 +1098,7 @@ imgdb = "imgdb.cli:main"
 | drives rename | --drive-id, --label(新しい表示名) | 0=成功, 2=drive_id未登録またはラベル重複, 7=sharing.mode=="readonly"のプロファイルで実行 |
 | drives delete | --drive-id, --yes(無指定ならdry-runで対象件数のみ表示), --format table\|json(dry-run・実行結果の件数表示用) | 0=成功(dry-run含む), 2=drive_id未登録, 6=--yes指定時のみ、他の書込み操作が実行中, 7=--yes指定時のみ、sharing.mode=="readonly"のプロファイルで実行 |
 | scan --drive &lt;label&gt; または --drive-id &lt;id&gt; | --full(明示フルスキャン), --quiet(進捗1行表示を抑制) | 0=成功, 1=利用者によるCtrl+C中断, 2=--drive/--drive-idが未登録, 3=一部スキップあり, 4=ドライブ/フォルダ未接続, 5=GPU利用不可, 6=他の書込み操作が実行中, 7=sharing.mode=="readonly"のプロファイルで実行 |
-| search text/image/similar/dup/meta ◆ | --top-k, --after, --camera, --phash-threshold, --format table\|json | 0, 1, 2=search imageで指定した画像が存在しない/読み込めない, 5=GPU利用不可(text/image/similarのみ。dup/metaはCLIP不使用のため対象外) |
+| search text/image/similar/dup/meta ◆ | --top-k, --after, --camera, --phash-threshold, --format table\|json(metaのみ追加で--name, --before, --drive-label, --width/--height/--size(範囲式、例: ">=72"・">=72 and <=144"・"<=72 or >=144"、--size はバイト単位)) | 0, 1, 2=search imageで指定した画像が存在しない/読み込めない、または--width/--height/--sizeの式が不正(argparseのArgumentTypeError), 5=GPU利用不可(text/image/similarのみ。dup/metaはCLIP不使用のため対象外) |
 | export --query-id --out | (検索結果のHTML出力。生成されたHTMLをブラウザで開く行為自体は人間が行うものであり、CLI一貫性の対象外とする) | 0, 1 |
 | maintenance check-consistency ◆ | --format table\|json | 0=問題なし, 3=問題検出(ログ参照) |
 | maintenance review-missing ◆ | --retention-days(既定はlifecycle.missing_retention_days), --format table\|json。**読み取り専用**、何も変更しない | 0 |
@@ -1132,7 +1147,8 @@ imgdb = "imgdb.cli:main"
         {"file_id": 12345, "canonical_file_id": 12345, "content_hash": "blake3:...",
          "score": 0.8732, "rel_path": "2020\\summer\\IMG_001.jpg", "drive_label": "HDD-01",
          "drive_id": 1, "exif_taken_at": "2020-07-15T10:22:00", "width": 4032,
-         "height": 3024, "duplicate_count": 0}
+         "height": 3024, "size_bytes": 5242880, "duplicate_count": 0,
+         "full_path": "D:\\2020\\summer\\IMG_001.jpg"}
     ],
     "count": 30
 }
@@ -1321,3 +1337,4 @@ flowchart LR
 - **Rev.23**: Rev.22の「1人(オーナー)固定・他は読み取り専用」という方式について、「複数人が交代で更新できるようにしたい」という要望(基本設計書21章Rev.7・計画)を受け、`SharingConfig.mode`に`"collaborative"`を追加した3値化を行った(8.1章)。`"collaborative"`では共有先に`sharing.shared_dest`で別途接続し、ローカルの`metadata.db`に新設の`sync_state`テーブル(`shared_dest`・`base_seq`・`publisher_id`)で直近のチェックアウト/公開の版番号を保持する。`ops/share.py`に`checkout_share()`・`check_and_merge()`を新設し、`publish_share()`を拡張して、公開直前に共有先の公開履歴(`history/`、追記専用)を確認し、競合が無ければ公開、別々のファイル/ドライブの追加のみで競合しなければ自動マージ、状態変更が重なって競合すれば自分の更新を破棄する楽観的並行性制御を追加した(8.7章・終了コード3)。この自動マージを安全にするため、ローカル連番だった`file_id`/`drive_id`を`volume_guid`・相対パス等から決定的に計算するグローバルなハッシュ値へ置き換える方針を確定し、既存DBを再スキャンなしで移行する`imgdb maintenance migrate-ids`(`ops/idmigrate.py`)を新設した(8.7章・10.1章)。11章に`"collaborative"`時の検証ルール(`shared_dest`必須、グローバルID移行済みであること)を追加し、12章に2者の競合シナリオを含む結合テストを追加した。**本リビジョンも方針確定のみであり、実装はまだ行っていない。** GUIラッパー側の詳細はGUIラッパー設計書Rev.22を参照。
 - **Rev.24**: 経験豊富なプロジェクトマネジメント経験者の視点での第三者レビュー(基本設計書21章Rev.8)を受け、Rev.23の実装方針を以下のとおり見直した。**本リビジョンも方針確定のみであり、実装はまだ行っていない。** (1) 衝突検出(ソルト再計算)を移行ツール専用の処理から、`db/metadata.py`の共通関数`compute_drive_id`/`compute_file_id`へ切り出し、移行済みDBの`register_drive`/`insert_file`(8.2章)・`migrate_ids`(8.7章)の全てがこれを使う恒常的な仕組みに変更した。(2) 公開直前の差分計算を、曖昧だった「`scan_sessions`集計、またはローカル基準スナップショットとの比較」という両論併記から、チェックアウト/公開成功時点の軽量な基準テーブル`checkout_baseline_files`/`checkout_baseline_drives`(8.1章、thumbnails.dbは複製しない)との比較に一本化した。(3) 公開履歴(`history/`)を単一の追記ログから版番号ごとの排他的新規作成ファイルへ変更し、新設の`claim_seq()`(8.7章)に一本化した。`checkout_share()`の「最初の参加者」判定も特別扱いをやめ、claim_seqによる版番号1の確保という同じ経路に統一し、チェックアウト時に残っていたtest-and-set的な競合窓を解消した。(4) `check_and_merge()`の競合解決を、`conflicting_hashes`を実際に使った部分マージ(`action="partial_merge"`)に変更し、重なった`content_hash`だけを除外して残りは公開・マージするようにした(全差分が重なる場合のみ何も公開されない)。(5) 版番号確定の残存競合(クラウド同期フォルダ向け)のタイブレークを、`published_at`のようなウォールクロックから`publisher_id`の文字列比較のような決定的な基準へ変更した。(6) 公開後の再確認までの待機時間を`sharing.publish_recheck_delay_seconds`(既定10.0秒、8.1章・11章)としてconfig.yamlに明示した。9章・10.1章の終了コード3の説明、12章のテスト計画をいずれも上記に合わせて更新した。GUIラッパー側の詳細はGUIラッパー設計書Rev.24を参照。
 - **Rev.25**: Rev.22〜24で確定した方針に基づき、imgdbパッケージ(CLI本体)側の実装を完了した。本章全体(3章のスキーマ・8.1章・8.2章・8.7章・9章・10.1章・11章・12章)から「計画」「現時点では未実装」の記述を外し、実装済みの仕様として記述し直した。実装にあたり、本文の方針から以下の2点を変更した: (1) `claim_seq()`(8.7章)は、21.4章・本章Rev.24時点では「一時ファイルへ書いてから`os.replace`を試みる」としていたが、renameは「既に存在すれば失敗する」という排他性を保証しないため、`os.open(path, os.O_CREAT|os.O_EXCL|os.O_WRONLY)`による直接の新規作成に変更した(8.7章)。(2) `migrate_ids()`(8.7章)が、直前の`scan`がインデックスのチェックポイント前に中断していた場合に`vectors.wal`(未チェックポイント分のベクトルを保持する書き込み先行ログ、`scan/runner.py`は次回`scan`開始時にのみこれを再生する)を移行対象に含めていなかった欠陥を実装レビューで発見し、移行前にWALを旧インデックスへ再生してから`iter_reconstruct`する処理と、移行成功後にWALを空へ戻す処理を追加して解決した(8.7章)。また、ドキュメント化が本文に欠けていた以下の実装詳細を追記した: `checkout_share()`の署名に`config_path`引数(呼び出し元のconfig.yaml自身のパス)が必要であること、`MergeDecision`データクラスの定義(`claimed_seq`・`publish_file_ids`・`publish_drive_ids`)、collaborativeモードでの実際の書き出し手順(「スクラッチマージ」、`_write_merged_snapshot()`)、スナップショットを別ディレクトリへコピーした後に`vector_index_state.index_file_path`を書き換える`_rewrite_index_file_path()`(いずれも8.7章)。新規23件のテスト(`tests/test_global_ids.py`・`tests/test_idmigrate.py`・`tests/test_sharing_config.py`・`tests/test_share.py`・`tests/test_cli_sharing.py`)を追加し、既存分を含め全テストが通ることを確認した。GUIラッパー側(GUIラッパー設計書12章)は本リビジョンの対象外で未着手のまま残っている。基本設計書Rev.9・CLI取扱説明書Rev.15を参照。
+- **Rev.26**: 「検索結果にファイルのフルパスも表示してほしい」「メタデータ検索で画像の縦横のドット数・ファイルサイズをそれぞれ以上/以下で絞り込みたい」という要望を受け対応した。`MetadataDB.resolve_full_path(drive_id, rel_path, cache=None)`(8.2章)を新設し、`resolve_drive_root`で該当ドライブ/フォルダが接続中と判定できた場合のみ絶対パス文字列を返す(未接続時はNone、呼び出し側はrel_path+drive_labelで代替表示する)。`SearchResult`(8.6章)に`size_bytes`・`full_path`を追加し、`_to_result()`は`drive_label_cache`等と同様の検索1回あたりのキャッシュ(`full_path_cache`)を使ってN+1問い合わせを避ける。`search meta`(10.1章)に`--width`/`--height`/`--size`(`--size`のみバイト単位)を追加した。いずれも範囲式(`cli.py _parse_range_expr`、正規表現で検証)を受け取り、単一条件(`">=72"`)のほか、`and`で両条件を満たす行(範囲の内側、例: `">=72 and <=144"`)、`or`でいずれかを満たす行(範囲の外側、例: `"<=72 or >=144"`。`and`では表現できないためGUI側の「以上/以下」選択肢に`or`も用意する根拠になった)を指定できる。`run_meta_search()`(8.6章)に新設した`_range_condition()`がこれをSQLへ変換する(`op1`/`op2`は正規表現で`">="`/`"<="`の2値に限定済みのため、そのままSQLへ埋め込んでも injection の懸念はない)。当初`--width-min`/`--width-max`方式(AND専用)で実装したが、利用者からのフィードバックで「範囲の外側」を指定する手段が無いこと、2つの入力欄のどちらが以上/以下かが分かりにくいことが判明し、本リビジョン内で範囲式方式に改めた(CLIフラグの変更を伴うため、GUIラッパー設計書Rev.27時点の実装からは置き換えとなる)。あわせて、`run_meta_search()`が`--name`(name_like)指定時に他の条件(`--camera`/`--after`/`--before`/`--drive-label`)を無視していた不具合(利用者向け説明文は「組み合わせられる」としていたため、実装側の不備と判断)を修正し、name_likeを含むすべての条件がANDで組み合わせられるようにした。GUIラッパー側の詳細はGUIラッパー設計書Rev.27を参照。

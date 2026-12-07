@@ -6,7 +6,9 @@ from pathlib import Path
 
 import pytest
 
+from imgdb.cli import _parse_range_expr
 from imgdb.db.metadata import MetadataDB
+from imgdb.search.meta_search import run_meta_search
 from imgdb.search.phash_search import _hex_to_bits, run_phash_search
 from imgdb.search.query import SearchQuery
 
@@ -31,9 +33,9 @@ def db(tmp_path):
         yield d
 
 
-def make_stat(tmp_path, name):
+def make_stat(tmp_path, name, size=1):
     p = tmp_path / name
-    p.write_bytes(b"x")
+    p.write_bytes(b"x" * size)
     return p.stat()
 
 
@@ -62,3 +64,79 @@ def test_run_phash_search_orders_by_distance_and_respects_max_distance(db, tmp_p
 def test_run_phash_search_empty_when_no_canonical_rows(db):
     q = SearchQuery(phash="0000000000000000", top_k=10)
     assert run_phash_search(q, db, max_distance=8) == []
+
+
+@pytest.mark.parametrize(
+    "expr, expected",
+    [
+        (">=72", {"op1": ">=", "val1": 72.0, "logic": None, "op2": None, "val2": None}),
+        ("<=72", {"op1": "<=", "val1": 72.0, "logic": None, "op2": None, "val2": None}),
+        (">=72 and <=144", {"op1": ">=", "val1": 72.0, "logic": "and", "op2": "<=", "val2": 144.0}),
+        ("<=72 or >=144", {"op1": "<=", "val1": 72.0, "logic": "or", "op2": ">=", "val2": 144.0}),
+        (" >= 72.5 AND <= 144 ", {"op1": ">=", "val1": 72.5, "logic": "and", "op2": "<=", "val2": 144.0}),
+    ],
+)
+def test_parse_range_expr_accepts_valid_expressions(expr, expected):
+    assert _parse_range_expr(expr) == expected
+
+
+@pytest.mark.parametrize("expr", ["", "72", ">72", ">=72 xor <=144", ">=72 and", ">= and <=144"])
+def test_parse_range_expr_rejects_invalid_expressions(expr):
+    import argparse
+
+    with pytest.raises(argparse.ArgumentTypeError):
+        _parse_range_expr(expr)
+
+
+def test_run_meta_search_filters_by_width_height_and_size(db, tmp_path):
+    drive_id = db.register_drive("{g}", "D", 1)
+
+    small = make_stat(tmp_path, "small.jpg", size=10)
+    small_id = db.insert_file(drive_id, "small.jpg", small, "blake3:small", None)
+    db.update_feature_result(small_id, None, 100, 200, {})
+
+    big = make_stat(tmp_path, "big.jpg", size=10_000)
+    big_id = db.insert_file(drive_id, "big.jpg", big, "blake3:big", None)
+    db.update_feature_result(big_id, None, 4000, 3000, {})
+
+    # 横(width)のみの下限(以上)
+    q = SearchQuery(meta_filters={"width": _parse_range_expr(">=1000")}, top_k=10)
+    assert [r.rel_path for r in run_meta_search(q, db)] == ["big.jpg"]
+
+    # 縦(height)の上限(以下)
+    q = SearchQuery(meta_filters={"height": _parse_range_expr("<=1000")}, top_k=10)
+    assert [r.rel_path for r in run_meta_search(q, db)] == ["small.jpg"]
+
+    # ファイルサイズの下限(以上)
+    q = SearchQuery(meta_filters={"size": _parse_range_expr(">=1000")}, top_k=10)
+    assert [r.rel_path for r in run_meta_search(q, db)] == ["big.jpg"]
+
+    # 複数の次元を組み合わせたAND(どちらにも一致しない範囲)
+    q = SearchQuery(
+        meta_filters={"width": _parse_range_expr(">=1000"), "height": _parse_range_expr("<=1000")}, top_k=10
+    )
+    assert run_meta_search(q, db) == []
+
+    # 同じ次元内でのAND(範囲の内側): 幅50〜200の範囲に入るのはsmall.jpg(100)のみ、big.jpg(4000)は入らない
+    q = SearchQuery(meta_filters={"width": _parse_range_expr(">=50 and <=200")}, top_k=10)
+    assert [r.rel_path for r in run_meta_search(q, db)] == ["small.jpg"]
+
+    # 同じ次元内でのOR(範囲の外側): 幅50〜200の範囲の外に出るのはbig.jpg(4000)のみ、small.jpg(100)は範囲内なので外れる
+    q = SearchQuery(meta_filters={"width": _parse_range_expr("<=50 or >=201")}, top_k=10)
+    assert [r.rel_path for r in run_meta_search(q, db)] == ["big.jpg"]
+
+
+def test_run_meta_search_combines_name_like_with_other_filters(db, tmp_path):
+    """以前はname_like指定時に他の条件(camera等)が無視されていた(利用者向け説明文は
+    「組み合わせられる」としていたため、実装側の不備として修正)。"""
+    drive_id = db.register_drive("{g}", "D", 1)
+
+    canon_id = db.insert_file(drive_id, "photo_canon.jpg", make_stat(tmp_path, "photo_canon.jpg"),
+                               "blake3:canon", None)
+    db.update_feature_result(canon_id, None, None, None, {"camera": "Canon"})
+    sony_id = db.insert_file(drive_id, "photo_sony.jpg", make_stat(tmp_path, "photo_sony.jpg"),
+                              "blake3:sony", None)
+    db.update_feature_result(sony_id, None, None, None, {"camera": "Sony"})
+
+    q = SearchQuery(meta_filters={"name_like": "photo", "camera": "Canon"}, top_k=10)
+    assert [r.rel_path for r in run_meta_search(q, db)] == ["photo_canon.jpg"]

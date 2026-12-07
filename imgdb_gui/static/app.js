@@ -107,7 +107,7 @@ async function pickFolder(inputEl) {
 
 // 終了コード -> 表示(GUIラッパー設計書8章)
 function describeExitCode(rc) {
-  const kinds = { 0: "", 1: "error", 2: "error", 3: "warn", 4: "error", 5: "error", 6: "warn" };
+  const kinds = { 0: "", 1: "error", 2: "error", 3: "warn", 4: "error", 5: "error", 6: "warn", 7: "warn" };
   if (rc in kinds) {
     return { kind: kinds[rc], msg: t("exit." + rc) };
   }
@@ -120,6 +120,64 @@ function fmtBytes(n) {
   let i = 0, v = n;
   while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
   return v.toFixed(1) + " " + units[i];
+}
+
+// --- メタデータ検索の横/縦ドット数・ファイルサイズの範囲条件ビルダー ---
+// 「以上」「以下」をプルダウンの選択肢として明示し(以前は2つの入力欄の位置で暗黙に
+// 区別していたため分かりにくいという指摘を受けた)、「かつ/または」で2つ目の条件を
+// 追加できるようにする(例: 72以上かつ144以下=範囲の内側、72以下または144以上=
+// 範囲の外側。ANDでは「外側」を表現できないため、ORの選択肢が必要)。
+function condRowHtml(prefix, step) {
+  const stepAttr = step ? ` step="${step}"` : "";
+  const opOptions = `<option value=">=">${t("search.op_ge")}</option><option value="<=">${t("search.op_le")}</option>`;
+  return `
+    <div class="cond-row">
+      <select id="${prefix}-op1">${opOptions}</select>
+      <input id="${prefix}-val1" class="no-spin" type="number" min="0"${stepAttr}>
+      <select id="${prefix}-logic">
+        <option value="">${t("search.logic_none")}</option>
+        <option value="and">${t("search.logic_and")}</option>
+        <option value="or">${t("search.logic_or")}</option>
+      </select>
+      <span class="cond-extra" id="${prefix}-extra" style="display:none">
+        <select id="${prefix}-op2">${opOptions}</select>
+        <input id="${prefix}-val2" class="no-spin" type="number" min="0"${stepAttr}>
+      </span>
+    </div>`;
+}
+
+function wireCondRow(prefix) {
+  const logicEl = document.getElementById(`${prefix}-logic`);
+  const extraEl = document.getElementById(`${prefix}-extra`);
+  logicEl.onchange = () => {
+    const show = !!logicEl.value;
+    extraEl.style.display = show ? "inline-flex" : "none";
+    if (!show) document.getElementById(`${prefix}-val2`).value = "";
+  };
+}
+
+// cli.pyの_parse_range_exprが受け取れる式文字列(例: ">=72"、">=72 and <=144")を
+// 組み立てる。1つ目の条件が未入力ならこの項目自体を指定しない(null)。toBytesは
+// ファイルサイズ用(入力はMB、送信はバイト)。
+function readRangeExpr(prefix, { toBytes = false } = {}) {
+  const raw1 = document.getElementById(`${prefix}-val1`).value;
+  if (raw1 === "") return null;
+  const num1 = parseFloat(raw1);
+  if (isNaN(num1)) return null;
+  const op1 = document.getElementById(`${prefix}-op1`).value;
+  const val1 = toBytes ? Math.round(num1 * 1024 * 1024) : num1;
+  let expr = `${op1}${val1}`;
+  const logic = document.getElementById(`${prefix}-logic`).value;
+  if (logic) {
+    const raw2 = document.getElementById(`${prefix}-val2`).value;
+    const num2 = parseFloat(raw2);
+    if (raw2 !== "" && !isNaN(num2)) {
+      const op2 = document.getElementById(`${prefix}-op2`).value;
+      const val2 = toBytes ? Math.round(num2 * 1024 * 1024) : num2;
+      expr += ` ${logic} ${op2}${val2}`;
+    }
+  }
+  return expr;
 }
 
 // --- 画像ファイルのドラッグ&ドロップ(app.py側のwindow.dom.bodyリスナーから中継される) ---
@@ -169,6 +227,204 @@ function applyNavLabels() {
   });
 }
 
+// --- プロファイル管理・画面出し分け(GUIラッパー設計書12章) ---
+
+let currentAccessMode = null; // "owner" | "readonly" | "collaborative" | null
+
+function accessBadgeText(mode) {
+  if (mode === "readonly") return t("profiles.badge_readonly");
+  if (mode === "collaborative") return t("profiles.badge_collaborative");
+  return "";
+}
+
+// readonly時はスキャン・メンテナンスの画面自体を非表示にする(12.4章)。既にそこを
+// 見ていた場合はダッシュボードへ退避する(消えた画面に取り残されないようにする)。
+function applyAccessModeGating(mode) {
+  currentAccessMode = mode;
+  const hiddenViews = mode === "readonly" ? ["scan", "maintenance"] : [];
+  document.querySelectorAll(".nav-item[data-view]").forEach((btn) => {
+    btn.style.display = hiddenViews.includes(btn.dataset.view) ? "none" : "";
+  });
+  if (hiddenViews.includes(currentView)) render("dashboard");
+
+  const badge = document.getElementById("profile-badge");
+  const text = accessBadgeText(mode);
+  badge.textContent = text;
+  badge.className = "badge" + (mode ? " " + mode : "");
+  badge.style.display = text ? "" : "none";
+}
+
+async function loadProfileBar() {
+  const select = document.getElementById("profile-select");
+  try {
+    const data = await api.get("/api/profiles");
+    select.innerHTML = data.profiles.map((p) =>
+      `<option value="${escapeAttr(p.name)}" ${p.name === data.active ? "selected" : ""}>${escapeHtml(p.name)}</option>`
+    ).join("");
+  } catch (e) {
+    select.innerHTML = "";
+  }
+}
+
+document.getElementById("profile-select").onchange = async (e) => {
+  const name = e.target.value;
+  let running = false;
+  try {
+    running = (await api.get("/api/jobs/running")).running;
+  } catch (err) { /* サーバー応答不可時はそのまま切替を試みる */ }
+  if (running) {
+    toast(t("profiles.switch_job_running"), "warn");
+    await loadProfileBar();
+    return;
+  }
+  try {
+    const r = await api.post("/api/profiles/switch", { name });
+    applyAccessModeGating(r.access_mode);
+    await loadProfileBar();
+    render("dashboard");
+  } catch (err) {
+    toast(t("profiles.switch_failed", { error: err.detail || err }), "error");
+    await loadProfileBar();
+  }
+};
+
+function openAddProfileWizard() {
+  const area = document.getElementById("modal-area");
+  area.innerHTML = `
+    <div class="modal-overlay">
+      <div class="modal-box" style="max-width:480px">
+        <h2 style="margin-top:0">${t("profiles.wizard_title")}</h2>
+        <div class="tabs">
+          <div class="tab active" id="wizard-tab-new">${t("profiles.wizard_tab_new")}</div>
+          <div class="tab" id="wizard-tab-existing">${t("profiles.wizard_tab_existing")}</div>
+        </div>
+        <div id="wizard-body"></div>
+        <div class="actions">
+          <button class="btn secondary" id="wizard-cancel">${t("common.cancel")}</button>
+          <button class="btn" id="wizard-confirm">${t("profiles.wizard_confirm_btn")}</button>
+        </div>
+        <div id="wizard-result" class="muted" style="margin-top:8px"></div>
+      </div>
+    </div>`;
+  const close = () => { area.innerHTML = ""; };
+  document.getElementById("wizard-cancel").onclick = close;
+
+  let tabMode = "new";
+  function renderBody() {
+    const body = document.getElementById("wizard-body");
+    if (tabMode === "new") {
+      body.innerHTML = `
+        <label>${t("profiles.name_label")}</label>
+        <input id="wizard-name" style="width:100%">
+        <label>${t("profiles.folder_label")}</label>
+        <div style="display:flex; gap:8px;">
+          <input id="wizard-folder" style="flex:1">
+          <button class="btn secondary" id="wizard-pick-folder">${t("drives.pick_btn")}</button>
+        </div>
+        <div class="wizard-type">
+          <label><input type="radio" name="wizard-mode" value="owner" checked> ${t("profiles.type_owner")}</label>
+          <label><input type="radio" name="wizard-mode" value="readonly"> ${t("profiles.type_readonly")}</label>
+          <label><input type="radio" name="wizard-mode" value="collaborative"> ${t("profiles.type_collaborative")}</label>
+        </div>
+        <div id="wizard-shared-dest-wrap" style="display:none">
+          <label>${t("profiles.shared_dest_label")}</label>
+          <div style="display:flex; gap:8px;">
+            <input id="wizard-shared-dest" style="flex:1">
+            <button class="btn secondary" id="wizard-pick-shared-dest">${t("drives.pick_btn")}</button>
+          </div>
+        </div>`;
+      document.getElementById("wizard-pick-folder").onclick = () => pickFolder(document.getElementById("wizard-folder"));
+      document.getElementById("wizard-pick-shared-dest").onclick = () => pickFolder(document.getElementById("wizard-shared-dest"));
+      body.querySelectorAll('input[name="wizard-mode"]').forEach((r) => {
+        r.onchange = () => {
+          const checked = document.querySelector('input[name="wizard-mode"]:checked').value;
+          document.getElementById("wizard-shared-dest-wrap").style.display = checked === "collaborative" ? "" : "none";
+        };
+      });
+    } else {
+      body.innerHTML = `
+        <label>${t("profiles.name_label")}</label>
+        <input id="wizard-name" style="width:100%">
+        <label>${t("profiles.config_path_label")}</label>
+        <input id="wizard-config-path" style="width:100%">`;
+    }
+  }
+  renderBody();
+
+  document.getElementById("wizard-tab-new").onclick = () => {
+    tabMode = "new";
+    document.getElementById("wizard-tab-new").classList.add("active");
+    document.getElementById("wizard-tab-existing").classList.remove("active");
+    renderBody();
+  };
+  document.getElementById("wizard-tab-existing").onclick = () => {
+    tabMode = "existing";
+    document.getElementById("wizard-tab-existing").classList.add("active");
+    document.getElementById("wizard-tab-new").classList.remove("active");
+    renderBody();
+  };
+
+  document.getElementById("wizard-confirm").onclick = async () => {
+    const resultEl = document.getElementById("wizard-result");
+    const name = document.getElementById("wizard-name").value.trim();
+    if (!name) { toast(t("profiles.need_name_warn"), "warn"); return; }
+
+    if (tabMode === "existing") {
+      const configPath = document.getElementById("wizard-config-path").value.trim();
+      if (!configPath) { toast(t("profiles.need_config_path_warn"), "warn"); return; }
+      try {
+        await api.post("/api/profiles", { name, config_path: configPath });
+        toast(t("profiles.added"));
+        close();
+        await loadProfileBar();
+      } catch (e) {
+        resultEl.innerHTML = `<span class="error-box">${t("profiles.add_failed", { error: e.detail || e })}</span>`;
+      }
+      return;
+    }
+
+    const folder = document.getElementById("wizard-folder").value.trim();
+    const mode = document.querySelector('input[name="wizard-mode"]:checked').value;
+    const sharedDest = document.getElementById("wizard-shared-dest") ? document.getElementById("wizard-shared-dest").value.trim() : "";
+    if (!folder) { toast(t("profiles.need_folder_warn"), "warn"); return; }
+    if (mode === "collaborative" && !sharedDest) { toast(t("profiles.need_shared_dest_warn"), "warn"); return; }
+
+    try {
+      const body = { name, folder, mode };
+      if (mode === "collaborative") body.shared_dest = sharedDest;
+      const r = await api.post("/api/profiles/new", body);
+      if (!r.job_id) {
+        toast(t("profiles.added"));
+        close();
+        await loadProfileBar();
+        return;
+      }
+      resultEl.textContent = t("profiles.checkout_running");
+      document.getElementById("wizard-confirm").disabled = true;
+      const poll = setInterval(async () => {
+        const s = await api.get(`/api/share/checkout/${r.job_id}/status`);
+        if (s.job.running) return;
+        clearInterval(poll);
+        document.getElementById("wizard-confirm").disabled = false;
+        if (s.job.returncode === 0) {
+          toast(t("profiles.checkout_done"));
+          close();
+          await loadProfileBar();
+        } else if (s.job.returncode === 2) {
+          resultEl.innerHTML = `<span class="error-box">${t("profiles.checkout_needs_migration")}</span>`;
+        } else {
+          const info = describeExitCode(s.job.returncode);
+          resultEl.innerHTML = `<span class="error-box">${info.msg}</span>`;
+        }
+      }, 1500);
+    } catch (e) {
+      resultEl.innerHTML = `<span class="error-box">${t("profiles.add_failed", { error: e.detail || e })}</span>`;
+    }
+  };
+}
+
+document.getElementById("profile-add-btn").onclick = openAddProfileWizard;
+
 // --- 終了(サイドバーの「終了」ボタン・ウィンドウ右上のXで共通、GUIラッパー設計書7章) ---
 
 async function requestExit() {
@@ -209,8 +465,9 @@ views.dashboard = async (el) => {
     return;
   }
   const status = await api.get("/api/status");
+  const badgeText = accessBadgeText(currentAccessMode);
   el.innerHTML = `
-    <h1>${t("dashboard.title")}</h1>
+    <h1>${t("dashboard.title")} ${badgeText ? `<span class="badge ${currentAccessMode}">${badgeText}</span>` : ""}</h1>
     <div class="card card-grid">
       <div class="stat"><div class="num">${status.drives_count}</div><div class="label">${t("dashboard.drives_count")}</div></div>
       <div class="stat"><div class="num">${status.files_count}</div><div class="label">${t("dashboard.files_count")}</div></div>
@@ -233,6 +490,7 @@ views.dashboard = async (el) => {
 // --- ドライブ管理 ---
 
 views.drives = async (el) => {
+  const readonly = currentAccessMode === "readonly";
   const data = await api.get("/api/drives");
   const drives = data.drives || [];
   const rows = drives.map((d) => `
@@ -240,9 +498,9 @@ views.drives = async (el) => {
       <td>${d.label}</td>
       <td>${d.subpath ? d.subpath : t("drives.target_whole")}</td>
       <td>${d.last_seen_at || "-"}</td>
-      <td>
+      <td>${readonly ? "" : `
         <button class="btn secondary drive-rename" data-id="${d.drive_id}" data-label="${escapeAttr(d.label)}">${t("drives.rename_btn")}</button>
-        <button class="btn danger drive-delete" data-id="${d.drive_id}" data-label="${escapeAttr(d.label)}">${t("drives.delete_btn")}</button>
+        <button class="btn danger drive-delete" data-id="${d.drive_id}" data-label="${escapeAttr(d.label)}">${t("drives.delete_btn")}</button>`}
       </td>
     </tr>`
   ).join("");
@@ -252,6 +510,7 @@ views.drives = async (el) => {
       <table><thead><tr><th>${t("drives.col_label")}</th><th>${t("drives.col_target")}</th><th>${t("drives.col_last_seen")}</th><th>${t("drives.col_actions")}</th></tr></thead>
       <tbody>${rows || `<tr><td colspan=4 class='muted'>${t("drives.none_registered")}</td></tr>`}</tbody></table>
     </div>
+    ${readonly ? "" : `
     <div class="card">
       <h2>${t("drives.add_section_title")}</h2>
       <label>${t("drives.folder_label")}</label>
@@ -262,7 +521,8 @@ views.drives = async (el) => {
       <label>${t("drives.label_label")}</label>
       <input id="drive-label" placeholder="${t("drives.label_placeholder")}">
       <div style="margin-top:12px"><button class="btn" id="register-btn">${t("drives.register_btn")}</button></div>
-    </div>`;
+    </div>`}`;
+  if (readonly) return;
   document.getElementById("pick-drive-path").onclick = () => pickFolder(document.getElementById("drive-path"));
   document.getElementById("register-btn").onclick = async () => {
     const path = document.getElementById("drive-path").value;
@@ -528,8 +788,15 @@ views.search = async (el) => {
         </div>
         <label>${t("search.meta_drive_label")}</label>
         <select id="meta-drive" style="width:100%"><option value="">${t("search.meta_drive_any")}</option>${driveOptionsHtml}</select>
+        <label>${t("search.meta_width_label")}</label>
+        ${condRowHtml("meta-width")}
+        <label>${t("search.meta_height_label")}</label>
+        ${condRowHtml("meta-height")}
+        <label>${t("search.meta_size_label")}</label>
+        ${condRowHtml("meta-size", "0.1")}
         <div style="margin-top:8px"><button class="btn" id="go">${t("search.meta_show_btn")}</button></div>
         <p class="muted">${t("search.meta_note")}</p>`;
+      ["meta-width", "meta-height", "meta-size"].forEach((prefix) => wireCondRow(prefix));
     }
     document.getElementById("go").onclick = () => {
       currentTopK = PAGE_SIZE; // タブ切替・新しい条件での検索は常に1ページ目から
@@ -567,12 +834,13 @@ views.search = async (el) => {
       if (selectedFileId !== fileId) return; // その間に別のサムネイルが選択された
       const dupHtml = d.duplicates.length
         ? `<h3>${t("search.duplicates_title")}</h3><ul>${d.duplicates.map((x) =>
-            `<li>${escapeHtml(x.rel_path)}<br><span class="muted">${escapeHtml(x.drive_label)}</span></li>`).join("")}</ul>`
+            `<li>${escapeHtml(x.rel_path)}<br><span class="muted">${escapeHtml(x.drive_label)}</span>${x.full_path ? `<br><span class="mono">${escapeHtml(x.full_path)}</span>` : ""}</li>`).join("")}</ul>`
         : `<p class='muted'>${t("search.no_duplicates")}</p>`;
       panel.innerHTML = `
         <h2>${t("search.file_info_title")}</h2>
         <p>${escapeHtml(d.rel_path)}<br><span class="muted">${escapeHtml(d.drive_label)}</span></p>
-        <table>
+        <table class="detail-table">
+          <tr><td>${t("search.full_path")}</td><td class="mono">${d.full_path ? escapeHtml(d.full_path) : t("search.full_path_unavailable")}</td></tr>
           <tr><td>${t("search.taken_at")}</td><td>${escapeHtml(d.exif_taken_at || "-")}</td></tr>
           <tr><td>${t("search.camera")}</td><td>${escapeHtml(d.exif_camera || "-")}</td></tr>
           <tr><td>${t("search.size")}</td><td>${fmtBytes(d.size_bytes)}${d.width && d.height ? ` (${d.width}x${d.height})` : ""}</td></tr>
@@ -670,12 +938,18 @@ views.search = async (el) => {
       if (after) body.after = after;
       if (before) body.before = before;
       if (driveLabel) body.drive_label = driveLabel;
+      const widthExpr = readRangeExpr("meta-width");
+      const heightExpr = readRangeExpr("meta-height");
+      const sizeExpr = readRangeExpr("meta-size", { toBytes: true });
+      if (widthExpr) body.width = widthExpr;
+      if (heightExpr) body.height = heightExpr;
+      if (sizeExpr) body.size = sizeExpr;
     }
     try {
       const data = await api.post("/api/search", body);
       const results = data.results || [];
       resultsEl.innerHTML = results.map((r) => `
-        <div class="thumb-cell" data-file-id="${r.file_id}">
+        <div class="thumb-cell" data-file-id="${r.file_id}" title="${escapeAttr(r.full_path || "")}">
           <img src="/api/thumbnail/${encodeURIComponent(r.content_hash)}" loading="lazy">
           <div class="score">${r.score != null ? r.score.toFixed(3) : ""}</div>
           <div class="meta">${r.rel_path}<br>${r.drive_label}${r.duplicate_count ? t("search.duplicate_count_suffix", { count: r.duplicate_count }) : ""}${r.exif_taken_at ? "<br>" + r.exif_taken_at.slice(0, 10) : ""}</div>
@@ -718,8 +992,23 @@ views.search = async (el) => {
 // --- メンテナンス ---
 
 views.maintenance = async (el) => {
+  let migrateIdsHtml = "";
+  try {
+    const migStatus = await api.get("/api/maintenance/migrate-ids-status");
+    if (!migStatus.migrated) {
+      migrateIdsHtml = `
+        <div class="card" id="migrate-ids-card">
+          <h2>${t("maintenance.migrate_ids_title")}</h2>
+          <p class="muted">${t("maintenance.migrate_ids_desc")}</p>
+          <button class="btn secondary" id="migrate-ids-btn">${t("maintenance.migrate_ids_btn")}</button>
+          <div class="muted" id="migrate-ids-result"></div>
+        </div>`;
+    }
+  } catch (e) { /* 取得に失敗してもメンテナンス画面自体は表示する */ }
+
   el.innerHTML = `
     <h1>${t("maintenance.title")}</h1>
+    ${migrateIdsHtml}
     <div class="card">
       <h2>${t("maintenance.missing_title")}</h2>
       <div id="missing-list" class="muted">${t("common.loading")}</div>
@@ -732,6 +1021,28 @@ views.maintenance = async (el) => {
       <button class="btn secondary" id="gc-thumbnails">${t("maintenance.gc_thumbnails_btn")}</button>
     </div>
     <div id="maint-result"></div>`;
+
+  const migrateBtn = document.getElementById("migrate-ids-btn");
+  if (migrateBtn) {
+    migrateBtn.onclick = async () => {
+      migrateBtn.disabled = true;
+      document.getElementById("migrate-ids-result").textContent = t("maintenance.migrate_ids_running");
+      try {
+        const { job_id } = await api.post("/api/maintenance/migrate-ids", {});
+        const poll = setInterval(async () => {
+          const s = await api.get(`/api/jobs/${job_id}/status`);
+          if (s.running) return;
+          clearInterval(poll);
+          const info = describeExitCode(s.returncode);
+          toast(info.msg, info.kind);
+          render("maintenance");
+        }, 1500);
+      } catch (e) {
+        migrateBtn.disabled = false;
+        document.getElementById("migrate-ids-result").textContent = t("maintenance.migrate_ids_failed", { error: e.detail || e });
+      }
+    };
+  }
 
   const data = await api.get("/api/maintenance/review-missing");
   const files = data.files || [];
@@ -769,7 +1080,45 @@ views.maintenance = async (el) => {
 
 // --- バックアップ ---
 
+function renderConflictModal(conflictingFiles, allConflicted) {
+  const list = (conflictingFiles || []).map((f) =>
+    `<li>${escapeHtml(f.rel_path)}<br><span class="muted">${escapeHtml(f.drive_label)}</span></li>`
+  ).join("");
+  const message = `<p>${allConflicted ? t("share.publish_all_conflicted") : t("share.publish_partial_intro")}</p><ul>${list}</ul>`;
+  showModal(message, { confirmOnly: true, confirmLabel: "OK" });
+}
+
+function pollShareJob(jobId, resultEl, doneKey) {
+  return new Promise((resolve) => {
+    const poll = setInterval(async () => {
+      const s = await api.get(`/api/share/publish/${jobId}/status`);
+      if (s.job.running) return;
+      clearInterval(poll);
+      resultEl.textContent = "";
+      const rc = s.job.returncode;
+      if (rc === 0) {
+        toast(t(doneKey));
+      } else if (rc === 3) {
+        const result = s.result || {};
+        const files = result.conflicting_files || [];
+        if (files.length === 0) {
+          // 競合ファイルが無いのにnothing_published(新しい更新自体が無かった場合)。
+          // 「競合」ではないので、競合ダイアログではなく通常のトーストで伝える。
+          toast(t("share.publish_nothing_to_sync"));
+        } else {
+          renderConflictModal(files, !!result.nothing_published);
+        }
+      } else {
+        const info = describeExitCode(rc);
+        toast(info.msg, info.kind);
+      }
+      resolve();
+    }, 1500);
+  });
+}
+
 views.backup = async (el) => {
+  const mode = currentAccessMode;
   el.innerHTML = `
     <h1>${t("backup.title")}</h1>
     <div class="card">
@@ -786,7 +1135,27 @@ views.backup = async (el) => {
       </select>
       <div style="margin-top:12px"><button class="btn" id="backup-run">${t("backup.run_btn")}</button></div>
       <div class="muted" id="backup-detail"></div>
-    </div>`;
+    </div>
+    ${mode === "owner" ? `
+    <div class="card">
+      <h2>${t("backup.publish_title")}</h2>
+      <p class="muted">${t("backup.publish_desc")}</p>
+      <label>${t("backup.publish_dest_label")}</label>
+      <div style="display:flex; gap:8px;">
+        <input id="publish-dest" style="flex:1">
+        <button class="btn secondary" id="pick-publish-dest">${t("drives.pick_btn")}</button>
+      </div>
+      <div style="margin-top:12px"><button class="btn" id="publish-run">${t("backup.publish_btn")}</button></div>
+      <div class="muted" id="publish-detail"></div>
+    </div>` : ""}
+    ${mode === "collaborative" ? `
+    <div class="card">
+      <h2>${t("backup.sync_title")}</h2>
+      <p class="muted">${t("backup.sync_desc")}</p>
+      <div style="margin-top:12px"><button class="btn" id="sync-run">${t("backup.sync_btn")}</button></div>
+      <div class="muted" id="sync-detail"></div>
+    </div>` : ""}`;
+
   document.getElementById("pick-backup-dest").onclick = () => pickFolder(document.getElementById("backup-dest"));
   document.getElementById("backup-run").onclick = async () => {
     const dest = document.getElementById("backup-dest").value;
@@ -808,6 +1177,35 @@ views.backup = async (el) => {
       toast(t("backup.start_failed", { error: e.detail || e }), "error");
     }
   };
+
+  if (mode === "owner") {
+    document.getElementById("pick-publish-dest").onclick = () => pickFolder(document.getElementById("publish-dest"));
+    document.getElementById("publish-run").onclick = async () => {
+      const dest = document.getElementById("publish-dest").value;
+      if (!dest) { toast(t("backup.need_dest_warn"), "warn"); return; }
+      const resultEl = document.getElementById("publish-detail");
+      try {
+        const { job_id } = await api.post("/api/share/publish", { dest });
+        resultEl.textContent = t("backup.publish_running");
+        await pollShareJob(job_id, resultEl, "backup.publish_done");
+      } catch (e) {
+        toast(t("backup.publish_start_failed", { error: e.detail || e }), "error");
+      }
+    };
+  }
+
+  if (mode === "collaborative") {
+    document.getElementById("sync-run").onclick = async () => {
+      const resultEl = document.getElementById("sync-detail");
+      try {
+        const { job_id } = await api.post("/api/share/publish", {});
+        resultEl.textContent = t("backup.sync_running");
+        await pollShareJob(job_id, resultEl, "backup.sync_done");
+      } catch (e) {
+        toast(t("backup.publish_start_failed", { error: e.detail || e }), "error");
+      }
+    };
+  }
 };
 
 // --- 設定 + SSD移行ウィザード ---
@@ -817,6 +1215,8 @@ views.settings = async (el) => {
   const cfgResp = await api.get("/api/config").catch(() => ({ exists: false, raw: {} }));
   const raw = cfgResp.raw || {};
   const ssdRoot = (raw.paths && raw.paths.ssd_root) || "";
+  const sharing = raw.sharing || {};
+  const mode = currentAccessMode;
 
   el.innerHTML = `
     <h1>${t("settings.title")}</h1>
@@ -826,14 +1226,65 @@ views.settings = async (el) => {
       <div style="display:flex; gap:8px;">
         <input id="cfg-ssd-root" style="flex:1" value="${ssdRoot}">
         <button class="btn secondary" id="pick-ssd-root">${t("drives.pick_btn")}</button>
-        <button class="btn secondary" id="open-relocate">${t("settings.relocate_btn")}</button>
+        ${mode === "readonly" ? "" : `<button class="btn secondary" id="open-relocate">${t("settings.relocate_btn")}</button>`}
       </div>
       <div style="margin-top:16px"><button class="btn" id="cfg-save">${t("settings.save_btn")}</button></div>
       <div id="cfg-result" class="muted"></div>
     </div>
-    <div class="card" id="relocate-wizard" style="display:none"></div>`;
+    <div class="card" id="relocate-wizard" style="display:none"></div>
+    ${mode === "collaborative" ? `
+    <div class="card">
+      <h2>${t("settings.sharing_title")}</h2>
+      <p>${t("settings.shared_dest_readonly", { dest: sharing.shared_dest || "-" })}</p>
+    </div>` : ""}
+    ${mode === "owner" ? `
+    <div class="card">
+      <h2>${t("settings.checkout_title")}</h2>
+      <p class="muted">${t("settings.checkout_desc")}</p>
+      <label>${t("profiles.shared_dest_label")}</label>
+      <div style="display:flex; gap:8px;">
+        <input id="checkout-dest" style="flex:1">
+        <button class="btn secondary" id="pick-checkout-dest">${t("drives.pick_btn")}</button>
+      </div>
+      <div style="margin-top:12px"><button class="btn" id="checkout-run">${t("settings.checkout_btn")}</button></div>
+      <div class="muted" id="checkout-result"></div>
+    </div>` : ""}`;
 
   document.getElementById("pick-ssd-root").onclick = () => pickFolder(document.getElementById("cfg-ssd-root"));
+
+  if (mode === "owner") {
+    document.getElementById("pick-checkout-dest").onclick = () => pickFolder(document.getElementById("checkout-dest"));
+    document.getElementById("checkout-run").onclick = async () => {
+      const dest = document.getElementById("checkout-dest").value.trim();
+      if (!dest) { toast(t("profiles.need_shared_dest_warn"), "warn"); return; }
+      const resultEl = document.getElementById("checkout-result");
+      const btn = document.getElementById("checkout-run");
+      btn.disabled = true;
+      resultEl.textContent = t("profiles.checkout_running");
+      try {
+        const { job_id } = await api.post("/api/share/checkout", { dest });
+        const poll = setInterval(async () => {
+          const s = await api.get(`/api/share/checkout/${job_id}/status`);
+          if (s.job.running) return;
+          clearInterval(poll);
+          btn.disabled = false;
+          if (s.job.returncode === 0) {
+            toast(t("profiles.checkout_done"));
+            applyAccessModeGating("collaborative");
+            render("settings");
+          } else if (s.job.returncode === 2) {
+            resultEl.innerHTML = `<span class="error-box">${t("profiles.checkout_needs_migration")}</span>`;
+          } else {
+            const info = describeExitCode(s.job.returncode);
+            resultEl.innerHTML = `<span class="error-box">${info.msg}</span>`;
+          }
+        }, 1500);
+      } catch (e) {
+        btn.disabled = false;
+        resultEl.innerHTML = `<span class="error-box">${t("profiles.add_failed", { error: e.detail || e })}</span>`;
+      }
+    };
+  }
 
   document.getElementById("cfg-save").onclick = async () => {
     const newRaw = { ...raw };
@@ -852,7 +1303,8 @@ views.settings = async (el) => {
     }
   };
 
-  document.getElementById("open-relocate").onclick = () => renderRelocateWizard();
+  const openRelocateBtn = document.getElementById("open-relocate");
+  if (openRelocateBtn) openRelocateBtn.onclick = () => renderRelocateWizard();
 
   async function renderRelocateWizard() {
     const wiz = document.getElementById("relocate-wizard");
@@ -993,7 +1445,9 @@ views.info = async (el) => {
       window.IMGDB_LANG = boot.lang;
       document.documentElement.lang = boot.lang;
     }
+    applyAccessModeGating(boot.access_mode);
   } catch (e) { /* 既定言語(英語)のまま続行 */ }
   applyNavLabels();
+  await loadProfileBar();
   render("dashboard");
 })();

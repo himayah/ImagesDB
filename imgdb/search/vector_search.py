@@ -23,6 +23,7 @@ def run_vector_search(q: SearchQuery, index: VectorIndexBackend, meta_db: Metada
     results: list[SearchResult] = []
     drive_label_cache: dict[int, str] = {}
     dup_count_cache: dict[int, int] = {}
+    full_path_cache: dict[int, str | None] = {}
     for file_id, score in zip(ids, scores):
         if file_id < 0:
             continue
@@ -32,7 +33,8 @@ def run_vector_search(q: SearchQuery, index: VectorIndexBackend, meta_db: Metada
         if not _passes_filters(row, q.meta_filters):
             continue
         results.append(_to_result(row, float(score), "cosine_similarity", meta_db,
-                                   drive_label_cache=drive_label_cache, dup_count_cache=dup_count_cache))
+                                   drive_label_cache=drive_label_cache, dup_count_cache=dup_count_cache,
+                                   full_path_cache=full_path_cache))
         if len(results) >= q.top_k:
             break
     results.sort(key=lambda r: r.score, reverse=True)

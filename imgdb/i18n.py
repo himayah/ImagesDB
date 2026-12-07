@@ -423,6 +423,38 @@ _MESSAGES: dict[str, dict[str, str]] = {
         "en": "Could not open: {error}",
         "ja": "開けませんでした: {error}",
     },
+    "gui_profile_default_name": {
+        "en": "Default",
+        "ja": "既定",
+    },
+    "gui_profile_not_found": {
+        "en": "Profile not found",
+        "ja": "プロファイルが見つかりません",
+    },
+    "gui_profile_name_duplicate": {
+        "en": "A profile with this name already exists",
+        "ja": "同じ名前のプロファイルが既に存在します",
+    },
+    "gui_profile_cannot_delete_active": {
+        "en": "Switch to another profile before deleting the active one",
+        "ja": "削除する前に別のプロファイルへ切り替えてください",
+    },
+    "gui_profile_cannot_delete_last": {
+        "en": "At least one profile must remain",
+        "ja": "プロファイルは最低1件残す必要があります",
+    },
+    "gui_profile_config_not_found": {
+        "en": "config.yaml was not found at the given path",
+        "ja": "指定されたパスにconfig.yamlが見つかりません",
+    },
+    "gui_share_dest_required": {
+        "en": "A shared destination folder is required",
+        "ja": "共有先フォルダを指定してください",
+    },
+    "gui_profile_switch_job_running": {
+        "en": "Please wait for the running job to finish before switching profiles",
+        "ja": "実行中の処理が完了してから切り替えてください",
+    },
 }
 
 

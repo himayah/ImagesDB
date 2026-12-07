@@ -252,6 +252,21 @@ class MetadataDB:
                 return target if target.is_dir() else None
         return None
 
+    def resolve_full_path(self, drive_id: int, rel_path: str, cache: dict[int, Path | None] | None = None) -> str | None:
+        """検索結果・ファイル詳細でフルパスを表示するためのヘルパー。該当ドライブ/
+        フォルダが接続されていなければNone(その場合、呼び出し側はrel_path+drive_labelで
+        代替表示する)。cacheはresolve_drive_root(内部でドライブ一覧を毎回走査する)を
+        同一drive_idに対して呼び出し1回あたり1度だけで済ませるための任意の辞書
+        (呼び出し側が検索1回につき1つの辞書を用意して渡す)。"""
+        if cache is not None and drive_id in cache:
+            root = cache[drive_id]
+        else:
+            drive = self.get_drive_by_id(drive_id)
+            root = self.resolve_drive_root(drive.volume_guid, drive.subpath) if drive else None
+            if cache is not None:
+                cache[drive_id] = root
+        return str(root / rel_path) if root is not None else None
+
     def list_drives(self) -> list[DriveRecord]:
         rows = self.conn.execute("SELECT * FROM drives ORDER BY drive_id").fetchall()
         return [DriveRecord(**{k: r[k] for k in r.keys()}) for r in rows]

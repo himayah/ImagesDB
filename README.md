@@ -23,11 +23,11 @@
 | ドキュメント | 内容 |
 |---|---|
 | [ImageDB_Architecture_Proposal.md](./ImageDB_Architecture_Proposal.md) | 最初の構成案。要件整理、基本アーキテクチャ、既存OSS(rclip/immich/digiKam/Hydrus)との比較検討、大規模化に向けた見直し、規模・DB構築時間の見積もり |
-| [ImageDB_BasicDesign.md](./ImageDB_BasicDesign.md)(Rev.9) | 基本設計書。実機でのGPU/CUDA・ライブラリ検証結果、DBスキーマ、パイプライン構成、ベクトルインデックス運用方針(3段階構成)、バックアップ方針、受け入れ基準、段階的デリバリー計画、工数見積もり、マルチプロファイル管理・複数人での共有(21章、CLI本体は実装済み)。巻末に変更履歴あり |
-| [ImageDB_DetailedDesign.md](./ImageDB_DetailedDesign.md)(Rev.25) | 詳細設計書。確定DDL、状態遷移、重複ファイル処理、モジュール別インターフェース定義、CLI仕様確定版(config探索順序・GPU利用不可時の挙動・進捗表示・JSON出力スキーマ・config validate・多重起動防止・DB保存先の安全な移行(config relocate-ssd)・backup runの再実行安全性・フォルダ単位のスキャン対象・drives rename/delete・グローバルID移行・共有先への公開/チェックアウト を含む)、テスト計画、Phase1実装順序。巻末に変更履歴あり |
-| [ImageDB_CLI_Manual.md](./ImageDB_CLI_Manual.md)(Rev.15) | CLI取扱説明書。前提ハードウェア、導入手順、起動前設定、操作手順(DB保存先の移行手順・マルチプロファイル管理・複数人での共有を含む)、エラー対処、環境への影響(Phase1・Phase5 CLI本体の実装完了後を想定)。巻末に変更履歴あり |
-| [ImageDB_GUI_Design.md](./ImageDB_GUI_Design.md)(Rev.25) | GUIラッパー設計書。FastAPI+pywebviewによるアーキテクチャ、画面構成、CLIとの連携方式(subprocess+JSON出力+DB直接参照、Job Objectによる子プロセス連動終了)、エラー表示、設定画面(DB保存先の移行ウィザードを含む)、マルチプロファイル管理・複数人での共有(12章、GUI側は未実装)。巻末に変更履歴あり |
-| [ImageDB_GUI_Manual.md](./ImageDB_GUI_Manual.md)(Rev.22) | GUI取扱説明書。実機のスクリーンショット付きで、画面遷移を追って操作手順を説明。巻末に変更履歴あり |
+| [ImageDB_BasicDesign.md](./ImageDB_BasicDesign.md)(Rev.10) | 基本設計書。実機でのGPU/CUDA・ライブラリ検証結果、DBスキーマ、パイプライン構成、ベクトルインデックス運用方針(3段階構成)、バックアップ方針、受け入れ基準、段階的デリバリー計画、工数見積もり、マルチプロファイル管理・複数人での共有(21章、実装済み)。巻末に変更履歴あり |
+| [ImageDB_DetailedDesign.md](./ImageDB_DetailedDesign.md)(Rev.26) | 詳細設計書。確定DDL、状態遷移、重複ファイル処理、モジュール別インターフェース定義、CLI仕様確定版(config探索順序・GPU利用不可時の挙動・進捗表示・JSON出力スキーマ・config validate・多重起動防止・DB保存先の安全な移行(config relocate-ssd)・backup runの再実行安全性・フォルダ単位のスキャン対象・drives rename/delete・グローバルID移行・共有先への公開/チェックアウト を含む)、テスト計画、Phase1実装順序。巻末に変更履歴あり |
+| [ImageDB_CLI_Manual.md](./ImageDB_CLI_Manual.md)(Rev.16) | CLI取扱説明書。前提ハードウェア、導入手順、起動前設定、操作手順(DB保存先の移行手順・マルチプロファイル管理・複数人での共有を含む)、エラー対処、環境への影響(Phase1・Phase5 CLI本体の実装完了後を想定)。巻末に変更履歴あり |
+| [ImageDB_GUI_Design.md](./ImageDB_GUI_Design.md)(Rev.27) | GUIラッパー設計書。FastAPI+pywebviewによるアーキテクチャ、画面構成、CLIとの連携方式(subprocess+JSON出力+DB直接参照、Job Objectによる子プロセス連動終了)、エラー表示、設定画面(DB保存先の移行ウィザードを含む)、マルチプロファイル管理・複数人での共有(12章、実装済み)。巻末に変更履歴あり |
+| [ImageDB_GUI_Manual.md](./ImageDB_GUI_Manual.md)(Rev.25) | GUI取扱説明書。実機のスクリーンショット付きで、画面遷移を追って操作手順を説明。巻末に変更履歴あり |
 
 いずれもMermaidによる図(ER図・状態遷移図・パイプライン図・ガントチャート等)を含みます。GitHub上やMermaid対応のMarkdownビューアでそのまま図として表示されます。各ドキュメントには英語版(ファイル名に`_EN`を付加、例: `ImageDB_BasicDesign_EN.md`)も用意しています。英語版の一覧は[README_EN.md](./README_EN.md)を参照してください。
 
@@ -68,7 +68,7 @@
 - [ ] Phase2以降(複数ドライブ対応、HNSW/IVF-PQ移行、バックアップ運用)
 - [x] Phase5(マルチプロファイル管理・複数人での共有)の設計 — 基本設計書21章・詳細設計書・GUIラッパー設計書の該当章で方針確定(PM視点の第三者レビュー対応済み)
 - [x] Phase5の実装(CLI本体) — グローバルID移行(`maintenance migrate-ids`)・`share checkout`/`share publish`・readonly/collaborativeモードをimgdbパッケージに実装済み(CLI取扱説明書5.11章)。新規テスト23件含め全テストパス
-- [ ] Phase5の実装(GUIラッパー) — プロファイル管理・共有UI(GUIラッパー設計書12章)は**まだ着手していない**
+- [x] Phase5の実装(GUIラッパー) — プロファイル管理・共有UI(GUIラッパー設計書12章)を`imgdb_gui`に実装済み(GUI取扱説明書4.9章)
 
 実データでの試運転・受け入れテストを人間が行い、問題なければ本番運用へ移行します。
 

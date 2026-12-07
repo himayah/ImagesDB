@@ -1,11 +1,11 @@
-# imgdb CLI 取扱説明書(Rev.15)
+# imgdb CLI 取扱説明書(Rev.16)
 
 [English version](./ImageDB_CLI_Manual_EN.md)
 
 外付けHDD画像管理・類似検索システム「imgdb」の、CLI(コマンドラインツール)としての取扱説明書です。
 
 > [!NOTE]
-> 本書は[基本設計書](./ImageDB_BasicDesign.md)(Rev.9)・[詳細設計書](./ImageDB_DetailedDesign.md)(Rev.25)で確定した仕様に基づいて作成したマニュアルです。Phase1実装(imgdb本体)は完了しています。Phase5(マルチプロファイル管理・複数人での共有、5.11章・基本設計書21章)もCLI本体(imgdbパッケージ)側は実装済みです。GUIラッパー側のプロファイル管理・共有UI(GUIラッパー設計書12章)は未実装のため、5.11章の機能は現時点ではCLIから直接操作する。実際の挙動(エラーメッセージの文言、出力フォーマットの細部など)に差異が見つかった場合は本書を実機に合わせて更新してください。過去の改訂内容・経緯は巻末の「変更履歴」を参照してください。
+> 本書は[基本設計書](./ImageDB_BasicDesign.md)(Rev.10)・[詳細設計書](./ImageDB_DetailedDesign.md)(Rev.26)で確定した仕様に基づいて作成したマニュアルです。Phase1実装(imgdb本体)は完了しています。Phase5(マルチプロファイル管理・複数人での共有、5.11章・基本設計書21章)はCLI本体(imgdbパッケージ)側・GUIラッパー側(GUIラッパー設計書12章)ともに実装済みです([GUI取扱説明書](./ImageDB_GUI_Manual.md)4.9章参照)。実際の挙動(エラーメッセージの文言、出力フォーマットの細部など)に差異が見つかった場合は本書を実機に合わせて更新してください。過去の改訂内容・経緯は巻末の「変更履歴」を参照してください。
 
 ---
 
@@ -323,6 +323,13 @@ imgdb search dup --phash-threshold 6
 
 # ファイル名・撮影日・カメラ・保存先ドライブで絞り込む(embeddingを使わない、高速なメタデータ検索)
 imgdb search meta --name "IMG_" --camera "Canon" --after 2020-01-01 --before 2020-12-31 --drive-label "HDD-01"
+
+# 画像の横/縦のドット数(px)・ファイルサイズ(バイト)でも絞り込める(--width/--height/--sizeは
+# いずれも省略可。値は">=72"のような範囲式で、"and"で両方満たす行(範囲の内側)、
+# "or"でいずれかを満たす行(範囲の外側)を指定できる。上記の他の条件とはANDで組み合わせられる)
+imgdb search meta --width ">=3000"
+imgdb search meta --width ">=1920 and <=4000"
+imgdb search meta --width "<=100 or >=4000"
 ```
 
 > **検索キーワードは英語を使うこと。** 既定のCLIPモデル(ViT-B-32 / laion2b_s34b_b79k)のテキスト側は英語中心の語彙で学習されているため、日本語(例: 「ビーチ」)を渡すと単語として認識されず、画像の内容とは無関係な結果になる。これはモデルの特性による既知の制約であり、不具合ではない(`search image`・`search similar`・`search dup`・`search meta`は画像/メタデータそのものを使うため、この制約の影響を受けない)。
@@ -585,3 +592,4 @@ sharing:
 - **Rev.13**: 実機・ソースコードとの再照合により以下を補った: `--quiet`が実際には`scan`のみに効く(`config relocate-ssd`・`index migrate`・`backup run`の進捗表示は抑制されない)ことを明記、`maintenance review-missing --retention-days`を追加記載、`search text`でも`--camera`が使える例を追加、`backup run --dest`省略時にconfig.yamlの`backup.dest`へフォールバックする挙動と両方未設定時のエラー(終了コード2)を追記、`--tier`が`1`/`2`以外の値を無条件に`all`として扱う(値検証をしていない)実際の挙動を明記、7章の`DriveNotFoundError`が実際にはraiseされる例外ではなく戻り値による終了コード4の制御であることを明記。
 - **Rev.14**: 「英語版Windows環境でもそのまま使えるようにしてほしい」という要望を受け、CLI・GUI共通の表示言語切り替え機構(`imgdb/i18n.py`)を追加し、`--lang {en,ja}`(既定`en`)をグローバルオプション(4.1章)に追加した。既定を英語に変更したことに伴い、これまで固定で日本語だった進捗表示・エラーメッセージは`--lang ja`を明示した場合のみ本書に記載の日本語文言になる(`--lang`省略時・`--lang en`明示時は英語になる)。GUIラッパーから起動されるCLIサブプロセスにもGUI側の`--lang`がそのまま引き継がれる(GUIラッパー設計書Rev.17)。
 - **Rev.15**: Phase5(マルチプロファイル管理・複数人での共有)のCLI本体(imgdbパッケージ)実装が完了したことを受け、5.11章を新設した: `sharing`節(config.yaml)・`imgdb maintenance migrate-ids`(グローバルID移行)・`imgdb share checkout`/`imgdb share publish`・`"readonly"`プロファイルの用意方法を記載した。7章に終了コード7(`ReadOnlyModeError`)および`migrate-ids`/`share checkout`/`share publish`関連のエラー・正常終了(終了コード3)の行を追加した。GUIラッパー側のプロファイル管理・共有UI(GUIラッパー設計書12章)は未実装のため対象外(冒頭の注記)。詳細設計書Rev.25・基本設計書Rev.9を反映。
+- **Rev.16**: 「検索結果にファイルのフルパスも表示してほしい」「メタデータ検索で画像の縦横のドット数・ファイルサイズを絞り込みたい」という要望(詳細設計書Rev.26)を受け、5.3章に`search meta`の`--width`/`--height`/`--size`(`--size`のみバイト単位)の使用例を追加した。値は`">=72"`のような範囲式で、`"and"`で範囲の内側(両条件を満たす)、`"or"`で範囲の外側(いずれかを満たす)を指定できる(不正な式は終了コード2)。`--format json`の`SearchResult`に`size_bytes`・`full_path`(該当ドライブ/フォルダ未接続時はnull)が追加され、`--format table`の各行にもフルパス列が追加されたが、7章の終了コード・大枠の挙動には変更が無い。詳細設計書Rev.26を反映。
