@@ -1,11 +1,11 @@
-# imgdb CLI Manual (Rev.14)
+# imgdb CLI Manual (Rev.15)
 
 [Japanese version](./ImageDB_CLI_Manual.md)
 
 User manual for "imgdb", the CLI (command-line tool) of the external HDD image management / similarity search system.
 
 > [!NOTE]
-> This manual is based on the specifications finalized in the [Basic Design](./ImageDB_BasicDesign_EN.md) (Rev.8) and [Detailed Design](./ImageDB_DetailedDesign_EN.md) (Rev.24). Phase 1 implementation (the imgdb core) is complete. If any discrepancy is found with actual behavior (error message wording, output format details, etc.), update this manual to match the real system. See the "Change Log" at the end for past revision history and rationale.
+> This manual is based on the specifications finalized in the [Basic Design](./ImageDB_BasicDesign_EN.md) (Rev.9) and [Detailed Design](./ImageDB_DetailedDesign_EN.md) (Rev.25). Phase 1 implementation (the imgdb core) is complete. Phase 5 (multi-profile management and multi-person sharing, section 5.11, Basic Design §21) is also implemented on the CLI core (the imgdb package) side. The GUI wrapper's profile-management/sharing UI (GUI Wrapper Design, chapter 12) is not yet implemented, so for now section 5.11's features are used directly from the CLI. If any discrepancy is found with actual behavior (error message wording, output format details, etc.), update this manual to match the real system. See the "Change Log" at the end for past revision history and rationale.
 
 ---
 
@@ -429,6 +429,64 @@ If a package's metadata does not state its license type in a machine-readable fo
 
 This command can be run regardless of whether config.yaml exists or what it contains (it never accesses the DB, index, etc.).
 
+### 5.11 Multi-Profile Management and Multi-Person Sharing (Phase5)
+
+A feature for switching DBs between uses (personal/work, per client, etc.) or for pointing the DB's storage location at a shared drive (NAS/SMB, etc.) or a cloud-storage sync folder to share it with other people (Basic Design §21). Used by adding a `sharing` section to config.yaml (no addition needed for the default `"owner"` mode, which behaves exactly as today).
+
+```yaml
+sharing:
+  mode: "owner"                        # "owner" (default) | "readonly" | "collaborative"
+  shared_dest: null                     # required only for "collaborative". Path to the shared destination folder
+  publish_recheck_delay_seconds: 10.0   # wait time before the post-publish re-check (for cloud-sync folders)
+```
+
+**Migrating to global IDs (a prerequisite for `"collaborative"` mode)**: so that files added by different people with no coordination never collide on ID, the local DB's IDs (`file_id`, `drive_id`) must be rewritten once into "hash values deterministically computed from content" (no re-scan needed; takes seconds to minutes).
+
+```powershell
+imgdb maintenance migrate-ids
+```
+
+- If already migrated, this does nothing and exits with code 0 (safe to re-run)
+- If verification fails, the original DB and index are left completely unchanged, and the process exits with code 1 (check the log and re-run)
+- Not required for `"owner"`/`"readonly"` modes (you can keep using them as-is)
+
+**Creating/joining a shared destination (`share checkout`)**: run this once, on the profile that is about to start collaborating.
+
+```powershell
+imgdb share checkout --dest \\NAS\ImageDB_Shared
+```
+
+- If the given shared destination has nothing in it yet, the local DB is published there as-is, and this profile becomes the first participant for that destination
+- If the shared destination already has data, **the local DB is replaced with its contents** (whatever was in the local DB before this is lost). For this reason, run `share checkout` only on a profile you are willing to discard, before you start collaborating
+- On success, config.yaml's `sharing.mode` is automatically rewritten to `"collaborative"`, with `sharing.shared_dest` set to the given path
+- The local DB must already have been migrated to global IDs beforehand (if not, this fails with an error prompting you to run `imgdb maintenance migrate-ids`, exit code 2)
+
+**Publishing updates (`share publish`)**: after checking out, update the local DB as usual (via `scan`, etc.), then run this whenever you want to publish.
+
+```powershell
+imgdb share publish
+```
+
+- If `--dest` is omitted, config.yaml's `sharing.shared_dest` (set automatically at checkout) is used
+- If no one has published since you did, your update is published as-is (exit code 0)
+- If another profile already published since you did, and the changes were to different files/drives, they are auto-merged and published together (exit code 0)
+- If both sides independently changed the same file's state, only the overlapping portion is excluded as "conflicted with someone else's update and was not incorporated," and the rest is published (exit code 3). The excluded file's local state is left unchanged, and gets overwritten with the shared destination's contents at the next `share checkout`
+- If the overlap covers the entirety of your update, nothing is published (exit code 3)
+
+**Setting up a read-only viewing profile (`"readonly"`)**: anyone who only wants to browse the shared destination creates a separate config.yaml whose `paths.ssd_root` points directly at the shared destination itself (no checkout needed).
+
+```yaml
+paths:
+  ssd_root: \\NAS\ImageDB_Shared
+sharing:
+  mode: "readonly"
+```
+
+- Under this config.yaml, every write command (`drives register`, `scan`, `maintenance confirm-delete`, etc.) is rejected immediately, before doing anything (exit code 7). Read-only commands (`search`, `status`, `drives list`, etc.) work as usual
+- The CLIP model cache (hundreds of MB or more) is not stored at the shared destination; it goes to a local-only folder per viewer (`~/.imgdb/shared_cache/`), to avoid bloating the shared destination or its sync footprint
+
+**Known limitations** (see Basic Design §21.5 for details): multiple people writing **at the same time** (real-time collaborative editing) is out of scope; only a "take turns updating" workflow is supported. The original full-size images themselves are never shared — only thumbnails, metadata, and the vector index are. On cloud-sync folders (OneDrive, Google Drive, etc.), opening the shared destination before sync has finished may briefly show a mix of old and new data; confirm sync has completed before opening it.
+
 ---
 
 ## 6. How to Stop
@@ -463,6 +521,12 @@ This command can be run regardless of whether config.yaml exists or what it cont
 | `config relocate-ssd`'s destination folder is not empty, is the same path as the source, or has insufficient free space | `RelocationError` / exit code 2 (Detailed Design, chapter 8.7 and chapter 9) | Specify an empty folder (different from the source), or free up space and re-run. Neither the source nor the destination is changed |
 | `config relocate-ssd`'s copy or integrity verification failed | `RelocationError` / exit code 1 | Check the log. The source remains untouched, so once the issue is resolved, simply re-run with the same `--dest` (any incomplete copy left at the destination is automatically cleared before starting over) |
 | The user interrupted `config relocate-ssd` via the two-step `Ctrl+C` | Exit code 3 (section 5.9) | The interruption is safe and the source is untouched. Resuming is not possible, so re-run the same command to start over from scratch if needed |
+| A write command (drives register/rename/delete, scan, maintenance confirm-delete/gc-thumbnails/migrate-ids, index migrate, config relocate-ssd, share publish) was run against a config.yaml with `sharing.mode: "readonly"` | `ReadOnlyModeError` / exit code 7 (section 5.11, Basic Design §21) | Expected rejection — this is a read-only profile. If a write is needed, do it from a different (non-readonly) profile. Nothing was changed in the DB, index, or config.yaml |
+| `sharing.mode: "collaborative"` was set, but the local DB has not been migrated to global IDs | `ConfigError` / exit code 2 (section 5.11, Basic Design §21.3) | Run `imgdb maintenance migrate-ids`, then retry `share checkout` / the command |
+| `maintenance migrate-ids` failed verification | `IdMigrationError` / exit code 1 (section 5.11) | **The original DB and index are left completely unchanged, so no data is lost.** Check the log and re-run `migrate-ids` (it starts over from scratch, but only takes a few minutes) |
+| `share checkout`'s shared destination is not migrated to global IDs, or `--dest` was omitted | Exit code 2 | Specify `--dest`, or run `migrate-ids` beforehand |
+| `share publish` omitted `--dest` and config.yaml's `sharing.shared_dest` is also unset (i.e. `share checkout` was never run) | Exit code 2 | Run `share checkout --dest <shared destination>` first |
+| `share publish`: some or all of your update conflicted with someone else's update | Exit code 3 (section 5.11, Basic Design §21.4) | Not an error — a normal outcome. Review the "excluded due to conflict" file list shown, redo those files if needed, then re-run. The non-conflicting portion has already been published |
 
 ---
 
@@ -520,3 +584,4 @@ This section records what changed in each revision and why; refer to the chapter
 - **Rev.12**: Added `imgdb licenses` (section 5.10) in response to a request for "an option to list the name, version, and license type of the external tools in use." The list is not hardcoded in the source; it is retrieved at runtime via `importlib.metadata` from the installed packages each time (Detailed Design Rev.19).
 - **Rev.13**: Re-cross-checked against real hardware and the source code and filled in the following: noted that `--quiet` actually only affects `scan` (the progress displays of `config relocate-ssd`, `index migrate`, and `backup run` are not suppressed by it); added documentation for `maintenance review-missing --retention-days`; added an example showing `--camera` also works with `search text`; documented the fallback of `backup run --dest` to config.yaml's `backup.dest` when omitted, and the error (exit code 2) when neither is set; clarified that `--tier` treats any value other than `1`/`2` as `all` unconditionally (no value validation); clarified in chapter 7 that `DriveNotFoundError` is not actually a raised exception but return-value-driven control that produces exit code 4.
 - **Rev.14**: In response to a request to "make it usable as-is on an English-language Windows environment," added a shared CLI/GUI display-language switching mechanism (`imgdb/i18n.py`) and added `--lang {en,ja}` (default `en`) as a global option (section 4.1). Following the change of default to English, the progress and error messages — previously fixed in Japanese — now appear in the Japanese wording documented in this manual only when `--lang ja` is given explicitly (they appear in English when `--lang` is omitted or `--lang en` is given explicitly). A CLI subprocess launched by the GUI wrapper also inherits the GUI's own `--lang` setting as-is (GUI Wrapper Design Rev.17).
+- **Rev.15**: With the CLI-core (imgdb package) implementation of Phase5 (multi-profile management and multi-person sharing) now complete, added section 5.11: the `sharing` section (config.yaml), `imgdb maintenance migrate-ids` (global-ID migration), `imgdb share checkout`/`imgdb share publish`, and how to set up a `"readonly"` profile. Added rows to chapter 7 for exit code 7 (`ReadOnlyModeError`) and the `migrate-ids`/`share checkout`/`share publish`-related errors and normal-outcome exit code 3. The GUI wrapper's profile-management/sharing UI (GUI Wrapper Design, chapter 12) remains unimplemented and out of scope (see the note at the top). Reflects Detailed Design Rev.25 and Basic Design Rev.9.

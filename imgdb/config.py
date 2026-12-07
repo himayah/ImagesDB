@@ -96,6 +96,14 @@ class PipelineConfig:
 
 
 @dataclass
+class SharingConfig:
+    """基本設計書21章・詳細設計書8.1章(マルチプロファイル共有、Phase5、計画)。"""
+    mode: Literal["owner", "readonly", "collaborative"] = "owner"
+    shared_dest: str | None = None
+    publish_recheck_delay_seconds: float = 10.0
+
+
+@dataclass
 class AppConfig:
     ssd_root: Path
     clip: ClipConfig = field(default_factory=ClipConfig)
@@ -105,6 +113,7 @@ class AppConfig:
     lifecycle: LifecycleConfig = field(default_factory=LifecycleConfig)
     backup: BackupConfig = field(default_factory=BackupConfig)
     pipeline: PipelineConfig = field(default_factory=PipelineConfig)
+    sharing: SharingConfig = field(default_factory=SharingConfig)
 
     # ディレクトリ構成(基本設計書7章)
     @property
@@ -216,16 +225,46 @@ def load_config(path: Path) -> AppConfig:
         if not isinstance(qsize, int) or qsize <= 0:
             raise ConfigError(t("config_queue_size_invalid", qname=qname))
 
+    sharing_raw = raw.get("sharing", {}) or {}
+    sharing = SharingConfig(**{**SharingConfig().__dict__, **sharing_raw})
+    if sharing.mode not in ("owner", "readonly", "collaborative"):
+        raise ConfigError(t("config_sharing_mode_invalid", mode=sharing.mode))
+    if sharing.publish_recheck_delay_seconds <= 0:
+        raise ConfigError(t("config_sharing_recheck_delay_invalid"))
+    if sharing.mode == "collaborative":
+        if not sharing.shared_dest:
+            raise ConfigError(t("config_sharing_collaborative_missing_dest"))
+        # ローカルDBがグローバルID(基本設計書21.3章)へ既に移行済みであることが前提
+        # (未移行の場合は自動マージが安全に成立しない)。遅延import(db/metadata.pyは
+        # torch等の重い依存を持たないため、load_config()のCLIPを使わないコマンドを
+        # 遅くしない原則に抵触しない軽いimport)。
+        from imgdb.db.metadata import MetadataDB
+
+        with MetadataDB(ssd_root / "db" / "metadata.db") as check_db:
+            if not check_db.is_global_id_migrated():
+                raise ConfigError(t("config_sharing_collaborative_not_migrated"))
+
     cfg = AppConfig(
         ssd_root=ssd_root, clip=clip, thumbnail=thumbnail, vector_index=vector_index,
-        hashing=hashing, lifecycle=lifecycle, backup=backup, pipeline=pipeline,
+        hashing=hashing, lifecycle=lifecycle, backup=backup, pipeline=pipeline, sharing=sharing,
     )
 
-    # HF_HOME/TORCH_HOMEはtorch importより前に設定する(基本設計書7章)
-    os.environ["HF_HOME"] = str(cfg.models_dir / "huggingface")
-    os.environ["TORCH_HOME"] = str(cfg.models_dir / "torch")
-    (cfg.models_dir / "huggingface").mkdir(parents=True, exist_ok=True)
-    (cfg.models_dir / "torch").mkdir(parents=True, exist_ok=True)
+    # HF_HOME/TORCH_HOMEはtorch importより前に設定する(基本設計書7章)。
+    # 読み取り専用プロファイル(基本設計書21章・計画)はssd_root配下が共有ドライブ/
+    # クラウド同期フォルダを指す運用を想定しており、各閲覧者のモデルキャッシュを
+    # 共有先へ書き込むと容量消費・同期肥大化・書込み競合を招くため、ローカル専用の
+    # 固定ディレクトリへリダイレクトし、ssd_root配下には一切書込みしない。
+    if sharing.mode == "readonly":
+        shared_cache = Path.home() / ".imgdb" / "shared_cache"
+        os.environ["HF_HOME"] = str(shared_cache / "huggingface")
+        os.environ["TORCH_HOME"] = str(shared_cache / "torch")
+        (shared_cache / "huggingface").mkdir(parents=True, exist_ok=True)
+        (shared_cache / "torch").mkdir(parents=True, exist_ok=True)
+    else:
+        os.environ["HF_HOME"] = str(cfg.models_dir / "huggingface")
+        os.environ["TORCH_HOME"] = str(cfg.models_dir / "torch")
+        (cfg.models_dir / "huggingface").mkdir(parents=True, exist_ok=True)
+        (cfg.models_dir / "torch").mkdir(parents=True, exist_ok=True)
 
     return cfg
 
@@ -247,6 +286,7 @@ def _config_to_raw(cfg: AppConfig) -> dict:
         "lifecycle": dict(cfg.lifecycle.__dict__),
         "backup": {"dest": str(cfg.backup.dest) if cfg.backup.dest else None},
         "pipeline": dict(cfg.pipeline.__dict__),
+        "sharing": dict(cfg.sharing.__dict__),
     }
 
 

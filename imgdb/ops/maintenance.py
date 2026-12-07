@@ -34,7 +34,10 @@ def _delete_file(db: MetadataDB, thumb_db: ThumbnailDB, index: VectorIndexBacken
     if row.file_id == canonical_id:
         siblings = db.find_active_duplicates(canonical_id, exclude_file_id=file_id)
         if siblings:
-            new_canonical = min(siblings, key=lambda r: r.created_at)
+            # file_id最小を新canonicalにする(作成時刻ではなく決定的な基準。基本設計書
+            # 21.3章: 複数人が独立に同じ結論に達せるようにするため。AUTOINCREMENT下でも
+            # file_idは挿入順の連番なのでcreated_at基準と同じ結果になり、既存動作は変わらない)。
+            new_canonical = min(siblings, key=lambda r: r.file_id)
             db.promote_canonical(new_canonical.file_id)
         else:
             thumb_db.delete(row.content_hash)

@@ -1,11 +1,11 @@
-# imgdb CLI 取扱説明書(Rev.14)
+# imgdb CLI 取扱説明書(Rev.15)
 
 [English version](./ImageDB_CLI_Manual_EN.md)
 
 外付けHDD画像管理・類似検索システム「imgdb」の、CLI(コマンドラインツール)としての取扱説明書です。
 
 > [!NOTE]
-> 本書は[基本設計書](./ImageDB_BasicDesign.md)(Rev.8)・[詳細設計書](./ImageDB_DetailedDesign.md)(Rev.24)で確定した仕様に基づいて作成したマニュアルです。Phase1実装(imgdb本体)は完了しています。実際の挙動(エラーメッセージの文言、出力フォーマットの細部など)に差異が見つかった場合は本書を実機に合わせて更新してください。過去の改訂内容・経緯は巻末の「変更履歴」を参照してください。
+> 本書は[基本設計書](./ImageDB_BasicDesign.md)(Rev.9)・[詳細設計書](./ImageDB_DetailedDesign.md)(Rev.25)で確定した仕様に基づいて作成したマニュアルです。Phase1実装(imgdb本体)は完了しています。Phase5(マルチプロファイル管理・複数人での共有、5.11章・基本設計書21章)もCLI本体(imgdbパッケージ)側は実装済みです。GUIラッパー側のプロファイル管理・共有UI(GUIラッパー設計書12章)は未実装のため、5.11章の機能は現時点ではCLIから直接操作する。実際の挙動(エラーメッセージの文言、出力フォーマットの細部など)に差異が見つかった場合は本書を実機に合わせて更新してください。過去の改訂内容・経緯は巻末の「変更履歴」を参照してください。
 
 ---
 
@@ -429,6 +429,64 @@ imgdb licenses --format json
 
 このコマンドはconfig.yamlの有無・内容によらず実行できる(DB・インデックス等には一切アクセスしない)。
 
+### 5.11 マルチプロファイル管理・複数人での共有(Phase5)
+
+私用/仕事用、クライアント別等でDBを切り替えたり、DBの保存先を共有ドライブ(NAS/SMB等)やクラウドストレージの同期フォルダに指定して他の人と共有したりする機能(基本設計書21章)。config.yamlに`sharing`節を追加して使う(既定は追加不要の`"owner"`モードで、現状の挙動そのまま)。
+
+```yaml
+sharing:
+  mode: "owner"                        # "owner"(既定) | "readonly" | "collaborative"
+  shared_dest: null                     # "collaborative"時のみ必須。共有先フォルダのパス
+  publish_recheck_delay_seconds: 10.0   # 公開直後の再確認までの待機時間(クラウド同期フォルダ向け)
+```
+
+**グローバルIDへの移行(`"collaborative"`モードの前提条件)**: 複数人が連絡なしに追加したファイルのIDが衝突しないよう、ローカルDBのID(`file_id`・`drive_id`)を1回限り「内容から決定的に計算したハッシュ値」へ付け替える必要がある(再スキャンは不要、数秒〜数分程度)。
+
+```powershell
+imgdb maintenance migrate-ids
+```
+
+- 既に移行済みの場合は何もせず終了コード0で終わる(再実行して安全)
+- 検証に失敗した場合は元のDB・インデックスは一切変更されず終了コード1になる(ログを確認し再実行する)
+- `"owner"`・`"readonly"`モードでは移行は不要(そのまま使い続けられる)
+
+**共有先の作成・参加(`share checkout`)**: これから共同編集を始めるプロファイルで、最初に1回だけ実行する。
+
+```powershell
+imgdb share checkout --dest \\NAS\ImageDB_Shared
+```
+
+- 指定した共有先にまだ何も無ければ、ローカルのDBをそのまま共有先へ公開し、自分がその共有先の最初の参加者になる
+- 共有先に既にデータがある場合は、**ローカルのDBがその内容で置き換えられる**(それまでローカルにあったデータは失われる)。このため`share checkout`は、共同編集を始める前の(捨ててよい)プロファイルで実行すること
+- 成功すると、config.yamlの`sharing.mode`が自動的に`"collaborative"`へ書き換わり、`sharing.shared_dest`に指定したパスが設定される
+- 事前にローカルDBがグローバルIDへ移行済みである必要がある(未移行の場合は`imgdb maintenance migrate-ids`の実行を促すエラーで終了コード2になる)
+
+**更新の公開(`share publish`)**: チェックアウト後は通常どおり`scan`等でローカルのDBを更新し、公開したいタイミングで実行する。
+
+```powershell
+imgdb share publish
+```
+
+- `--dest`を省略した場合、config.yamlの`sharing.shared_dest`(チェックアウト時に自動設定された値)が使われる
+- 自分より後に誰も公開していなければそのまま公開される(終了コード0)
+- 自分より後に別のプロファイルが先に公開していた場合、別々のファイル/ドライブの追加であれば自動的にマージして公開される(終了コード0)
+- 同じファイルの状態を双方が別々に変えていた場合は、重なった分だけが「他の人の更新と競合したため取り込まれませんでした」として除外され、残りは公開される(終了コード3)。除外された分のローカルの状態は変更されず、次回の`share checkout`で共有先の内容に上書きされる
+- 重なった分が自分の更新の全部を占める場合は何も公開されない(終了コード3)
+
+**閲覧専用プロファイルの用意(`"readonly"`)**: 共有先を閲覧のみしたい人は、`paths.ssd_root`を共有先そのものに向けたconfig.yamlを別途作る(チェックアウトは不要)。
+
+```yaml
+paths:
+  ssd_root: \\NAS\ImageDB_Shared
+sharing:
+  mode: "readonly"
+```
+
+- このconfig.yamlでは、`drives register`・`scan`・`maintenance confirm-delete`等の書込み系コマンドは全て処理を始める前に即座に拒否される(終了コード7)。`search`・`status`・`drives list`等の読み取り系コマンドはそのまま使える
+- CLIPモデルのキャッシュ(数百MB〜)は共有先ではなく、閲覧者ごとのローカル専用フォルダ(`~/.imgdb/shared_cache/`)に保存される(共有先の肥大化・同期対象の増大を避けるため)
+
+**既知の限界**(詳細は基本設計書21.5章): 複数人が**同時に**書き込む運用(リアルタイム共同編集)は対象外で、「交代で更新する」運用のみを想定している。元画像(フルサイズ)そのものは共有されず、共有されるのはサムネイル・メタデータ・ベクトルインデックスのみ。クラウド同期フォルダ(OneDrive/Google Drive等)では、同期が完了する前に共有先を開くと一時的に新旧データが混在して見える場合があるため、同期完了を確認してから開くこと。
+
 ---
 
 ## 6. 終了手順
@@ -463,6 +521,12 @@ imgdb licenses --format json
 | `config relocate-ssd`の移行先フォルダが空でない、移行元と同一パスである、または空き容量が不足している | `RelocationError` / 終了コード2(詳細設計書8.7章・9章) | 空のフォルダ(移行元とは別のフォルダ)を指定し直す、または空き容量を確保してから再実行する。移行元・移行先のいずれも変更されていない |
 | `config relocate-ssd`のコピーまたは整合性検証に失敗した | `RelocationError` / 終了コード1 | ログを確認する。移行元は無傷のまま残っているため、問題を解消してから同じ`--dest`で再実行すればよい(移行先に残った不完全なコピーは自動的に消去されてからやり直される) |
 | `config relocate-ssd`を二段階の`Ctrl+C`で利用者自身が中断した | 終了コード3(5.9章) | 中断は安全に行われており、移行元は無傷。再開はできないため、やり直す場合は同じコマンドを再実行する(最初から) |
+| `sharing.mode: "readonly"`のconfig.yamlで書込み系コマンド(drives register/rename/delete、scan、maintenance confirm-delete/gc-thumbnails/migrate-ids、index migrate、config relocate-ssd、share publish)を実行した | `ReadOnlyModeError` / 終了コード7(5.11章・基本設計書21章) | 読み取り専用プロファイルであり仕様どおりの拒否。書込みが必要な場合は別の(readonlyでない)プロファイルから行う。DB・インデックス・config.yamlのいずれも変更されていない |
+| `sharing.mode: "collaborative"`を指定したが、ローカルDBがグローバルIDへ未移行だった | `ConfigError` / 終了コード2(5.11章・基本設計書21.3章) | `imgdb maintenance migrate-ids`を実行してから再度`share checkout`/起動し直す |
+| `maintenance migrate-ids`の検証に失敗した | `IdMigrationError` / 終了コード1(5.11章) | **元のDB・インデックスは一切変更されないため、データは失われない**。ログを確認し、再度`migrate-ids`を実行する(最初からやり直しになるが数分程度で済む) |
+| `share checkout`で指定した共有先がグローバルID未移行、または`--dest`を指定しなかった | 終了コード2 | `--dest`を指定する、または事前に`migrate-ids`を実行する |
+| `share publish`で`--dest`を省略し、config.yamlの`sharing.shared_dest`も設定されていない(`share checkout`未実行) | 終了コード2 | 先に`share checkout --dest <共有先>`を実行する |
+| `share publish`で、自分の更新の一部または全部が他の人の更新と競合した | 終了コード3(5.11章・基本設計書21.4章) | エラーではなく正常な結果。表示された「競合により除外されたファイル」を確認し、必要なら再度更新してから再実行する。競合しなかった分は既に公開済み |
 
 ---
 
@@ -520,3 +584,4 @@ imgdb licenses --format json
 - **Rev.12**: 「使用している外部ツールの名前・版数・ライセンス種別を列挙するオプションが欲しい」という要望を受け、`imgdb licenses`(5.10章)を追加した。一覧はソースコード中に決め打ちで持たず、実行時に`importlib.metadata`経由でインストール済みパッケージから都度取得する(詳細設計書Rev.19)。
 - **Rev.13**: 実機・ソースコードとの再照合により以下を補った: `--quiet`が実際には`scan`のみに効く(`config relocate-ssd`・`index migrate`・`backup run`の進捗表示は抑制されない)ことを明記、`maintenance review-missing --retention-days`を追加記載、`search text`でも`--camera`が使える例を追加、`backup run --dest`省略時にconfig.yamlの`backup.dest`へフォールバックする挙動と両方未設定時のエラー(終了コード2)を追記、`--tier`が`1`/`2`以外の値を無条件に`all`として扱う(値検証をしていない)実際の挙動を明記、7章の`DriveNotFoundError`が実際にはraiseされる例外ではなく戻り値による終了コード4の制御であることを明記。
 - **Rev.14**: 「英語版Windows環境でもそのまま使えるようにしてほしい」という要望を受け、CLI・GUI共通の表示言語切り替え機構(`imgdb/i18n.py`)を追加し、`--lang {en,ja}`(既定`en`)をグローバルオプション(4.1章)に追加した。既定を英語に変更したことに伴い、これまで固定で日本語だった進捗表示・エラーメッセージは`--lang ja`を明示した場合のみ本書に記載の日本語文言になる(`--lang`省略時・`--lang en`明示時は英語になる)。GUIラッパーから起動されるCLIサブプロセスにもGUI側の`--lang`がそのまま引き継がれる(GUIラッパー設計書Rev.17)。
+- **Rev.15**: Phase5(マルチプロファイル管理・複数人での共有)のCLI本体(imgdbパッケージ)実装が完了したことを受け、5.11章を新設した: `sharing`節(config.yaml)・`imgdb maintenance migrate-ids`(グローバルID移行)・`imgdb share checkout`/`imgdb share publish`・`"readonly"`プロファイルの用意方法を記載した。7章に終了コード7(`ReadOnlyModeError`)および`migrate-ids`/`share checkout`/`share publish`関連のエラー・正常終了(終了コード3)の行を追加した。GUIラッパー側のプロファイル管理・共有UI(GUIラッパー設計書12章)は未実装のため対象外(冒頭の注記)。詳細設計書Rev.25・基本設計書Rev.9を反映。

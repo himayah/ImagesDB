@@ -1,8 +1,8 @@
-# External HDD Image Management / Similarity Search System — Detailed Design Document (Rev.24)
+# External HDD Image Management / Similarity Search System — Detailed Design Document (Rev.25)
 
 [Japanese version](./ImageDB_DetailedDesign.md)
 
-Detailed design document based on the specification finalized in the Basic Design Document ([ImageDB_BasicDesign_EN.md](./ImageDB_BasicDesign_EN.md), Rev.8). Phase 1 (the imgdb package, the CLI itself) and imgdb_gui (the GUI wrapper) are both implemented and at the stage where a trial run can begin. Past deliberation history and the background of each decision are in the "Change Log" at the end of this document.
+Detailed design document based on the specification finalized in the Basic Design Document ([ImageDB_BasicDesign_EN.md](./ImageDB_BasicDesign_EN.md), Rev.9). Phase 1 (the imgdb package, the CLI itself) and imgdb_gui (the GUI wrapper) are both implemented and at the stage where a trial run can begin. Phase 5 (multi-profile management and multi-person sharing, ch. 8.7 and others) is also implemented on the imgdb package side (the imgdb_gui side's profile-management/sharing UI is not yet implemented). Past deliberation history and the background of each decision are in the "Change Log" at the end of this document.
 
 ---
 
@@ -378,16 +378,16 @@ class AppConfig:
 
 **Checkpoint frequency (`vector_index.checkpoint`)**: rather than using `every_n_vectors` as a fixed threshold for how often index writes are persisted, the threshold is `max(every_n_vectors, current vector count × growth_ratio)`. As the index grows, the amount of data written per persistence (re-serializing the entire index) also grows, so a fixed count-based interval would make cumulative write I/O scale with the square of the index size. By scaling the threshold proportionally to the current count, cumulative I/O is kept linear with respect to index size. For small indexes, `every_n_vectors` acts as a floor, so the redo range on a crash never becomes excessively large.
 
-**Read-only profile (`sharing.mode == "readonly"`, Basic Design ch. 21, planned)**: when `mode == "readonly"`, `load_config()` points `HF_HOME`/`TORCH_HOME` not at `cfg.models_dir` (= `ssd_root/models`) but at a fixed, local-only directory (`~/.imgdb/shared_cache/{huggingface,torch}`), and creates/writes nothing under `ssd_root` at all. Reason: `ssd_root` is expected to point at a shared drive or a cloud-storage sync folder in this mode, and writing each viewer's CLIP model cache (hundreds of MB or more) into the shared destination would consume shared storage, bloat what the cloud client has to sync, and risk write contention between multiple viewers. Since the model cache's contents are determined purely by model name/version and are safe to share across viewers, a single local-only directory is used for all read-only profiles rather than one per profile. If file-based logging is ever added (`logs_dir` is currently an unused property on ch. 8.1 and logging has no file output today), it should likewise be redirected to a local-only directory.
+**Read-only profile (`sharing.mode == "readonly"`, Basic Design ch. 21)**: when `mode == "readonly"`, `load_config()` points `HF_HOME`/`TORCH_HOME` not at `cfg.models_dir` (= `ssd_root/models`) but at a fixed, local-only directory (`~/.imgdb/shared_cache/{huggingface,torch}`), and creates/writes nothing under `ssd_root` at all. Reason: `ssd_root` is expected to point at a shared drive or a cloud-storage sync folder in this mode, and writing each viewer's CLIP model cache (hundreds of MB or more) into the shared destination would consume shared storage, bloat what the cloud client has to sync, and risk write contention between multiple viewers. Since the model cache's contents are determined purely by model name/version and are safe to share across viewers, a single local-only directory is used for all read-only profiles rather than one per profile. If file-based logging is ever added (`logs_dir` is currently an unused property on ch. 8.1 and logging has no file output today), it should likewise be redirected to a local-only directory.
 
-**Collaborative profile (`sharing.mode == "collaborative"`, Basic Design ch. 21, planned)**: `ssd_root` itself stays local, on the user's own PC/external SSD, just as under `"owner"` (it does not point directly at the shared destination); the shared destination path is held separately in `sharing.shared_dest`. No model-cache redirection is performed (unlike `"readonly"`, this is a profile that runs ordinary local scanning/inference). A new single-row state table, `sync_state(shared_dest TEXT, base_seq INTEGER, publisher_id TEXT)`, is added to the local `metadata.db` to track the history version number most recently checked out/published against the shared destination; `imgdb share checkout`/`imgdb share publish` (ch. 8.7) read and write it. `publisher_id` is a random UUID generated at the profile's first checkout, used to identify the publisher in the publish history (ch. 21.4), and as the deterministic tie-break criterion in ch. 21.4 item 3.
+**Collaborative profile (`sharing.mode == "collaborative"`, Basic Design ch. 21)**: `ssd_root` itself stays local, on the user's own PC/external SSD, just as under `"owner"` (it does not point directly at the shared destination); the shared destination path is held separately in `sharing.shared_dest`. No model-cache redirection is performed (unlike `"readonly"`, this is a profile that runs ordinary local scanning/inference). A new single-row state table, `sync_state(shared_dest TEXT, base_seq INTEGER, publisher_id TEXT)`, is added to the local `metadata.db` to track the history version number most recently checked out/published against the shared destination; `imgdb share checkout`/`imgdb share publish` (ch. 8.7) read and write it. `publisher_id` is a random UUID generated at the profile's first checkout, used to identify the publisher in the publish history (ch. 21.4), and as the deterministic tie-break criterion in ch. 21.4 item 3.
 
 In addition, two lightweight tables, `checkout_baseline_files(file_id, content_hash, status, canonical_file_id)` and `checkout_baseline_drives(drive_id, volume_guid, subpath)`, are added to hold the contents of `files`/`drives` as of the most recent successful checkout/publish (Basic Design ch. 21.4). The diff computation right before publishing (`check_and_merge` in ch. 8.7) is done by simply comparing these baseline tables against the current `files`/`drives`. thumbnails.db is not duplicated (these are lightweight tables holding only file_id, content_hash, and status columns; even at a scale of 10 million rows this stays on the order of a few hundred MB). Only one generation is kept, replaced on every successful checkout/publish — it is not accumulated as a history.
 
 ### 8.2 db/metadata.py
 
 ```python
-# Basic Design ch. 21.3, planned. Shared global-ID computation functions
+# Basic Design ch. 21.3. Shared global-ID computation functions
 # (called both by migrate_ids (ch. 8.7) and by register_drive/insert_file
 # on an already-migrated DB, below).
 def compute_drive_id(volume_guid: str, subpath: str, salt: int = 0) -> int:
@@ -733,7 +733,7 @@ def run_backup(cfg: AppConfig, dest: Path,
 ```
 
 ```python
-# ops/share.py (Basic Design ch. 21, planned — not yet implemented)
+# ops/share.py (Basic Design ch. 21. Implemented)
 def publish_share(cfg: AppConfig, dest: Path) -> ShareResult:
     """The implementation behind `imgdb share publish --dest <dest>`. Writes
     out a snapshot under `dest` atomically, using the exact same directory
@@ -775,7 +775,7 @@ def publish_share(cfg: AppConfig, dest: Path) -> ShareResult:
     on cloud-sync folders is left to operational guidance rather than solved
     in code (Basic Design ch. 21.5)."""
 
-def checkout_share(cfg: AppConfig, dest: Path) -> CheckoutResult:
+def checkout_share(cfg: AppConfig, config_path: Path, dest: Path) -> CheckoutResult:
     """The implementation behind `imgdb share checkout --dest <dest>` (the
     initial setup step for `"collaborative"` mode). Copies the current
     snapshot under `dest` down into the local `cfg.ssd_root`, and records
@@ -783,8 +783,10 @@ def checkout_share(cfg: AppConfig, dest: Path) -> CheckoutResult:
     below) locally as `sync_state.base_seq`. Also saves the current contents
     of `files`/`drives` into `checkout_baseline_files`/`checkout_baseline_drives`
     (ch. 8.1, used for the diff computation right before publishing, see
-    check_and_merge below). Also rewrites config.yaml's `sharing.mode` to
-    `"collaborative"` and sets `sharing.shared_dest` to `dest`.
+    check_and_merge below). Also rewrites `config_path` (the path to the
+    caller's own config.yaml file — rather than mutating the in-memory `cfg`
+    object, `write_config` writes `sharing.mode="collaborative"` and
+    `sharing.shared_dest=dest` to that file explicitly).
 
     If `dest/history/` does not exist yet (this is the first participant
     against that destination), this is not treated as a special case either:
@@ -814,11 +816,26 @@ class ShareHistoryEntry:
     changed_content_hashes: list[str]   # content_hash of existing files whose state changed
     added_drive_guids: list[str]        # volume_guid of newly registered drives
 
+@dataclass
+class MergeDecision:
+    action: Literal["publish", "merge", "partial_merge"]
+    conflicting_hashes: list[str] = field(default_factory=list)
+    remaining_empty: bool = False
+    claimed_seq: int | None = None     # meaningful only once claim_seq succeeds
+    # The actual publish targets once claim_seq succeeds, so the caller
+    # (publish_share) doesn't need to recompute the diff itself.
+    publish_file_ids: list[int] = field(default_factory=list)
+    publish_drive_ids: list[int] = field(default_factory=list)
+
 def claim_seq(dest: Path, seq: int, entry: ShareHistoryEntry) -> bool:
-    """Exclusively creates `dest/history/<seq>.json` (writes to a temp file,
-    then attempts `os.replace` into the target filename, which fails roughly
-    like a `FileExistsError` if a file of that name already exists). Returns
-    True on success (version `seq` secured), False on failure.
+    """Exclusively creates `dest/history/<seq:07d>.json`, using a direct
+    `os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)` creation. The
+    "write to a temp file, then attempt `os.replace` into the target name"
+    approach is **deliberately not used**: a rename does not itself guarantee
+    the "fail if it already exists" exclusivity this needs — only an
+    `O_CREAT|O_EXCL` creation guarantees that exactly one caller succeeds.
+    If a file of that name already exists, catches `FileExistsError` and
+    returns False. Returns True on success (version `seq` secured).
 
     The publish history is kept as individual per-version files rather than
     a single append-only log precisely so that this one function can
@@ -881,10 +898,50 @@ def check_and_merge(cfg: AppConfig, dest: Path) -> MergeDecision:
     "partial_merge" with `remaining_empty=True`, nothing is written and
     `sync_state` is left unchanged (only the excluded `conflicting_hashes`
     are reported to the user via the caller)."""
+
+def _write_merged_snapshot(cfg: AppConfig, dest: Path, decision: MergeDecision) -> None:
+    """The actual write-out for collaborative mode (the "scratch merge").
+    Runs **after** claim_seq has secured a version number, and actually
+    composes the publish targets that check_and_merge determined
+    (`decision.publish_file_ids`/`publish_drive_ids`) into `dest`.
+
+    Steps: (1) Copy `dest`'s current snapshot (as of the moment claim_seq
+    succeeded) into a temp directory (the "scratch" copy). (2) Read the
+    publish-target drive/file rows from the local DB and upsert them into
+    the scratch metadata.db with `INSERT OR REPLACE` (since file_id is a
+    global ID per ch. 21.3, whichever side's value overwrites, it still
+    refers to the same row; canonical rows — `canonical_file_id IS NULL` —
+    are inserted first, since a duplicate row's `canonical_file_id` is a
+    FOREIGN KEY referencing the canonical row). (3) For target canonical
+    rows with `vector_synced`, read the thumbnail from the local
+    thumbnails.db and copy it into the scratch copy. (4) For the same
+    targets, read the vectors out of the local faiss index via
+    `iter_reconstruct` and `remove` then `add` them into the scratch index
+    (removing first makes re-publishing the same content idempotent). (5)
+    Write the scratch copy back to `dest/db/...`/`dest/index/...` (using the
+    same `_vacuum_into_atomic`/`_copy_atomic` as the simple-overwrite publish
+    in run_backup/publish_share).
+
+    Going through a scratch copy rather than mutating `dest`'s current
+    snapshot directly means that if this process crashes partway through,
+    `dest` itself — which other participants read — is never left in a
+    broken state (only the scratch copy, which no one else sees, could be
+    affected)."""
+
+def _rewrite_index_file_path(metadata_db_path: Path, new_index_dir: Path) -> None:
+    """`vector_index_state.index_file_path` (ch. 8.1) is stored as an
+    absolute path, tied to the original machine/directory layout.
+    `publish_share`, `checkout_share`, and `_write_merged_snapshot` always
+    call this right after copying metadata.db from one directory to another,
+    rewriting the copy's `index_file_path` to point at that copy's own
+    `index/` directory (the filename itself is left unchanged). This
+    prevents the premise stated in publish_share()'s docstring — that a
+    viewer can simply point `paths.ssd_root` at `dest` as-is — from breaking
+    due to a stale index path."""
 ```
 
 ```python
-# ops/idmigrate.py (Basic Design ch. 21.3, planned — not yet implemented)
+# ops/idmigrate.py (Basic Design ch. 21.3. Implemented)
 def migrate_ids(cfg: AppConfig) -> IdMigrationResult:
     """The implementation behind `imgdb maintenance migrate-ids`. A one-time
     migration that re-keys the existing local sequence IDs (`files.file_id`,
@@ -906,9 +963,19 @@ def migrate_ids(cfg: AppConfig) -> IdMigrationResult:
     vector of the faiss index via `iter_reconstruct` and re-add them with the
     IDs converted through the mapping, into a new index (reusing the same
     "read everything out, re-insert under new IDs" procedure already used
-    for backend migration in `index migrate`, ch. 8.5). `vectors.wal` is
-    rewritten the same way. (4) `thumbnails.db` is left unchanged, since it
-    is already keyed by `content_hash`. (5) After verification (confirming
+    for backend migration in `index migrate`, ch. 8.5). Before this read,
+    the old `vectors.wal` (the write-ahead log guarding against the prior
+    `scan` having been interrupted before the index's checkpoint;
+    `scan/runner.py` replays this only at the start of the next `scan`, so
+    running `migrate-ids` before that `scan` would otherwise miss these
+    entries) is first replayed into the old index, then `iter_reconstruct`
+    is run. This guarantees that not-yet-checkpointed vectors are also
+    reliably included in the migration. Once the switch to the new index
+    succeeds, the old `vectors.wal` is truncated to empty (its content has
+    already been folded into the new index, so leaving it in place would
+    cause the next `scan`'s startup WAL-replay to wrongly re-add those
+    vectors under their stale old IDs). (4) `thumbnails.db` is left
+    unchanged, since it is already keyed by `content_hash`. (5) After verification (confirming
     the new DB's row counts and search results match the old one), atomically
     switches over to the new metadata.db and new index via `os.replace`.
 
@@ -965,13 +1032,13 @@ def acquire_exclusive_lock(ssd_root: Path) -> Iterator[None]:
     there is never a need to manually release the lock or delete the
     imgdb.lock file (that file itself may always exist harmlessly as a
     0-byte marker; it is just an empty file whenever no one holds the lock).
-    backup run, share publish (Basic Design ch. 21, planned), maintenance
+    backup run, share publish (Basic Design ch. 21), maintenance
     gc-thumbnails/check-consistency/review-missing, drives rename, and every
     dry run are excluded from this lock since they never modify the faiss
     index itself, which preserves their property of being able to run
     concurrently with an in-progress scan (backup run, Basic Design
     ch. 14). share checkout and maintenance migrate-ids (both Basic Design
-    ch. 21, planned), on the other hand, do rewrite the local faiss index
+    ch. 21), on the other hand, do rewrite the local faiss index
     itself, so like scan they acquire this lock before starting."""
 ```
 
@@ -1066,7 +1133,7 @@ class RelocationError(ImgDBError): pass       # config relocate-ssd destination 
                                                # or post-copy consistency verification failure.
                                                # Raised by ops.relocate.relocate_ssd_root()
 class ReadOnlyModeError(ImgDBError): pass     # a write subcommand was given against a config.yaml with
-                                               # sharing.mode=="readonly" (Basic Design ch. 21, planned).
+                                               # sharing.mode=="readonly" (Basic Design ch. 21).
                                                # Raised by main() in cli.py
 ```
 
@@ -1078,7 +1145,7 @@ class ReadOnlyModeError(ImgDBError): pass     # a write subcommand was given aga
 - `GpuNotAvailableError` is judged only via a deferred check, right before loading the CLIP model (inside load_clip_model()). Commands that don't use CLIP (drives/maintenance/backup/index status/status, etc.) never perform this check at all, so the tool works fine even on a machine with no GPU
 - `AlreadyRunningError` is judged before processing begins (before starting the pipeline, index migration, deletion execution, or migration copy — in every case). This means that on a lock conflict, the process exits immediately in a state where no writes to the DB or faiss index have occurred at all
 - `RelocationError` is judged only at one of two boundaries — before the copy begins (destination validation) or after the copy finishes (consistency verification) — never partway through the copy. Either way, nothing is ever written to the source's config.yaml, DB, or faiss index (see ops/relocate.py in ch. 8.7)
-- `ReadOnlyModeError` (Basic Design ch. 21, planned) is judged centrally by `main()` right after it parses the subcommand, before anything else begins (not judged separately inside each ops/*.py module or handler). This means running a write command against a read-only profile never writes anything at all to the DB, the faiss index, or config.yaml (exit code 7, ch. 10.1). This is an independent check from exit code 6 (`AlreadyRunningError`); the two never both apply at once (a read-only profile always rejects these commands outright, so there is never an opportunity to even attempt acquiring the lock). `sharing.mode == "collaborative"` is a profile that performs ordinary local writes and is not subject to this error (only `"readonly"` is)
+- `ReadOnlyModeError` (Basic Design ch. 21) is judged centrally by `main()` right after it parses the subcommand, before anything else begins (not judged separately inside each ops/*.py module or handler). This means running a write command against a read-only profile never writes anything at all to the DB, the faiss index, or config.yaml (exit code 7, ch. 10.1). This is an independent check from exit code 6 (`AlreadyRunningError`); the two never both apply at once (a read-only profile always rejects these commands outright, so there is never an opportunity to even attempt acquiring the lock). `sharing.mode == "collaborative"` is a profile that performs ordinary local writes and is not subject to this error (only `"readonly"` is)
 - If a profile with `sharing.mode == "collaborative"` has a local DB that has not yet been migrated to the global IDs of ch. 21.3, this is rejected at startup by reusing the existing `ConfigError` (no new exception class is introduced, since this is the same kind of "configuration doesn't match reality" situation ConfigError already covers). When `imgdb share publish` detects a conflict under ch. 21.4 and excludes only the conflicting portion (`conflicting_hashes`) while publishing/merging the rest (including the case where everything conflicts and nothing is left to publish), this is not an error but a normal outcome (exit code 3, ch. 10.1), consistent with the existing use of exit code 3 elsewhere (e.g. scan's "some files skipped")
 - Both `scan` and `config relocate-ssd` assign, right at startup, the Windows-only `signal.SIGBREAK` to `signal.default_int_handler` (the standard function Python internally uses on receiving `Ctrl+C` = `SIGINT`, which raises `KeyboardInterrupt`). Nothing changes when run directly from an interactive shell (`Ctrl+C` already goes through this path). When the GUI wrapper (a console-less subprocess launched with `CREATE_NO_WINDOW` + `CREATE_NEW_PROCESS_GROUP`) sends `CTRL_BREAK_EVENT`, this makes it converge onto the exact same `KeyboardInterrupt` path too (`scan`'s resumability guarantee in ch. 8.3, `config relocate-ssd`'s two-stage guard in ch. 8.7). `config relocate-ssd` distinguishes the strength of the guard between `SIGINT` (two-stage, to prevent accidental interactive-shell mistakes) and `SIGBREAK` (immediate, since the GUI only sends it after going through its own confirmation dialog) (see ops/relocate.py in ch. 8.7)
 - When the GUI launches a CLI subprocess, it launches not `sys.executable` but `sys._base_executable` directly (the actual python.exe, bypassing the Python-3.12-venv-specific relay binary known as venvlauncher) (`imgdb_gui/pyexec.py`). Launching via `sys.executable` would cause the relay binary to spawn yet another child process, making `imgdb.cli` itself (i.e., where the SIGBREAK handler is registered) a "grandchild" process — so even though the GUI believes it launched a "child" process directly with `CREATE_NEW_PROCESS_GROUP`, a `CTRL_BREAK_EVENT` sent to it would never actually reach the grandchild process that holds the SIGBREAK handler.
@@ -1124,7 +1191,7 @@ No interactive prompt (such as a y/n confirmation) is ever used. Operations that
 
 **Display language (`imgdb/i18n.py`)**: the progress/result messages printed with `print()`, and the messages of exceptions raised by each module (`scan/runner.py`, `ops/*.py`, `vectorindex/migrate.py`, `db/metadata.py`, `config.py`, `ui/html_export.py`), are obtained via a keyed dictionary (`_MESSAGES: dict[str, dict[str, str]]`, with wording per language). Right after argparse finishes parsing, `main()` calls `set_lang(args.lang)` once as a process-global setting, and from then on `t(key, **kwargs)` retrieves the wording for the currently active language. The default is `en` so the tool works naturally on an English-language Windows environment too. Internal comments and docstrings are not translated (they are never shown to the user). The GUI wrapper (`imgdb_gui/app.py`) also uses the same `--lang` and the same `imgdb.i18n` module, and passes the same `--lang` straight through to any CLI subprocess it launches (GUI Wrapper Design ch. 6, ch. 10).
 
-**General output-format principle**: *every read-only command* (marked ◆ in the table) has `--format table|json` (default `table`). Operation commands (scan, drives register/rename/delete, maintenance confirm-delete/gc-thumbnails/migrate-ids, backup run, index migrate, config relocate-ssd, share checkout/publish (Basic Design ch. 21, planned)) are excluded from this, since their result boils down entirely to success/failure (the exit code). The concrete JSON schema is defined in ch. 10.3. This principle was adopted so the GUI wrapper (ImageDB_GUI_Design_EN.md) can render results without parsing standard-output text.
+**General output-format principle**: *every read-only command* (marked ◆ in the table) has `--format table|json` (default `table`). Operation commands (scan, drives register/rename/delete, maintenance confirm-delete/gc-thumbnails/migrate-ids, backup run, index migrate, config relocate-ssd, share checkout/publish (Basic Design ch. 21)) are excluded from this, since their result boils down entirely to success/failure (the exit code). The concrete JSON schema is defined in ch. 10.3. This principle was adopted so the GUI wrapper (ImageDB_GUI_Design_EN.md) can render results without parsing standard-output text.
 
 | Command | Main arguments | Exit codes |
 |---|---|---|
@@ -1139,10 +1206,10 @@ No interactive prompt (such as a y/n confirmation) is ever used. Operations that
 | maintenance review-missing ◆ | --retention-days (defaults to lifecycle.missing_retention_days), --format table\|json. **Read-only**, changes nothing | 0 |
 | maintenance confirm-delete | one of --file-id (repeatable) or --all-reviewed is required, --yes (omit for a dry run showing only the target list) | 0=success (including dry-run), 1=no targets, 2=invalid arguments (neither --file-id nor --all-reviewed given), 6=(only with --yes) another write operation is in progress, 7=(only with --yes) run against a sharing.mode=="readonly" profile |
 | maintenance gc-thumbnails | (deletes orphaned thumbnails) | 0, 7=run against a sharing.mode=="readonly" profile |
-| maintenance migrate-ids (Basic Design ch. 21.3, planned) | (one-time migration of the local DB to global IDs; prerequisite for `"collaborative"` mode) | 0=success, 1=verification failed (source left unchanged), 6=another write operation is in progress, 7=run against a sharing.mode=="readonly" profile |
+| maintenance migrate-ids (Basic Design ch. 21.3) | (one-time migration of the local DB to global IDs; prerequisite for `"collaborative"` mode) | 0=success, 1=verification failed (source left unchanged), 6=another write operation is in progress, 7=run against a sharing.mode=="readonly" profile |
 | backup run | --dest (defaults to config.yaml's backup.dest), --tier 1\|2\|all (default 1) | 0=success, 1=copy failed, 2=invalid arguments (--dest could not be resolved) |
-| share checkout --dest &lt;path&gt; (Basic Design ch. 21.4, planned) | --dest (the shared destination folder) | 0=success (switches sharing.mode to collaborative), 1=copy failed, 2=invalid arguments (--dest not given) or local DB not yet migrated to global IDs, 6=another write operation is in progress |
-| share publish --dest &lt;path&gt; (Basic Design ch. 21, planned) | --dest (defaults to sharing.shared_dest) | 0=success (published, or auto-merged, no conflict), 1=copy failed, 2=invalid arguments (--dest not given), 3=under collaborative mode, a conflict was detected and only the conflicting portion was excluded from publishing (nothing is published if everything conflicted, ch. 21.4), 6=another write operation is in progress, 7=run against a sharing.mode=="readonly" profile |
+| share checkout --dest &lt;path&gt; (Basic Design ch. 21.4) | --dest (the shared destination folder) | 0=success (switches sharing.mode to collaborative), 1=copy failed, 2=invalid arguments (--dest not given) or local DB not yet migrated to global IDs, 6=another write operation is in progress |
+| share publish --dest &lt;path&gt; (Basic Design ch. 21) | --dest (defaults to sharing.shared_dest) | 0=success (published, or auto-merged, no conflict), 1=copy failed, 2=invalid arguments (--dest not given), 3=under collaborative mode, a conflict was detected and only the conflicting portion was excluded from publishing (nothing is published if everything conflicted, ch. 21.4), 6=another write operation is in progress, 7=run against a sharing.mode=="readonly" profile |
 | index status ◆ / migrate --to | --format table\|json (status only; migrate is excluded, being an operation command) | 0, 1, migrate only: 6=another write operation is in progress, migrate only: 7=run against a sharing.mode=="readonly" profile |
 | status ◆ | --format table\|json. If a scan_session is running, its progress is also shown | 0 |
 | licenses ◆ | --format table\|json. Runs regardless of whether config.yaml exists or is valid (processed before config loading) | 0 |
@@ -1153,7 +1220,7 @@ No interactive prompt (such as a y/n confirmation) is ever used. Operations that
 >
 > `config relocate-ssd`'s exit codes 1 through 3 all share the property that "the source data is intact." 1 and 2 are cases where the copy either never starts, or starts but stops before config.yaml is switched; 3 is the case where the user explicitly aborted it (via the two-stage Ctrl+C guard). Any incomplete copy left at dest after an interruption/failure is automatically erased and started over from scratch the next time the same `--dest` is run (see ops/relocate.py in ch. 8.7).
 >
-> Exit code 7 (`ReadOnlyModeError`, ch. 9; Basic Design ch. 21, planned) is returned immediately, without starting any processing at all, whenever a write command (drives register/rename/delete, scan, maintenance confirm-delete/gc-thumbnails/migrate-ids, index migrate, config relocate-ssd, share publish) is run against a config.yaml with `sharing.mode: "readonly"`. `backup run`, `drives list`, `search *`, `maintenance check-consistency`/`review-missing`, `index status`, `status`, `licenses`, and `config validate` are read-only operations and always run regardless of `sharing.mode`. This is an independent check from exit code 6 (multiple concurrent launches); the two never both apply at once (a read-only profile always rejects these commands outright, so there is never an opportunity to even attempt acquiring the lock). `share checkout` is not an operation performed against a `"readonly"` profile in the first place, so it is not subject to exit code 7.
+> Exit code 7 (`ReadOnlyModeError`, ch. 9; Basic Design ch. 21) is returned immediately, without starting any processing at all, whenever a write command (drives register/rename/delete, scan, maintenance confirm-delete/gc-thumbnails/migrate-ids, index migrate, config relocate-ssd, share publish) is run against a config.yaml with `sharing.mode: "readonly"`. `backup run`, `drives list`, `search *`, `maintenance check-consistency`/`review-missing`, `index status`, `status`, `licenses`, and `config validate` are read-only operations and always run regardless of `sharing.mode`. This is an independent check from exit code 6 (multiple concurrent launches); the two never both apply at once (a read-only profile always rejects these commands outright, so there is never an opportunity to even attempt acquiring the lock). `share checkout` is not an operation performed against a `"readonly"` profile in the first place, so it is not subject to exit code 7.
 >
 > For `share publish`, exit code 3 means "under collaborative mode, a conflict was detected right before publishing, and only the conflicting portion (`conflicting_hashes`) was excluded without being incorporated" (ch. 21.4). Whatever was not excluded is published/auto-merged normally (the shared destination is left unchanged only when every diff item conflicted and there is nothing left to publish). Either way, this is not an error but a normal outcome — someone else had already published the same thing first.
 
@@ -1234,9 +1301,9 @@ Defines the JSON format written to standard output when a ◆-marked command fro
 - thumbnail.format must be `"jpeg"` (anything else is a ConfigError). This catches a mismatch early, since imgdb_gui's thumbnail-serving endpoint is fixed to `image/jpeg`
 - drives[].volume_guid is validated against the regular expression for the `{xxxxxxxx-xxxx-...}` form
 - backup.dest is a default that is only consulted when the CLI's `--dest` is not given. If it is set, a warning-level check confirms it is on a different drive from ssd_root (volume_guid doesn't match), since backing up to the same drive is pointless as a safeguard against SSD failure
-- sharing.mode must be one of `"owner"`, `"readonly"`, or `"collaborative"` (anything else is a ConfigError; default `"owner"`. Basic Design ch. 21, planned)
-- When sharing.mode is `"collaborative"`: sharing.shared_dest must be set, and the local DB must already be migrated to the global IDs of ch. 21.3 (judged from a `schema_meta`-equivalent row in metadata.db; a ConfigError if either is missing. Basic Design ch. 21.3, planned)
-- sharing.publish_recheck_delay_seconds must be a number greater than 0 (default 10.0, Basic Design ch. 21.4 item 3, planned)
+- sharing.mode must be one of `"owner"`, `"readonly"`, or `"collaborative"` (anything else is a ConfigError; default `"owner"`. Basic Design ch. 21)
+- When sharing.mode is `"collaborative"`: sharing.shared_dest must be set, and the local DB must already be migrated to the global IDs of ch. 21.3 (judged from a `schema_meta`-equivalent row in metadata.db; a ConfigError if either is missing. Basic Design ch. 21.3)
+- sharing.publish_recheck_delay_seconds must be a number greater than 0 (default 10.0, Basic Design ch. 21.4 item 3)
 
 > Inside load_config(), these are validated with a pydantic-equivalent validator (the detailed design only specifies the types; whether to actually adopt pydantic or dataclass + manual validation is chosen at implementation time), and a violation raises ConfigError, aborting startup (the tool is never silently run with an invalid configuration).
 >
@@ -1260,13 +1327,13 @@ Defines the JSON format written to standard output when a ◆-marked command fro
 - ops.maintenance.delete_drive / confirm_delete: if an exception occurs partway through chunked processing, only that chunk's DB changes are rolled back, and the deletions from earlier chunks are preserved. Vector deletion is batched together across a chunk
 - ops.backup.run_backup: after a Tier 1 run, the dest-side metadata.db has identical content to the original metadata.db (verifying the VACUUM INTO result). Backup does not fail even while a scan is running (holding file locks). Succeeds even if the destination path contains a single quote
 - ops.backup.run_backup: **running backup run a second time against the same dest after a successful first run also succeeds** (able to overwrite the first run's output). Also succeeds, clearing a pre-existing `.tmp` file first (simulating a previous interruption), before running
-- ops.share.publish_share (Basic Design ch. 21, planned): after running, `dest/db/metadata.db`, `dest/db/thumbnails.db`, and `dest/index/` have identical content to the source ssd_root's. Confirming the output directory layout matches `ssd_root` itself (`db/`, `index/`), unlike run_backup()'s output (written flat, directly under dest). A second and later run against the same dest also succeeds (confirming the same tmp + os.replace approach as run_backup)
-- ops.share.claim_seq (Basic Design ch. 21.4, planned): if the target `history/<seq>.json` does not exist, creation succeeds and returns True. If it already exists, returns False without changing anything (the existing file's content is left unchanged)
-- ops.share.check_and_merge (Basic Design ch. 21.4, planned): confirming the diff computation uses only a comparison against `checkout_baseline_files`/`checkout_baseline_drives`, never `scan_sessions` (including that change types other than scanning — a `confirm-delete` state change, a canonical handoff — are also correctly captured as diffs). When `sync_state.base_seq` equals the current max version number in `dest/history/`, returns `action="publish"`. When my own diff's content_hashes don't overlap the newer publishes' content_hashes, returns `action="merge"`. When some overlap, returns `action="partial_merge"` with only the overlapping portion in `conflicting_hashes`, and the non-overlapping portion is actually published/merged. When my entire diff overlaps, returns `remaining_empty=True` and nothing is written to the shared destination
+- ops.share.publish_share (Basic Design ch. 21): after running, `dest/db/metadata.db`, `dest/db/thumbnails.db`, and `dest/index/` have identical content to the source ssd_root's. Confirming the output directory layout matches `ssd_root` itself (`db/`, `index/`), unlike run_backup()'s output (written flat, directly under dest). A second and later run against the same dest also succeeds (confirming the same tmp + os.replace approach as run_backup)
+- ops.share.claim_seq (Basic Design ch. 21.4): if the target `history/<seq>.json` does not exist, creation succeeds and returns True. If it already exists, returns False without changing anything (the existing file's content is left unchanged)
+- ops.share.check_and_merge (Basic Design ch. 21.4): confirming the diff computation uses only a comparison against `checkout_baseline_files`/`checkout_baseline_drives`, never `scan_sessions` (including that change types other than scanning — a `confirm-delete` state change, a canonical handoff — are also correctly captured as diffs). When `sync_state.base_seq` equals the current max version number in `dest/history/`, returns `action="publish"`. When my own diff's content_hashes don't overlap the newer publishes' content_hashes, returns `action="merge"`. When some overlap, returns `action="partial_merge"` with only the overlapping portion in `conflicting_hashes`, and the non-overlapping portion is actually published/merged. When my entire diff overlaps, returns `remaining_empty=True` and nothing is written to the shared destination
 - ops.share.check_and_merge's residual cloud-sync conflict: injecting a simulated situation where another process overwrites the same `seq` file's content immediately after `claim_seq` succeeds, confirming the post-`publish_recheck_delay_seconds` re-check detects the difference and that the deterministic `publisher_id`-string comparison always yields the same winner (confirming the result does not change even with the wall-clock order of the two deliberately reversed)
-- db.metadata.compute_file_id / compute_drive_id (Basic Design ch. 21.3, planned): the same input (salt=0) always yields the same ID (determinism). Given an input that collides with an existing row, a different ID is computed after changing the salt
-- db.metadata.insert_file / register_drive (on a DB already migrated to global IDs, Basic Design ch. 21.3, planned): on a migrated DB, confirming the inserted file_id/drive_id is the result of compute_file_id/compute_drive_id rather than AUTOINCREMENT. Given an input that collides locally, confirming a different ID is assigned after changing the salt and the insert succeeds. On an unmigrated DB, confirming AUTOINCREMENT is still used as before
-- ops.idmigrate.migrate_ids (Basic Design ch. 21.3, planned): after migration, the row counts of `files`/`drives` and the mapping from `content_hash` to thumbnail/embedding match what they were before migration. Rows sharing the same `(volume_guid, subpath, rel_path)` are unconditionally migrated to the same file_id (confirming determinism). `canonical_file_id` selection remains consistent after migration under the "smallest new file_id" rule. Injecting a verification failure leaves the old metadata.db and old index completely unchanged
+- db.metadata.compute_file_id / compute_drive_id (Basic Design ch. 21.3): the same input (salt=0) always yields the same ID (determinism). Given an input that collides with an existing row, a different ID is computed after changing the salt
+- db.metadata.insert_file / register_drive (on a DB already migrated to global IDs, Basic Design ch. 21.3): on a migrated DB, confirming the inserted file_id/drive_id is the result of compute_file_id/compute_drive_id rather than AUTOINCREMENT. Given an input that collides locally, confirming a different ID is assigned after changing the salt and the insert succeeds. On an unmigrated DB, confirming AUTOINCREMENT is still used as before
+- ops.idmigrate.migrate_ids (Basic Design ch. 21.3): after migration, the row counts of `files`/`drives` and the mapping from `content_hash` to thumbnail/embedding match what they were before migration. Rows sharing the same `(volume_guid, subpath, rel_path)` are unconditionally migrated to the same file_id (confirming determinism). `canonical_file_id` selection remains consistent after migration under the "smallest new file_id" rule. Injecting a verification failure leaves the old metadata.db and old index completely unchanged
 - config.load_config: with `sharing.mode: "readonly"`, confirming `HF_HOME`/`TORCH_HOME` are set to a local-only directory rather than `cfg.models_dir` (under ssd_root), and that no `models/` directory is created under `ssd_root` in this case (while it is still created as before with `mode: "owner"`). Confirming that a value for `sharing.mode` other than `"owner"`/`"readonly"`/`"collaborative"` raises ConfigError, and that `"collaborative"` with a local DB not yet migrated to global IDs also raises ConfigError
 - config.resolve_config_path: resolved in the order `--config` (highest priority if given) → `IMGDB_CONFIG` if not given → `.\config.yaml` in the current directory if neither is given. ConfigError if none apply
 - config.load_clip_model: GpuNotAvailableError is raised when device="cuda" with torch.cuda.is_available() mocked to False. With device="cpu", the same condition does NOT raise and only logs a warning while continuing. When model.clip.name/pretrained is a combination not in open_clip.list_pretrained(), ConfigError is raised without attempting to download the model
@@ -1299,14 +1366,14 @@ Defines the JSON format written to standard output when a ◆-marked command fro
 - Terminating a running `imgdb config relocate-ssd` process with `taskkill /F`, then re-running against the same `--dest`, confirming the leftover incomplete copy is automatically erased, the run starts over from scratch, and ultimately completes successfully, with the source intact throughout
 - Confirming that sending a single `Ctrl+C` to a running `imgdb config relocate-ssd` process does not stop it, but a second one within a short time safely aborts it with exit code 3, leaving no incomplete copy at dest
 - Confirming that running `imgdb scan` against the same ssd_root from a separate process while `imgdb config relocate-ssd` is running immediately fails with exit code 6 — and likewise the other way around, running `imgdb config relocate-ssd` while `imgdb scan` is running also results in exit code 6
-- (Basic Design ch. 21, planned) For a config.yaml with `sharing.mode: "readonly"`, confirming that each write command (drives register/rename/delete, scan, maintenance confirm-delete/gc-thumbnails/migrate-ids, index migrate, config relocate-ssd, share publish) is immediately rejected with exit code 7, with no change at all to the DB, faiss index, or config.yaml. Confirming `drives list`, `search *`, `maintenance check-consistency`/`review-missing`, `backup run`, `index status`, `status`, `licenses`, and `config validate` all still run normally against the same config.yaml
-- (Basic Design ch. 21, planned) After the owner runs `imgdb share publish --dest <shared destination>`, confirming that `imgdb status`/`imgdb search text ...` run with a `sharing.mode: "readonly"` config.yaml whose `paths.ssd_root` points at `<shared destination>` match the owner's count/search results at the time of publishing
-- (Basic Design ch. 21.4, planned, two-person non-conflicting scenario) Starting from the same DB already migrated to global IDs, create two `"collaborative"` profiles A and B via `share checkout`. A adds new files **to a drive B never touches** and runs `share publish`; B then adds new files **to a different drive A never touched** and runs `share publish`. Confirming B's publish succeeds with exit code 0, and the resulting auto-merged shared destination contains both A's and B's new files (no file_id/drive_id collision)
-- (Basic Design ch. 21.4, planned, partial-conflict scenario) A and B both check out from the same base via `share checkout`. A adds new files **to a drive of its own**; B adds new files **to a different drive A never touched, and also changes the state of an existing file A also changed** (e.g. `confirm-delete`). Both then run `share publish`. Confirming whichever publishes first succeeds with exit code 0. The one that publishes later exits with code 3, but **B's new-drive addition is published/merged normally** and reflected at the shared destination; only the conflicting existing file is listed as "not incorporated," and B's local row for it is left unchanged (it gets overwritten on the next checkout). Confirming neither the shared destination nor either side's local DB ends up in an inconsistent state
-- (Basic Design ch. 21.4, planned, full-conflict scenario) A and B both check out from the same base via `share checkout`. **Both independently change only the state of the same file**, then both run `share publish`. Confirming the one that publishes later exits with code 3 and nothing is written to the shared destination (no version number is claimed, since nothing remains to publish after exclusion)
-- (Basic Design ch. 21.4, planned, checkout-race scenario) A and B both run `share checkout` against the same empty shared destination (no history yet) at nearly the same time. Confirming one of them succeeds in claiming version 1 and completes the switch to `"collaborative"` mode, while the other detects the claim_seq failure, automatically redoes the copy using the successful side's published snapshot as the base, and then likewise completes the switch to `"collaborative"` mode (neither side's local DB ends up claiming a different "version 1")
-- (Basic Design ch. 21.3, planned) Running any command against a profile with `sharing.mode: "collaborative"` set but whose local DB has not been migrated to global IDs is rejected with exit code 2 and a ConfigError message directing the user to run `imgdb maintenance migrate-ids`. Confirming `share checkout` succeeds on the same profile after running `migrate-ids`
-- (Basic Design ch. 21.3, planned) On a `"collaborative"` profile already migrated to global IDs, running `scan` against a new file deliberately rigged to collide in file_id with an existing, unrelated file confirms that a different file_id is assigned after recomputing with a changed salt, and the scan itself completes successfully
+- (Basic Design ch. 21) For a config.yaml with `sharing.mode: "readonly"`, confirming that each write command (drives register/rename/delete, scan, maintenance confirm-delete/gc-thumbnails/migrate-ids, index migrate, config relocate-ssd, share publish) is immediately rejected with exit code 7, with no change at all to the DB, faiss index, or config.yaml. Confirming `drives list`, `search *`, `maintenance check-consistency`/`review-missing`, `backup run`, `index status`, `status`, `licenses`, and `config validate` all still run normally against the same config.yaml
+- (Basic Design ch. 21) After the owner runs `imgdb share publish --dest <shared destination>`, confirming that `imgdb status`/`imgdb search text ...` run with a `sharing.mode: "readonly"` config.yaml whose `paths.ssd_root` points at `<shared destination>` match the owner's count/search results at the time of publishing
+- (Basic Design ch. 21.4, two-person non-conflicting scenario) Starting from the same DB already migrated to global IDs, create two `"collaborative"` profiles A and B via `share checkout`. A adds new files **to a drive B never touches** and runs `share publish`; B then adds new files **to a different drive A never touched** and runs `share publish`. Confirming B's publish succeeds with exit code 0, and the resulting auto-merged shared destination contains both A's and B's new files (no file_id/drive_id collision)
+- (Basic Design ch. 21.4, partial-conflict scenario) A and B both check out from the same base via `share checkout`. A adds new files **to a drive of its own**; B adds new files **to a different drive A never touched, and also changes the state of an existing file A also changed** (e.g. `confirm-delete`). Both then run `share publish`. Confirming whichever publishes first succeeds with exit code 0. The one that publishes later exits with code 3, but **B's new-drive addition is published/merged normally** and reflected at the shared destination; only the conflicting existing file is listed as "not incorporated," and B's local row for it is left unchanged (it gets overwritten on the next checkout). Confirming neither the shared destination nor either side's local DB ends up in an inconsistent state
+- (Basic Design ch. 21.4, full-conflict scenario) A and B both check out from the same base via `share checkout`. **Both independently change only the state of the same file**, then both run `share publish`. Confirming the one that publishes later exits with code 3 and nothing is written to the shared destination (no version number is claimed, since nothing remains to publish after exclusion)
+- (Basic Design ch. 21.4, checkout-race scenario) A and B both run `share checkout` against the same empty shared destination (no history yet) at nearly the same time. Confirming one of them succeeds in claiming version 1 and completes the switch to `"collaborative"` mode, while the other detects the claim_seq failure, automatically redoes the copy using the successful side's published snapshot as the base, and then likewise completes the switch to `"collaborative"` mode (neither side's local DB ends up claiming a different "version 1")
+- (Basic Design ch. 21.3) Running any command against a profile with `sharing.mode: "collaborative"` set but whose local DB has not been migrated to global IDs is rejected with exit code 2 and a ConfigError message directing the user to run `imgdb maintenance migrate-ids`. Confirming `share checkout` succeeds on the same profile after running `migrate-ids`
+- (Basic Design ch. 21.3) On a `"collaborative"` profile already migrated to global IDs, running `scan` against a new file deliberately rigged to collide in file_id with an existing, unrelated file confirms that a different file_id is assigned after recomputing with a changed salt, and the scan itself completes successfully
 
 ### 12.3 Acceptance Testing (operationalizing Basic Design ch. 15)
 
@@ -1370,3 +1437,4 @@ This chapter records what changed in each revision and why; the current specific
 - **Rev.22**: In response to a request to "switch DBs between personal and work use (per client), and be able to point the DB's storage location at a shared drive/cloud storage to share it with other people" (Basic Design ch. 21, Phase5, planned), added the detailed design. **This revision is a finalized policy only; nothing has been implemented yet.** Added `SharingConfig` (`mode: "owner"|"readonly"`) to config.py; when `"readonly"`, HF_HOME/TORCH_HOME are redirected to a local-only directory rather than under ssd_root (ch. 8.1). Introduced `ReadOnlyModeError` (exit code 7), judged centrally by `main()` before processing starts for any write subcommand (drives register/rename/delete, scan, maintenance confirm-delete/gc-thumbnails, index migrate, config relocate-ssd, and the newly added `share publish`) (ch. 9, ch. 10.1). Added `publish_share()` to a new `ops/share.py`, reusing the existing `ops/backup.py`'s atomic-write helpers to write a snapshot in the same directory layout as `ssd_root` (`db/`, `index/`) to the shared destination (ch. 8.7). This is an independent command from the existing `backup run` (a disaster-recovery backup, written flat directly under dest), with a different purpose and output layout, so as not to affect the existing weekly Task-Scheduler operation. Added the `sharing.mode` validation rule to ch. 11 and added test cases to ch. 12. See GUI Wrapper Design Rev.21 for the GUI-side details.
 - **Rev.23**: In response to a request to revisit Rev.22's "single fixed owner, others read-only" model so that "multiple people can take turns updating it" (Basic Design ch. 21 Rev.7, planned), extended `SharingConfig.mode` to a 3-valued type by adding `"collaborative"` (ch. 8.1). Under `"collaborative"`, a profile connects to a shared destination separately via `sharing.shared_dest`, and a new `sync_state` table (`shared_dest`, `base_seq`, `publisher_id`) in the local `metadata.db` tracks the version number of the most recent checkout/publish. Added `checkout_share()`/`check_and_merge()` to `ops/share.py` and extended `publish_share()` with optimistic concurrency control: right before publishing, it checks the shared destination's append-only publish history (`history/`), publishes if there is no conflict, auto-merges if the only changes are disjoint file/drive additions, and otherwise discards its own update when a state change genuinely conflicts (ch. 8.7, exit code 3). To make this auto-merge safe, finalized a plan to replace the locally sequential `file_id`/`drive_id` with globally deterministic hash values computed from `volume_guid`, relative paths, etc., and added `imgdb maintenance migrate-ids` (`ops/idmigrate.py`) to migrate existing DBs with no re-scan required (ch. 8.7, ch. 10.1). Added validation rules for `"collaborative"` mode to ch. 11 (requiring `shared_dest`, requiring migration to global IDs), and added integration tests covering a two-person conflict scenario to ch. 12. **This revision, too, is a finalized policy only; nothing has been implemented yet.** See GUI Wrapper Design Rev.22 for the GUI-side details.
 - **Rev.24**: Following a third-party review from the perspective of an experienced project-management professional (Basic Design ch. 21 Rev.8), revised Rev.23's implementation plan as follows. **This revision, too, is a finalized policy only; nothing has been implemented yet.** (1) Moved collision detection (salt recomputation) out of the migration tool's own special-cased logic into shared functions `compute_drive_id`/`compute_file_id` in `db/metadata.py`, used uniformly by a migrated DB's `register_drive`/`insert_file` (ch. 8.2) and by `migrate_ids` (ch. 8.7), making it a standing mechanism. (2) Unified the pre-publish diff computation — previously left as an undecided either/or between "aggregating `scan_sessions`" and "comparing against a local baseline snapshot" — on comparison against lightweight baseline tables, `checkout_baseline_files`/`checkout_baseline_drives` (ch. 8.1, thumbnails.db is not duplicated). (3) Changed the publish history (`history/`) from a single append-only log to one exclusively-created file per version number, consolidated into the new `claim_seq()` (ch. 8.7). Also removed the special case for `checkout_share()`'s "first participant" decision, unifying it onto the same path (claiming version 1 via claim_seq), eliminating the test-and-set-like race window that had remained at checkout. (4) Changed `check_and_merge()`'s conflict resolution to an actual partial merge (`action="partial_merge"`) that uses `conflicting_hashes`: only the overlapping `content_hash` values are excluded, and the rest is published/merged (nothing is published only when the entire diff overlaps). (5) Changed the tie-break for the residual conflict (for cloud-sync folders) in finalizing a version number, from a wall-clock value such as `published_at` to a deterministic criterion such as comparing `publisher_id` strings. (6) Made the wait before the post-publish re-check an explicit config.yaml setting, `sharing.publish_recheck_delay_seconds` (default 10.0 seconds, ch. 8.1/ch. 11). Updated ch. 9's and ch. 10.1's description of exit code 3, and ch. 12's test plan, to match all of the above. See GUI Wrapper Design Rev.24 for the GUI-side details.
+- **Rev.25**: Completed the imgdb package (CLI core) implementation based on the policy finalized in Rev.22-24. Removed every "planned"/"not yet implemented" marker throughout this chapter (ch. 3's schema, ch. 8.1, ch. 8.2, ch. 8.7, ch. 9, ch. 10.1, ch. 11, ch. 12), rewriting it to describe the now-implemented specification. During implementation, two points changed from the body's stated policy: (1) `claim_seq()` (ch. 8.7) had been specified in ch. 21.4 and as of this chapter's Rev.24 as "write to a temp file, then attempt `os.replace`," but since a rename does not guarantee the "fail if it already exists" exclusivity needed here, it was changed to a direct `os.open(path, os.O_CREAT|os.O_EXCL|os.O_WRONLY)` creation (ch. 8.7). (2) An implementation review found that `migrate_ids()` (ch. 8.7) failed to include `vectors.wal` (the write-ahead log holding not-yet-checkpointed vectors; `scan/runner.py` replays this only at the start of the next `scan`) in the migration when the prior `scan` had been interrupted before its index checkpoint; this was fixed by replaying the WAL into the old index before `iter_reconstruct`, and truncating it once the migration succeeds (ch. 8.7). Also added the following implementation details that the body had omitted: `checkout_share()`'s signature requires a `config_path` argument (the path to the caller's own config.yaml), the `MergeDecision` dataclass's definition (`claimed_seq`, `publish_file_ids`, `publish_drive_ids`), the actual write-out procedure for collaborative mode (the "scratch merge," `_write_merged_snapshot()`), and `_rewrite_index_file_path()`, which rewrites `vector_index_state.index_file_path` after a snapshot is copied to a different directory (all in ch. 8.7). Added 23 new tests (`tests/test_global_ids.py`, `tests/test_idmigrate.py`, `tests/test_sharing_config.py`, `tests/test_share.py`, `tests/test_cli_sharing.py`) and confirmed the full test suite, including the existing tests, passes. The GUI wrapper side (GUI Wrapper Design, chapter 12) is out of scope for this revision and remains not started. See Basic Design Rev.9 and CLI Manual Rev.15.

@@ -14,6 +14,27 @@ from imgdb.i18n import set_lang, t
 from imgdb.ops.lock import AlreadyRunningError, acquire_exclusive_lock
 
 
+class ReadOnlyModeError(Exception):
+    """sharing.mode=="readonly"のconfig.yamlに対して書込み系サブコマンドが指定された
+    (基本設計書21章・詳細設計書9章・計画)。main()が処理開始前に一元的に判定する。"""
+
+
+# 詳細設計書10.1章の表のとおり。share checkout・drives list等の読み取り系は対象外。
+_WRITE_SUBCOMMANDS = {
+    ("drives", "register"), ("drives", "rename"), ("drives", "delete"),
+    ("maintenance", "confirm-delete"), ("maintenance", "gc-thumbnails"), ("maintenance", "migrate-ids"),
+    ("index", "migrate"),
+    ("config", "relocate-ssd"),
+    ("share", "publish"),
+}
+
+
+def _is_write_command(args) -> bool:
+    if args.command == "scan":
+        return True
+    return (args.command, getattr(args, "subcommand", None)) in _WRITE_SUBCOMMANDS
+
+
 def _print(obj, fmt: str) -> None:
     if fmt == "json":
         print(json.dumps(obj, ensure_ascii=False))
@@ -98,6 +119,7 @@ def build_parser() -> argparse.ArgumentParser:
     cd.add_argument("--all-reviewed", action="store_true")
     cd.add_argument("--yes", action="store_true")
     maint.add_parser("gc-thumbnails")
+    maint.add_parser("migrate-ids")
 
     backup = sub.add_parser("backup").add_subparsers(dest="subcommand")
     br = backup.add_parser("run")
@@ -108,6 +130,12 @@ def build_parser() -> argparse.ArgumentParser:
     index.add_parser("status").add_argument("--format", choices=["table", "json"], default="table")
     im = index.add_parser("migrate")
     im.add_argument("--to", required=True, choices=["hnsw", "ivf_pq"])
+
+    share = sub.add_parser("share").add_subparsers(dest="subcommand")
+    shc = share.add_parser("checkout")
+    shc.add_argument("--dest", required=True, type=Path)
+    shp = share.add_parser("publish")
+    shp.add_argument("--dest", type=Path, default=None)
 
     sub.add_parser("status").add_argument("--format", choices=["table", "json"], default="table")
 
@@ -178,6 +206,11 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     try:
+        if cfg.sharing.mode == "readonly" and _is_write_command(args):
+            # 処理を何も開始する前に一元的に判定する(基本設計書21章・詳細設計書9章・
+            # 10.1章・計画)。個々のops/*.pyやハンドラ側では判定しないため、DB・faiss
+            # インデックス・config.yamlへの書込みは一切発生しない。
+            raise ReadOnlyModeError(t("readonly_mode_blocked"))
         return dispatch(args, cfg, config_path)
     except ConfigError as e:
         print(str(e), file=sys.stderr)
@@ -188,6 +221,9 @@ def main(argv: list[str] | None = None) -> int:
     except AlreadyRunningError as e:
         print(str(e), file=sys.stderr)
         return 6
+    except ReadOnlyModeError as e:
+        print(str(e), file=sys.stderr)
+        return 7
 
 
 def dispatch(args, cfg: AppConfig, config_path: Path) -> int:
@@ -211,6 +247,8 @@ def dispatch(args, cfg: AppConfig, config_path: Path) -> int:
         return _cmd_status(args, cfg)
     if args.command == "config" and args.subcommand == "relocate-ssd":
         return _cmd_relocate(args, cfg, config_path)
+    if args.command == "share":
+        return _cmd_share(args, cfg, config_path)
 
     print(t("usage_hint"), file=sys.stderr)
     return 1
@@ -426,6 +464,25 @@ def _cmd_export(args, cfg: AppConfig) -> int:
 def _cmd_maintenance(args, cfg: AppConfig) -> int:
     from imgdb.ops.maintenance import check_consistency, confirm_delete, gc_thumbnails, review_missing
 
+    if args.subcommand == "migrate-ids":
+        # migrate_ids()は末尾でmetadata.dbファイル自体をos.replaceで入れ替えるため、
+        # 下のwith MetadataDB(...)と同じ接続を共有させない(別の接続を開いたまま
+        # 入れ替えるとWindows上でファイル置換が失敗しうる)。thumbnails.dbも使わない。
+        from imgdb.ops.idmigrate import IdMigrationError, migrate_ids
+
+        try:
+            with acquire_exclusive_lock(cfg.ssd_root):
+                result = migrate_ids(cfg)
+        except IdMigrationError as e:
+            print(str(e), file=sys.stderr)
+            return 1
+        if result.already_migrated:
+            print(t("migrate_ids_already_done"))
+        else:
+            print(t("migrate_ids_done", drives=result.drives_migrated,
+                    files=result.files_migrated, vectors=result.vectors_migrated))
+        return 0
+
     with MetadataDB(cfg.metadata_db_path) as db, ThumbnailDB(cfg.thumbnails_db_path) as thumb_db:
         if args.subcommand == "check-consistency":
             result = check_consistency(db, thumb_db)
@@ -549,6 +606,43 @@ def _cmd_relocate(args, cfg: AppConfig, config_path: Path) -> int:
         return 3
     print(t("relocate_done", dest=args.dest))
     return 0
+
+
+def _cmd_share(args, cfg: AppConfig, config_path: Path) -> int:
+    if args.subcommand == "checkout":
+        from imgdb.ops.share import checkout_share
+
+        with acquire_exclusive_lock(cfg.ssd_root):
+            result = checkout_share(cfg, config_path, args.dest)
+        print(t("share_checkout_done", dest=result.dest, seq=result.seq))
+        return 0
+
+    if args.subcommand == "publish":
+        from imgdb.ops.share import publish_share
+
+        dest = args.dest or (Path(cfg.sharing.shared_dest) if cfg.sharing.shared_dest else None)
+        if dest is None:
+            print(t("share_publish_dest_missing"), file=sys.stderr)
+            return 2
+        try:
+            result = publish_share(cfg, dest)
+        except Exception as e:
+            print(t("share_publish_failed", error=e), file=sys.stderr)
+            return 1
+
+        if result.invalidated:
+            print(t("share_publish_invalidated"), file=sys.stderr)
+            return 1
+        conflicts = ", ".join(result.conflicting_hashes)
+        if result.nothing_published:
+            print(t("share_publish_nothing", conflicts=conflicts))
+            return 3
+        if result.conflicting_hashes:
+            print(t("share_publish_partial", conflicts=conflicts))
+            return 3
+        print(t("share_publish_done", dest=result.dest))
+        return 0
+    return 1
 
 
 if __name__ == "__main__":

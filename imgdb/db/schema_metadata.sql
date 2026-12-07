@@ -87,3 +87,32 @@ CREATE TABLE IF NOT EXISTS vector_index_state (
     index_file_path        TEXT NOT NULL,
     updated_at             TEXT NOT NULL
 );
+
+-- 基本設計書21章・詳細設計書8.1/8.2/8.7章(Phase5、マルチプロファイル共有、計画)
+CREATE TABLE IF NOT EXISTS schema_meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
+-- 1行限り(常にDELETE全行→INSERTで更新する)。collaborativeモードのチェックアウト/
+-- 公開状態(詳細設計書8.1章)。
+CREATE TABLE IF NOT EXISTS sync_state (
+    shared_dest  TEXT,
+    base_seq     INTEGER NOT NULL DEFAULT 0,
+    publisher_id TEXT
+);
+
+-- チェックアウト/公開成功時点のfiles/drivesの軽量な基準(詳細設計書8.1章・21.4章)。
+-- 1世代のみ保持(常にDELETE全行→INSERTで置き換える)。
+CREATE TABLE IF NOT EXISTS checkout_baseline_files (
+    file_id           INTEGER PRIMARY KEY,
+    content_hash      TEXT NOT NULL,
+    status            TEXT NOT NULL,
+    canonical_file_id INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS checkout_baseline_drives (
+    drive_id    INTEGER PRIMARY KEY,
+    volume_guid TEXT NOT NULL,
+    subpath     TEXT NOT NULL
+);

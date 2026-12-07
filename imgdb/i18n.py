@@ -113,6 +113,56 @@ _MESSAGES: dict[str, dict[str, str]] = {
         "en": " (estimated)",
         "ja": "(推定)",
     },
+    "readonly_mode_blocked": {
+        "en": "This profile is read-only (sharing.mode: \"readonly\"); write commands are disabled.",
+        "ja": "このプロファイルは読み取り専用です(sharing.mode: \"readonly\")。"
+              "書込み系コマンドは実行できません。",
+    },
+    "migrate_ids_already_done": {
+        "en": "Already migrated to global IDs; nothing to do.",
+        "ja": "既にグローバルIDへ移行済みです(変更はありません)。",
+    },
+    "migrate_ids_done": {
+        "en": "Migrated to global IDs: {drives} drive(s), {files} file(s), {vectors} vector(s).",
+        "ja": "グローバルIDへ移行しました: ドライブ{drives}件、ファイル{files}件、"
+              "ベクトル{vectors}件。",
+    },
+    "share_checkout_done": {
+        "en": "Checked out from {dest} (seq {seq}); this profile is now collaborative.",
+        "ja": "{dest} からチェックアウトしました(版番号{seq})。このプロファイルは"
+              "共同編集モードになりました。",
+    },
+    "share_publish_dest_missing": {
+        "en": "--dest was not given, and sharing.shared_dest is not set either",
+        "ja": "--dest が未指定で、sharing.shared_destも設定されていません",
+    },
+    "share_publish_failed": {
+        "en": "Publish failed: {error}",
+        "ja": "公開に失敗しました: {error}",
+    },
+    "share_publish_invalidated": {
+        "en": "Publish was superseded by a concurrent update at the destination (cloud-sync"
+              " divergent copy). Nothing was lost locally; run 'share publish' again.",
+        "ja": "共有先での同時更新により、この公開は無効化されました(クラウド同期の"
+              "分岐コピー)。ローカルの変更は失われていません。再度 share publish を"
+              "実行してください。",
+    },
+    "share_publish_nothing": {
+        "en": "Nothing was published: all of your changes conflicted with a newer update"
+              " ({conflicts}).",
+        "ja": "何も公開されませんでした: 変更の全てが他の人の更新と競合しました"
+              "({conflicts})。",
+    },
+    "share_publish_partial": {
+        "en": "Published, but these files conflicted with a newer update and were excluded:"
+              " {conflicts}",
+        "ja": "公開しましたが、以下のファイルは他の人の更新と競合したため除外されました:"
+              " {conflicts}",
+    },
+    "share_publish_done": {
+        "en": "Published to {dest}",
+        "ja": "{dest} へ公開しました",
+    },
 
     # --- scan/runner.py ---
     "scan_drive_not_registered": {
@@ -268,6 +318,54 @@ _MESSAGES: dict[str, dict[str, str]] = {
               " Specify a combination listed in open_clip.list_pretrained().",
         "ja": "model.clip.name/pretrained の組み合わせが無効です: {name!r}, {pretrained!r}。"
               "open_clip.list_pretrained() に含まれる組み合わせを指定してください。",
+    },
+    "config_sharing_mode_invalid": {
+        "en": "sharing.mode must be 'owner', 'readonly' or 'collaborative': {mode}",
+        "ja": "sharing.mode は 'owner'・'readonly'・'collaborative' のいずれかである"
+              "必要があります: {mode}",
+    },
+    "config_sharing_recheck_delay_invalid": {
+        "en": "sharing.publish_recheck_delay_seconds must be greater than 0",
+        "ja": "sharing.publish_recheck_delay_seconds は0より大きい必要があります",
+    },
+    "config_sharing_collaborative_missing_dest": {
+        "en": "sharing.mode is 'collaborative', but sharing.shared_dest is not set",
+        "ja": "sharing.mode が 'collaborative' ですが、sharing.shared_dest が"
+              "設定されていません",
+    },
+    "config_sharing_collaborative_not_migrated": {
+        "en": "sharing.mode is 'collaborative', but this DB has not been migrated to global"
+              " IDs yet. Run 'imgdb maintenance migrate-ids' first.",
+        "ja": "sharing.mode が 'collaborative' ですが、このDBはまだグローバルIDへ"
+              "移行されていません。先に 'imgdb maintenance migrate-ids' を実行してください。",
+    },
+
+    # --- ops/share.py ---
+    "share_not_checked_out": {
+        "en": "This profile has not been checked out for sharing yet (run 'imgdb share"
+              " checkout' first).",
+        "ja": "このプロファイルはまだ共有のためのチェックアウトを行っていません"
+              "(先に 'imgdb share checkout' を実行してください)。",
+    },
+    "share_checkout_requires_migration": {
+        "en": "This DB has not been migrated to global IDs yet. Run"
+              " 'imgdb maintenance migrate-ids' first.",
+        "ja": "このDBはまだグローバルIDへ移行されていません。"
+              "先に 'imgdb maintenance migrate-ids' を実行してください。",
+    },
+
+    # --- ops/idmigrate.py ---
+    "migrate_ids_row_count_mismatch": {
+        "en": "Row count mismatch after migration (drives: {old_drives}->{new_drives},"
+              " files: {old_files}->{new_files}). The original DB was not modified.",
+        "ja": "移行後の件数が一致しません(ドライブ: {old_drives}->{new_drives}、"
+              "ファイル: {old_files}->{new_files})。元のDBは変更していません。",
+    },
+    "migrate_ids_vector_count_mismatch": {
+        "en": "Vector count mismatch after id remap (before: {old}, after: {new})."
+              " The original index was not modified.",
+        "ja": "ID付け替え後のベクトル件数が一致しません(移行前: {old}, 移行後: {new})。"
+              "元のインデックスは変更していません。",
     },
 
     # --- ui/html_export.py ---

@@ -7,11 +7,35 @@ from dataclasses import dataclass
 from importlib import resources
 from pathlib import Path
 
+import blake3
+
 from imgdb.i18n import t
 
 
 def _now() -> str:
     return dt.datetime.now(dt.timezone.utc).isoformat()
+
+
+# 基本設計書21.3章・詳細設計書8.2章(Phase5、グローバルID化、計画)。
+# 非負のint64に収める(faissのsearch「該当なし」センチネル-1と衝突させない)。
+_INT64_MASK = 0x7FFF_FFFF_FFFF_FFFF
+
+
+def compute_drive_id(volume_guid: str, subpath: str, salt: int = 0) -> int:
+    """(volume_guid, subpath, salt)から決定的なハッシュ値を計算し、faissが要求する
+    int64の範囲(非負)に収める。salt=0が既定、衝突時のみ呼び出し側がsaltを変えて
+    再計算する(無衝突時は常にsalt=0の結果を使うため、同じ入力からは常に同じIDが
+    決定的に得られる)。"""
+    digest = blake3.blake3(f"drive\0{volume_guid}\0{subpath}\0{salt}".encode("utf-8")).digest()
+    return int.from_bytes(digest[:8], "big") & _INT64_MASK
+
+
+def compute_file_id(volume_guid: str, subpath: str, rel_path: str, salt: int = 0) -> int:
+    """(volume_guid, subpath, rel_path, salt)から決定的なハッシュ値を計算する。
+    ファイルの「置かれている場所」の識別子(同一content_hashの重複ファイルは別々の
+    場所にあるため同一視してはいけない)。"""
+    digest = blake3.blake3(f"file\0{volume_guid}\0{subpath}\0{rel_path}\0{salt}".encode("utf-8")).digest()
+    return int.from_bytes(digest[:8], "big") & _INT64_MASK
 
 
 @dataclass
@@ -53,6 +77,14 @@ class DriveRecord:
     first_seen_at: str
     last_seen_at: str | None
     notes: str | None
+
+
+@dataclass
+class SyncState:
+    """基本設計書21.4章・詳細設計書8.1章(Phase5、計画)。1行限りで保持する。"""
+    shared_dest: str | None
+    base_seq: int
+    publisher_id: str | None
 
 
 class MetadataDB:
@@ -125,19 +157,81 @@ class MetadataDB:
     def __exit__(self, *exc) -> None:
         self.close()
 
+    # --- global ID(基本設計書21.3章・計画) ---
+    def is_global_id_migrated(self) -> bool:
+        row = self.conn.execute(
+            "SELECT value FROM schema_meta WHERE key = 'global_id_migrated'"
+        ).fetchone()
+        return row is not None and row["value"] == "1"
+
+    def mark_global_id_migrated(self) -> None:
+        self.conn.execute(
+            "INSERT INTO schema_meta(key, value) VALUES ('global_id_migrated', '1') "
+            "ON CONFLICT(key) DO UPDATE SET value = '1'"
+        )
+
+    def _assign_drive_id(self, volume_guid: str, subpath: str) -> int:
+        """compute_drive_id(salt=0)を試し、既存の別の(volume_guid, subpath)の行と
+        衝突する場合のみsaltを変えて再計算する(基本設計書21.3章・21.5章)。"""
+        salt = 0
+        while True:
+            candidate = compute_drive_id(volume_guid, subpath, salt)
+            existing = self.conn.execute(
+                "SELECT volume_guid, subpath FROM drives WHERE drive_id = ?", (candidate,)
+            ).fetchone()
+            if existing is None or (existing["volume_guid"] == volume_guid and existing["subpath"] == subpath):
+                return candidate
+            salt += 1
+            if salt > 1000:
+                raise RuntimeError(f"compute_drive_id collision could not be resolved: {volume_guid}/{subpath}")
+
+    def _assign_file_id(self, volume_guid: str, subpath: str, rel_path: str) -> int:
+        salt = 0
+        while True:
+            candidate = compute_file_id(volume_guid, subpath, rel_path, salt)
+            existing = self.conn.execute("SELECT 1 FROM files WHERE file_id = ?", (candidate,)).fetchone()
+            if existing is None:
+                return candidate
+            salt += 1
+            if salt > 1000:
+                raise RuntimeError(
+                    f"compute_file_id collision could not be resolved: {volume_guid}/{subpath}/{rel_path}"
+                )
+
+    def _get_drive_natural_key(self, drive_id: int) -> tuple[str, str]:
+        row = self.conn.execute(
+            "SELECT volume_guid, subpath FROM drives WHERE drive_id = ?", (drive_id,)
+        ).fetchone()
+        return row["volume_guid"], row["subpath"]
+
     # --- drives ---
     def register_drive(self, volume_guid: str, label: str, capacity_bytes: int, subpath: str = "") -> int:
         """subpath=''はドライブ全体、それ以外はボリュームルートからの相対パス
         (rel_pathと同じ'/'正規化)。同じ(volume_guid, subpath)の組で再登録した場合は
-        既存行をupdateする(フォルダ対応前からの既存の挙動をそのまま拡張)。"""
+        既存行をupdateする(フォルダ対応前からの既存の挙動をそのまま拡張)。
+
+        グローバルID移行済みのDB(基本設計書21.3章・計画)ではdrive_idをAUTOINCREMENTに
+        任せず、compute_drive_idで計算してから挿入する。既存のON CONFLICT(volume_guid,
+        subpath)のUPSERTは、挿入時に指定したdrive_idの値に関わらずそのUNIQUE制約で
+        正しく機能する(再登録時に別のsaltで計算し直した場合でも既存行のPKは変わらない)。"""
         now = _now()
-        self.conn.execute(
-            "INSERT INTO drives(volume_guid, subpath, label, capacity_bytes, first_seen_at, last_seen_at) "
-            "VALUES (?, ?, ?, ?, ?, ?) "
-            "ON CONFLICT(volume_guid, subpath) DO UPDATE SET label=excluded.label, "
-            "capacity_bytes=excluded.capacity_bytes, last_seen_at=excluded.last_seen_at",
-            (volume_guid, subpath, label, capacity_bytes, now, now),
-        )
+        if self.is_global_id_migrated():
+            drive_id = self._assign_drive_id(volume_guid, subpath)
+            self.conn.execute(
+                "INSERT INTO drives(drive_id, volume_guid, subpath, label, capacity_bytes, "
+                "first_seen_at, last_seen_at) VALUES (?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(volume_guid, subpath) DO UPDATE SET label=excluded.label, "
+                "capacity_bytes=excluded.capacity_bytes, last_seen_at=excluded.last_seen_at",
+                (drive_id, volume_guid, subpath, label, capacity_bytes, now, now),
+            )
+        else:
+            self.conn.execute(
+                "INSERT INTO drives(volume_guid, subpath, label, capacity_bytes, first_seen_at, last_seen_at) "
+                "VALUES (?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(volume_guid, subpath) DO UPDATE SET label=excluded.label, "
+                "capacity_bytes=excluded.capacity_bytes, last_seen_at=excluded.last_seen_at",
+                (volume_guid, subpath, label, capacity_bytes, now, now),
+            )
         row = self.conn.execute(
             "SELECT drive_id FROM drives WHERE volume_guid = ? AND subpath = ?", (volume_guid, subpath)
         ).fetchone()
@@ -241,15 +335,29 @@ class MetadataDB:
 
     def insert_file(self, drive_id: int, rel_path: str, stat, content_hash: str,
                      canonical_file_id: int | None) -> int:
+        """グローバルID移行済みのDB(基本設計書21.3章・計画)ではfile_idをAUTOINCREMENTに
+        任せず、compute_file_idで計算してから明示的に挿入する。未移行のDBでは従来どおり
+        AUTOINCREMENTに任せる。"""
         now = _now()
         path = Path(rel_path)
+        mtime_iso = dt.datetime.fromtimestamp(stat.st_mtime, dt.timezone.utc).isoformat()
+        if self.is_global_id_migrated():
+            volume_guid, subpath = self._get_drive_natural_key(drive_id)
+            file_id = self._assign_file_id(volume_guid, subpath, rel_path)
+            self.conn.execute(
+                "INSERT INTO files(file_id, drive_id, rel_path, file_name, ext, size_bytes, mtime_utc, "
+                "content_hash, canonical_file_id, status, vector_synced, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', 0, ?, ?)",
+                (file_id, drive_id, rel_path, path.name, path.suffix.lstrip("."), stat.st_size,
+                 mtime_iso, content_hash, canonical_file_id, now, now),
+            )
+            return file_id
         cur = self.conn.execute(
             "INSERT INTO files(drive_id, rel_path, file_name, ext, size_bytes, mtime_utc, "
             "content_hash, canonical_file_id, status, vector_synced, created_at, updated_at) "
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', 0, ?, ?)",
             (drive_id, rel_path, path.name, path.suffix.lstrip("."), stat.st_size,
-             dt.datetime.fromtimestamp(stat.st_mtime, dt.timezone.utc).isoformat(),
-             content_hash, canonical_file_id, now, now),
+             mtime_iso, content_hash, canonical_file_id, now, now),
         )
         return cur.lastrowid
 
@@ -407,3 +515,56 @@ class MetadataDB:
     # --- counts ---
     def count_files(self) -> int:
         return self.conn.execute("SELECT COUNT(*) AS c FROM files WHERE status != 'deleted'").fetchone()["c"]
+
+    # --- sharing(基本設計書21.4章・詳細設計書8.1章・8.7章、計画) ---
+    def get_sync_state(self) -> SyncState | None:
+        row = self.conn.execute(
+            "SELECT shared_dest, base_seq, publisher_id FROM sync_state LIMIT 1"
+        ).fetchone()
+        return SyncState(row["shared_dest"], row["base_seq"], row["publisher_id"]) if row else None
+
+    def set_sync_state(self, shared_dest: str, base_seq: int, publisher_id: str) -> None:
+        """1行限り(常に全行削除→挿入で置き換える)。"""
+        self.conn.execute("DELETE FROM sync_state")
+        self.conn.execute(
+            "INSERT INTO sync_state(shared_dest, base_seq, publisher_id) VALUES (?, ?, ?)",
+            (shared_dest, base_seq, publisher_id),
+        )
+
+    def snapshot_checkout_baseline(self) -> None:
+        """現在のfiles/drivesの軽量な内容(diff_against_baselineが使う列のみ)を
+        checkout_baseline_*へ丸ごと置き換える。チェックアウト/公開成功のたびに
+        呼ぶ(1世代のみ保持、履歴として積み上げない)。"""
+        self.conn.execute("DELETE FROM checkout_baseline_files")
+        self.conn.execute(
+            "INSERT INTO checkout_baseline_files(file_id, content_hash, status, canonical_file_id) "
+            "SELECT file_id, content_hash, status, canonical_file_id FROM files"
+        )
+        self.conn.execute("DELETE FROM checkout_baseline_drives")
+        self.conn.execute(
+            "INSERT INTO checkout_baseline_drives(drive_id, volume_guid, subpath) "
+            "SELECT drive_id, volume_guid, subpath FROM drives"
+        )
+
+    def diff_against_baseline(self) -> tuple[list[FileRecord], list[FileRecord], list[DriveRecord]]:
+        """チェックアウト/前回公開成功時点の基準(checkout_baseline_*)と現在のfiles/
+        drivesを比較する(基本設計書21.4章)。戻り値は(追加されたfile行, status/
+        canonical_file_idが変化したfile行, 追加されたdrive行)。"""
+        added_rows = self.conn.execute(
+            "SELECT f.* FROM files f LEFT JOIN checkout_baseline_files b ON f.file_id = b.file_id "
+            "WHERE b.file_id IS NULL"
+        ).fetchall()
+        changed_rows = self.conn.execute(
+            "SELECT f.* FROM files f JOIN checkout_baseline_files b ON f.file_id = b.file_id "
+            "WHERE f.status != b.status OR "
+            "COALESCE(f.canonical_file_id, -1) != COALESCE(b.canonical_file_id, -1)"
+        ).fetchall()
+        added_drive_rows = self.conn.execute(
+            "SELECT d.* FROM drives d LEFT JOIN checkout_baseline_drives b ON d.drive_id = b.drive_id "
+            "WHERE b.drive_id IS NULL"
+        ).fetchall()
+        return (
+            [FileRecord.from_row(r) for r in added_rows],
+            [FileRecord.from_row(r) for r in changed_rows],
+            [DriveRecord(**{k: r[k] for k in r.keys()}) for r in added_drive_rows],
+        )
