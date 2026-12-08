@@ -144,6 +144,14 @@ def _main() -> None:
             )
             return result[0] if result else None
 
+        def pick_config_file(self) -> str | None:
+            """プロファイル追加ウィザードの「既存のconfig.yamlを登録」タブ用。"""
+            result = webview.windows[0].create_file_dialog(
+                webview.OPEN_DIALOG,
+                file_types=("YAML files (*.yaml;*.yml)", "All files (*.*)"),
+            )
+            return result[0] if result else None
+
         def confirm_and_exit(self) -> None:
             """サイドバーの「終了」ボタン、またはX([中断して終了]確認後)から呼ばれる。
             jobが実行中かどうかの確認はJS側で既に済んでいる前提で、ここでは

@@ -95,6 +95,16 @@ function showModal(message, { confirmLabel = "OK", cancelLabel = t("common.cance
   if (cancelBtn) cancelBtn.onclick = close;
 }
 
+async function pickConfigFile(inputEl) {
+  if (window.pywebview && window.pywebview.api) {
+    const path = await window.pywebview.api.pick_config_file();
+    if (path) inputEl.value = path;
+  } else {
+    const path = prompt(t("common.folder_prompt"));
+    if (path) inputEl.value = path;
+  }
+}
+
 async function pickFolder(inputEl) {
   if (window.pywebview && window.pywebview.api) {
     const path = await window.pywebview.api.pick_folder();
@@ -346,7 +356,11 @@ function openAddProfileWizard() {
         <label>${t("profiles.name_label")}</label>
         <input id="wizard-name" style="width:100%">
         <label>${t("profiles.config_path_label")}</label>
-        <input id="wizard-config-path" style="width:100%">`;
+        <div style="display:flex; gap:8px;">
+          <input id="wizard-config-path" style="flex:1">
+          <button class="btn secondary" id="wizard-pick-config-path">${t("drives.pick_btn")}</button>
+        </div>`;
+      document.getElementById("wizard-pick-config-path").onclick = () => pickConfigFile(document.getElementById("wizard-config-path"));
     }
   }
   renderBody();
@@ -1228,8 +1242,13 @@ views.settings = async (el) => {
         <button class="btn secondary" id="pick-ssd-root">${t("drives.pick_btn")}</button>
         ${mode === "readonly" ? "" : `<button class="btn secondary" id="open-relocate">${t("settings.relocate_btn")}</button>`}
       </div>
-      <div style="margin-top:16px"><button class="btn" id="cfg-save">${t("settings.save_btn")}</button></div>
+      <p class="muted">${t("settings.ssd_root_overwrite_note")}</p>
+      <div style="margin-top:16px; display:flex; gap:8px;">
+        <button class="btn" id="cfg-save">${t("settings.save_btn")}</button>
+        <button class="btn secondary" id="save-as-profile">${t("settings.save_as_profile_btn")}</button>
+      </div>
       <div id="cfg-result" class="muted"></div>
+      <p class="muted">${t("settings.save_as_profile_note")}</p>
     </div>
     <div class="card" id="relocate-wizard" style="display:none"></div>
     ${mode === "collaborative" ? `
@@ -1251,6 +1270,20 @@ views.settings = async (el) => {
     </div>` : ""}`;
 
   document.getElementById("pick-ssd-root").onclick = () => pickFolder(document.getElementById("cfg-ssd-root"));
+
+  document.getElementById("save-as-profile").onclick = async () => {
+    const folder = document.getElementById("cfg-ssd-root").value.trim();
+    if (!folder) { toast(t("profiles.need_folder_warn"), "warn"); return; }
+    const name = prompt(t("profiles.save_as_profile_name_prompt"));
+    if (!name) return;
+    try {
+      await api.post("/api/profiles/new", { name, folder, mode: "owner" });
+      toast(t("profiles.added"));
+      await loadProfileBar();
+    } catch (e) {
+      toast(t("profiles.add_failed", { error: e.detail || e }), "error");
+    }
+  };
 
   if (mode === "owner") {
     document.getElementById("pick-checkout-dest").onclick = () => pickFolder(document.getElementById("checkout-dest"));

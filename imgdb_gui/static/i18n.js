@@ -57,6 +57,7 @@ const STRINGS = {
     "profiles.need_folder_warn": "Select a folder",
     "profiles.need_config_path_warn": "Enter a config.yaml path",
     "profiles.need_shared_dest_warn": "Select a shared destination folder",
+    "profiles.save_as_profile_name_prompt": "Name for the new profile",
     "profiles.added": "Profile added",
     "profiles.add_failed": "Failed to add profile: {error}",
     "profiles.checkout_running": "Joining the shared destination (this can take a while for a large share)...",
@@ -251,7 +252,12 @@ const STRINGS = {
     "settings.ssd_root_label": "DB storage folder (an external SSD is recommended for production use;"
       + " a folder on an internal HDD is fine for a trial run)",
     "settings.relocate_btn": "Migrate storage location",
+    "settings.ssd_root_overwrite_note": "Saving here rewrites the currently active profile's own config.yaml in place."
+      + " To try a different folder without losing track of this one, use \"Save as a new profile\" below instead.",
     "settings.save_btn": "Save and validate",
+    "settings.save_as_profile_btn": "Save as a new profile",
+    "settings.save_as_profile_note": "Registers the folder above as a new, separate profile (normal read/write) without changing the current profile."
+      + " For a shared (read-only) or collaborative profile, use \"Add profile\" in the profile bar instead.",
     "settings.valid_msg": "The configuration is valid",
     "settings.saved_toast": "Settings saved",
     "settings.invalid_fallback": "The configuration is invalid",
@@ -342,6 +348,7 @@ const STRINGS = {
     "profiles.need_folder_warn": "フォルダを選択してください",
     "profiles.need_config_path_warn": "config.yamlのパスを入力してください",
     "profiles.need_shared_dest_warn": "共有先フォルダを選択してください",
+    "profiles.save_as_profile_name_prompt": "新しいプロファイルの名前",
     "profiles.added": "プロファイルを追加しました",
     "profiles.add_failed": "プロファイルの追加に失敗しました: {error}",
     "profiles.checkout_running": "共有先に参加しています(共有先の規模次第で時間がかかります)...",
@@ -532,7 +539,12 @@ const STRINGS = {
     "settings.setup_incomplete_fallback": "設定が未完了です",
     "settings.ssd_root_label": "DBの保存先フォルダ(本格運用では外付けSSDを推奨。試運転中はHDD内のフォルダ等でも構いません)",
     "settings.relocate_btn": "保存先を移行",
+    "settings.ssd_root_overwrite_note": "ここで保存すると、現在アクティブなプロファイル自身のconfig.yamlがその場で書き換わります。"
+      + "元のパスを残したまま別のフォルダを試したい場合は、下の「新しいプロファイルとして保存」を使ってください。",
     "settings.save_btn": "保存して検証",
+    "settings.save_as_profile_btn": "新しいプロファイルとして保存",
+    "settings.save_as_profile_note": "上のフォルダを、現在のプロファイルとは別の新しいプロファイル(通常/読み書き可)として登録します。"
+      + "共有(読み取り専用)・共同編集にしたい場合は、プロファイルバーの「プロファイルを追加」を使ってください。",
     "settings.valid_msg": "設定は有効です",
     "settings.saved_toast": "設定を保存しました",
     "settings.invalid_fallback": "設定が無効です",
