@@ -1,4 +1,4 @@
-# imgdb CLI 取扱説明書(Rev.16)
+# imgdb CLI 取扱説明書(Rev.18)
 
 [English version](./ImageDB_CLI_Manual_EN.md)
 
@@ -336,6 +336,39 @@ imgdb search meta --width "<=100 or >=4000"
 
 いずれも`--format json`を付けると、画面表示用の表の代わりに構造化されたJSONを出力する(詳細設計書10.3章)。人が読む場合は不要だが、GUIラッパー等の別プログラムから結果を取り込む場合に使う。
 
+### 5.3.1 画像の説明文を日本語で生成する(describe)
+
+Vision-Language Model(VLM、既定`Qwen/Qwen3-VL-8B-Instruct`)を使い、選んだ1枚の画像について日本語の説明文を生成する(基本設計書22章・Phase6)。CLIP検索とは別のモデルを都度ロードするため、初回実行はモデルのダウンロードを含めて数分かかることがある。
+
+```powershell
+# file_idを指定して説明文を生成する(表示のみ、DBには保存しない)
+imgdb describe --file-id 12345
+
+# --write-dbを付けると、生成した説明文をfiles.caption_jaへ保存する
+imgdb describe --file-id 12345 --write-db
+
+# 保存した説明文は search meta --caption で全文検索できる(3文字以上ならFTS、
+# 1〜2文字ならLIKEへ自動的にフォールバックする)
+imgdb search meta --caption "海辺"
+```
+
+元ファイルの実体が置かれているドライブ/フォルダが接続されていない場合はエラーになる(サムネイルへの代替は行わない)。GPUが使えない状態で`model.vlm.device: cuda`のままだと、CLIP検索と同様にエラーで終了する(終了コード5)。
+
+### 5.3.2 説明文生成モデルのダウンロード・削除(model)
+
+VLMモデルの重みファイルは数GB〜十数GBと大きく、説明文生成機能を使わない間はディスクを占有するだけになる。`describe`実行時の自動ダウンロードとは別に、使う時だけ明示的にダウンロードし、不要になったら削除できる(基本設計書22.7章・Phase6)。モデルをロードしない軽い処理のため、GPUが無い環境でも実行できる。
+
+```powershell
+# ダウンロード済みかどうか・使用容量を確認する
+imgdb model status
+
+# まだダウンロードしていなければ取得する(describeの初回自動ダウンロードと同じ保存先を使う)
+imgdb model download
+
+# 不要になったら削除する(disk使用量を解放する。describeを次に実行すると再ダウンロードされる)
+imgdb model remove
+```
+
 ### 5.4 検索結果の閲覧(HTML出力)
 
 ```powershell
@@ -534,6 +567,10 @@ sharing:
 | `share checkout`で指定した共有先がグローバルID未移行、または`--dest`を指定しなかった | 終了コード2 | `--dest`を指定する、または事前に`migrate-ids`を実行する |
 | `share publish`で`--dest`を省略し、config.yamlの`sharing.shared_dest`も設定されていない(`share checkout`未実行) | 終了コード2 | 先に`share checkout --dest <共有先>`を実行する |
 | `share publish`で、自分の更新の一部または全部が他の人の更新と競合した | 終了コード3(5.11章・基本設計書21.4章) | エラーではなく正常な結果。表示された「競合により除外されたファイル」を確認し、必要なら再度更新してから再実行する。競合しなかった分は既に公開済み |
+| `describe`で指定した`--file-id`が登録されていない | 終了コード1(5.3.1章・基本設計書22章) | `search meta`等で正しいfile_idを確認する |
+| `describe`の対象ファイルが置かれているドライブ/フォルダが接続されていない、またはファイル自体が見つからない | 終了コード4(5.3.1章) | 対象の外付けHDDを接続してから再実行する |
+| GPUが認識されない/CUDAが使えない状態で`describe`を実行した | `GpuNotAvailableError` / 終了コード5(5.3.1章) | `search text`等と同様。config.yamlの`model.vlm.device`を`"cpu"`に変更すれば(低速ながら)動かせる |
+| `sharing.mode: "readonly"`のconfig.yamlで`describe --write-db`を実行した | `ReadOnlyModeError` / 終了コード7(5.3.1章・基本設計書22章) | `--write-db`を付けない場合(表示のみ)は拒否されない。保存が必要な場合は別の(readonlyでない)プロファイルから行う |
 
 ---
 
@@ -593,3 +630,5 @@ sharing:
 - **Rev.14**: 「英語版Windows環境でもそのまま使えるようにしてほしい」という要望を受け、CLI・GUI共通の表示言語切り替え機構(`imgdb/i18n.py`)を追加し、`--lang {en,ja}`(既定`en`)をグローバルオプション(4.1章)に追加した。既定を英語に変更したことに伴い、これまで固定で日本語だった進捗表示・エラーメッセージは`--lang ja`を明示した場合のみ本書に記載の日本語文言になる(`--lang`省略時・`--lang en`明示時は英語になる)。GUIラッパーから起動されるCLIサブプロセスにもGUI側の`--lang`がそのまま引き継がれる(GUIラッパー設計書Rev.17)。
 - **Rev.15**: Phase5(マルチプロファイル管理・複数人での共有)のCLI本体(imgdbパッケージ)実装が完了したことを受け、5.11章を新設した: `sharing`節(config.yaml)・`imgdb maintenance migrate-ids`(グローバルID移行)・`imgdb share checkout`/`imgdb share publish`・`"readonly"`プロファイルの用意方法を記載した。7章に終了コード7(`ReadOnlyModeError`)および`migrate-ids`/`share checkout`/`share publish`関連のエラー・正常終了(終了コード3)の行を追加した。GUIラッパー側のプロファイル管理・共有UI(GUIラッパー設計書12章)は未実装のため対象外(冒頭の注記)。詳細設計書Rev.25・基本設計書Rev.9を反映。
 - **Rev.16**: 「検索結果にファイルのフルパスも表示してほしい」「メタデータ検索で画像の縦横のドット数・ファイルサイズを絞り込みたい」という要望(詳細設計書Rev.26)を受け、5.3章に`search meta`の`--width`/`--height`/`--size`(`--size`のみバイト単位)の使用例を追加した。値は`">=72"`のような範囲式で、`"and"`で範囲の内側(両条件を満たす)、`"or"`で範囲の外側(いずれかを満たす)を指定できる(不正な式は終了コード2)。`--format json`の`SearchResult`に`size_bytes`・`full_path`(該当ドライブ/フォルダ未接続時はnull)が追加され、`--format table`の各行にもフルパス列が追加されたが、7章の終了コード・大枠の挙動には変更が無い。詳細設計書Rev.26を反映。
+- **Rev.17**: 「構築した画像特徴量のDBを利用して、選んだ画像の説明文を日本語で生成したい」という要望(基本設計書22章・Phase6、詳細設計書Rev.27)を受け、新設の5.3.1章にVLM(既定`Qwen/Qwen3-VL-8B-Instruct`)による`imgdb describe --file-id <id> [--write-db]`の使用例、`search meta --caption`での全文検索の例を追加した。7章に`describe`関連のエラー(ファイル未登録・ドライブ未接続・GPU利用不可・readonlyモードでの`--write-db`拒否)を追加した。
+- **Rev.18**: 「VLMモデルファイルは常用しないこともあるので、必要な時にダウンロード・削除できるようにしたい」という要望(基本設計書22.7章、詳細設計書Rev.29)を受け、新設の5.3.2章に`imgdb model status/download/remove`の使用例を追加した。

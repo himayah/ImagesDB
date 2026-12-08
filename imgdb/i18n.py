@@ -77,6 +77,42 @@ _MESSAGES: dict[str, dict[str, str]] = {
         "en": "Unknown search subcommand",
         "ja": "不明なsearchサブコマンド",
     },
+    "describe_drive_not_connected": {
+        "en": 'Please connect "{label}"',
+        "ja": "「{label}」を接続してください",
+    },
+    "describe_file_missing": {
+        "en": "File not found: {path}",
+        "ja": "ファイルが見つかりません: {path}",
+    },
+    "describe_done": {
+        "en": "Generated a caption for file_id={file_id}",
+        "ja": "file_id={file_id} の説明文を生成しました",
+    },
+    "model_downloaded": {
+        "en": "downloaded",
+        "ja": "ダウンロード済み",
+    },
+    "model_not_downloaded": {
+        "en": "not downloaded",
+        "ja": "未ダウンロード",
+    },
+    "model_downloading": {
+        "en": "Downloading {name}...",
+        "ja": "{name} をダウンロードしています...",
+    },
+    "model_download_done": {
+        "en": "Downloaded {name}",
+        "ja": "{name} のダウンロードが完了しました",
+    },
+    "model_remove_not_downloaded": {
+        "en": "{name} is not downloaded; nothing to remove",
+        "ja": "{name} はダウンロードされていないため、削除は不要です",
+    },
+    "model_remove_done": {
+        "en": "Removed {name} ({size_mb:.0f} MB freed)",
+        "ja": "{name} を削除しました({size_mb:.0f}MB解放)",
+    },
     "export_done": {
         "en": "Exported {count} item(s) to {out}",
         "ja": "{count}件を{out}へ出力しました",
@@ -277,6 +313,15 @@ _MESSAGES: dict[str, dict[str, str]] = {
     "config_clip_device_invalid": {
         "en": "model.clip.device must be 'cuda' or 'cpu': {device}",
         "ja": "model.clip.device は 'cuda' か 'cpu' である必要があります: {device}",
+    },
+    "config_vlm_device_invalid": {
+        "en": "model.vlm.device must be 'cuda' or 'cpu': {device}",
+        "ja": "model.vlm.device は 'cuda' か 'cpu' である必要があります: {device}",
+    },
+    "config_vlm_quantization_invalid": {
+        "en": "model.vlm.quantization must be 'none', 'int8' or 'int4': {quantization}",
+        "ja": "model.vlm.quantization は 'none'・'int8'・'int4' のいずれかである"
+              "必要があります: {quantization}",
     },
     "config_thumbnail_format_invalid": {
         "en": "thumbnail.format currently only supports 'jpeg': {format}",

@@ -37,6 +37,20 @@ class ClipConfig:
 
 
 @dataclass
+class VlmConfig:
+    """VLMによる画像の日本語説明文生成(Phase6)。ClipConfigと対のパターン。
+    nameはHugging Face repo id。sbintuitions/sarashina2-vision-8b等、日本語ネイティブの
+    VLMへこの値だけ変えて切り替えられるようにしてある(describe.py側はQwen系を前提に
+    せず、transformersのAutoProcessor/AutoModelForImageTextToText相当のAPIで動かす)。"""
+    name: str = "Qwen/Qwen3-VL-8B-Instruct"
+    device: Literal["cuda", "cpu"] = "cuda"
+    dtype: str = "bfloat16"
+    quantization: Literal["none", "int8", "int4"] = "int8"
+    max_new_tokens: int = 200
+    prompt: str = "この画像の内容を日本語で詳しく、自然な文章で説明してください。"
+
+
+@dataclass
 class ThumbnailConfig:
     long_edge: int = 256
     format: str = "jpeg"
@@ -107,6 +121,7 @@ class SharingConfig:
 class AppConfig:
     ssd_root: Path
     clip: ClipConfig = field(default_factory=ClipConfig)
+    vlm: VlmConfig = field(default_factory=VlmConfig)
     thumbnail: ThumbnailConfig = field(default_factory=ThumbnailConfig)
     vector_index: VectorIndexConfig = field(default_factory=VectorIndexConfig)
     hashing: HashingConfig = field(default_factory=HashingConfig)
@@ -186,6 +201,13 @@ def load_config(path: Path) -> AppConfig:
     if clip.device not in ("cuda", "cpu"):
         raise ConfigError(t("config_clip_device_invalid", device=clip.device))
 
+    vlm_raw = raw.get("model", {}).get("vlm", {})
+    vlm = VlmConfig(**{**VlmConfig().__dict__, **vlm_raw})
+    if vlm.device not in ("cuda", "cpu"):
+        raise ConfigError(t("config_vlm_device_invalid", device=vlm.device))
+    if vlm.quantization not in ("none", "int8", "int4"):
+        raise ConfigError(t("config_vlm_quantization_invalid", quantization=vlm.quantization))
+
     thumb_raw = raw.get("thumbnail", {})
     thumbnail = ThumbnailConfig(**{**ThumbnailConfig().__dict__, **thumb_raw})
     if thumbnail.format.lower() != "jpeg":
@@ -245,7 +267,7 @@ def load_config(path: Path) -> AppConfig:
                 raise ConfigError(t("config_sharing_collaborative_not_migrated"))
 
     cfg = AppConfig(
-        ssd_root=ssd_root, clip=clip, thumbnail=thumbnail, vector_index=vector_index,
+        ssd_root=ssd_root, clip=clip, vlm=vlm, thumbnail=thumbnail, vector_index=vector_index,
         hashing=hashing, lifecycle=lifecycle, backup=backup, pipeline=pipeline, sharing=sharing,
     )
 
@@ -272,7 +294,7 @@ def load_config(path: Path) -> AppConfig:
 def _config_to_raw(cfg: AppConfig) -> dict:
     return {
         "paths": {"ssd_root": str(cfg.ssd_root)},
-        "model": {"clip": dict(cfg.clip.__dict__)},
+        "model": {"clip": dict(cfg.clip.__dict__), "vlm": dict(cfg.vlm.__dict__)},
         "thumbnail": dict(cfg.thumbnail.__dict__),
         "hashing": dict(cfg.hashing.__dict__),
         "vector_index": {
@@ -336,3 +358,81 @@ def load_clip_model(cfg: ClipConfig):
     model = model.to(cfg.device)
     model.eval()
     return model, preprocess, tokenizer
+
+
+def load_vlm_model(cfg: VlmConfig):
+    """[Phase6] VLM(説明文生成)モデルをロードする直前に呼ぶ共通ヘルパー。
+    load_clip_model()と同じ方針: cfg.device=='cuda'かつCUDA利用不可ならモデルロードを
+    試みずGpuNotAvailableErrorを発生させる。quantizationが'int8'/'int4'の場合はbitsandbytes
+    経由で量子化ロードする(VRAMが少ないGPUでも8B級モデルを載せられるようにするため)。
+    戻り値は(model, processor)。"""
+    import torch  # 遅延import(HF_HOME/TORCH_HOMEは呼び出し前に設定済みである前提)
+    from transformers import AutoModelForImageTextToText, AutoProcessor
+
+    if cfg.device == "cuda" and not torch.cuda.is_available():
+        raise GpuNotAvailableError(t("gpu_not_available"))
+    if cfg.device == "cpu":
+        import logging
+        logging.getLogger("imgdb.config").warning(t("cpu_device_warning"))
+
+    quantization_config = None
+    if cfg.quantization in ("int8", "int4"):
+        from transformers import BitsAndBytesConfig
+
+        quantization_config = BitsAndBytesConfig(
+            load_in_8bit=cfg.quantization == "int8",
+            load_in_4bit=cfg.quantization == "int4",
+        )
+
+    model = AutoModelForImageTextToText.from_pretrained(
+        cfg.name,
+        dtype=getattr(torch, cfg.dtype),
+        quantization_config=quantization_config,
+        device_map=cfg.device if quantization_config is None else "auto",
+    )
+    if quantization_config is None:
+        model = model.to(cfg.device)
+    model.eval()
+    processor = AutoProcessor.from_pretrained(cfg.name)
+    return model, processor
+
+
+def vlm_cache_info(cfg: VlmConfig) -> dict:
+    """[CLI `model status`・GUI設定画面用] VLMモデルの重みファイルがローカルの
+    HF_HOMEキャッシュ(load_config()が設定済み)にダウンロード済みかどうかと、
+    そのディスク使用量を返す。モデル自体はロードしない(GPU/VRAMを使わず、
+    huggingface_hubのキャッシュ走査APIのみで判定する軽い処理)。"""
+    from huggingface_hub import scan_cache_dir
+
+    cache_info = scan_cache_dir()
+    for repo in cache_info.repos:
+        if repo.repo_type == "model" and repo.repo_id == cfg.name:
+            return {"downloaded": True, "size_bytes": repo.size_on_disk}
+    return {"downloaded": False, "size_bytes": 0}
+
+
+def download_vlm_model(cfg: VlmConfig) -> None:
+    """[CLI `model download`・GUI設定画面用] VLMモデルの重みファイルのみを
+    ダウンロードする(GPUへロードしない。describe実行時の初回ダウンロードと同じ
+    キャッシュ先(HF_HOME、load_config()が設定済み)を使うため、ここで取得した
+    ファイルはdescribeからもそのまま使われる)。"""
+    from huggingface_hub import snapshot_download
+
+    snapshot_download(repo_id=cfg.name)
+
+
+def remove_vlm_model(cfg: VlmConfig) -> dict:
+    """[CLI `model remove`・GUI設定画面用] ローカルにダウンロード済みのVLMモデル
+    ファイルを削除する。huggingface_hubのキャッシュ管理APIを使い、blobs/snapshots/
+    refsを整合性を保ったまま削除する(手動でのフォルダ削除は壊れたキャッシュ状態
+    を残すおそれがあるため避ける)。"""
+    from huggingface_hub import scan_cache_dir
+
+    cache_info = scan_cache_dir()
+    for repo in cache_info.repos:
+        if repo.repo_type == "model" and repo.repo_id == cfg.name:
+            size_bytes = repo.size_on_disk
+            strategy = cache_info.delete_revisions(*(rev.commit_hash for rev in repo.revisions))
+            strategy.execute()
+            return {"removed": True, "size_bytes": size_bytes}
+    return {"removed": False, "size_bytes": 0}

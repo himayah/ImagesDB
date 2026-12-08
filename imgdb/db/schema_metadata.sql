@@ -33,6 +33,9 @@ CREATE TABLE IF NOT EXISTS files (
     status           TEXT NOT NULL DEFAULT 'active',
     missing_since    TEXT,
     vector_synced    INTEGER NOT NULL DEFAULT 0,
+    caption_ja           TEXT,
+    caption_model        TEXT,
+    caption_generated_at TEXT,
     created_at       TEXT NOT NULL,
     updated_at       TEXT NOT NULL,
     UNIQUE(drive_id, rel_path)
@@ -60,6 +63,27 @@ CREATE TRIGGER IF NOT EXISTS files_au AFTER UPDATE ON files BEGIN
     VALUES ('delete', old.file_id, old.file_name, old.rel_path);
     INSERT INTO files_fts(rowid, file_name, rel_path)
     VALUES (new.file_id, new.file_name, new.rel_path);
+END;
+
+-- VLMが生成した日本語説明文の全文検索用(Phase6)。files_ftsの既定unicode61
+-- トークナイザは日本語の分かち書きができないため、CJK向けにビルトインの
+-- trigramトークナイザを使う(MeCab等の追加依存は不要)。
+CREATE VIRTUAL TABLE IF NOT EXISTS files_caption_fts USING fts5(caption_ja,
+    content='files', content_rowid='file_id', tokenize='trigram');
+
+CREATE TRIGGER IF NOT EXISTS files_caption_ai AFTER INSERT ON files BEGIN
+    INSERT INTO files_caption_fts(rowid, caption_ja)
+    VALUES (new.file_id, new.caption_ja);
+END;
+CREATE TRIGGER IF NOT EXISTS files_caption_ad AFTER DELETE ON files BEGIN
+    INSERT INTO files_caption_fts(files_caption_fts, rowid, caption_ja)
+    VALUES ('delete', old.file_id, old.caption_ja);
+END;
+CREATE TRIGGER IF NOT EXISTS files_caption_au AFTER UPDATE ON files BEGIN
+    INSERT INTO files_caption_fts(files_caption_fts, rowid, caption_ja)
+    VALUES ('delete', old.file_id, old.caption_ja);
+    INSERT INTO files_caption_fts(rowid, caption_ja)
+    VALUES (new.file_id, new.caption_ja);
 END;
 
 CREATE TABLE IF NOT EXISTS scan_sessions (

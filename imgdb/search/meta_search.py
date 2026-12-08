@@ -36,6 +36,21 @@ def run_meta_search(q: SearchQuery, meta_db: MetadataDB) -> list[SearchResult]:
         joins += " JOIN files_fts ON files_fts.rowid = f.file_id"
         conditions.append("files_fts MATCH ?")
         params.append(name_like)
+    caption_like = filters.get("caption_like")
+    caption_uses_fts = False
+    if caption_like:
+        # files_caption_ftsのtrigramトークナイザは3文字未満のMATCH問い合わせに対して
+        # 常に0件を返す仕様(トライグラムが1つも作れないため)。1〜2文字の検索語も
+        # 日本語では珍しくないため、その場合だけLIKEへフォールバックする
+        # (captionはfiles本体の列なのでJOIN無しでそのまま絞り込める)。
+        if len(caption_like) >= 3:
+            joins += " JOIN files_caption_fts ON files_caption_fts.rowid = f.file_id"
+            conditions.append("files_caption_fts MATCH ?")
+            params.append(caption_like)
+            caption_uses_fts = True
+        else:
+            conditions.append("f.caption_ja LIKE ?")
+            params.append(f"%{caption_like}%")
     if filters.get("date_from"):
         conditions.append("f.exif_taken_at >= ?")
         params.append(filters["date_from"])
@@ -54,8 +69,9 @@ def run_meta_search(q: SearchQuery, meta_db: MetadataDB) -> list[SearchResult]:
             conditions.append(sql_cond)
             params.extend(cond_params)
 
-    # name_like指定時はFTSのマッチ順、未指定時は撮影日時の新しい順(従来の挙動を維持)
-    order = "" if name_like else " ORDER BY f.exif_taken_at DESC"
+    # name_like/caption_like(FTS利用時)指定時はFTSのマッチ順、未指定時は撮影日時の新しい順
+    # (従来の挙動を維持。caption_likeがLIKEフォールバックの場合はFTSのrowid順ではないため対象外)
+    order = "" if (name_like or caption_uses_fts) else " ORDER BY f.exif_taken_at DESC"
     # LIMITが無いと、多くのファイルにマッチする条件(例: よくある単語)で検索した際、
     # 一致する行を全件メモリに読み込んでからPython側でtop_k件に切り詰めることになる
     # (コードレビューで発覚)。SQL側でLIMITし、不要な行を読み込まないようにする

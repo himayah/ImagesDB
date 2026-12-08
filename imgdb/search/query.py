@@ -30,6 +30,7 @@ class SearchResult:
     size_bytes: int
     duplicate_count: int
     full_path: str | None  # 該当ドライブ/フォルダが接続中でなければNone(rel_path+drive_labelで代替表示する)
+    caption_ja: str | None  # Phase6。VLMで生成済みの日本語説明文(未生成ならNone)
 
     def to_json(self) -> dict:
         return {
@@ -38,7 +39,7 @@ class SearchResult:
             "rel_path": self.rel_path, "drive_label": self.drive_label, "drive_id": self.drive_id,
             "exif_taken_at": self.exif_taken_at, "width": self.width, "height": self.height,
             "size_bytes": self.size_bytes, "duplicate_count": self.duplicate_count,
-            "full_path": self.full_path,
+            "full_path": self.full_path, "caption_ja": self.caption_ja,
         }
 
 
@@ -80,5 +81,5 @@ def _to_result(row, score: float | None, metric: str, db, *,
         rel_path=row["rel_path"], drive_label=drive_label,
         drive_id=drive_id, exif_taken_at=row["exif_taken_at"],
         width=row["width"], height=row["height"], size_bytes=row["size_bytes"],
-        duplicate_count=duplicate_count, full_path=full_path,
+        duplicate_count=duplicate_count, full_path=full_path, caption_ja=row["caption_ja"],
     )

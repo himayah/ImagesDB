@@ -788,6 +788,8 @@ views.search = async (el) => {
       formEl.innerHTML = `
         <label>${t("search.meta_name_label")}</label>
         <input id="meta-name" placeholder="${t("search.meta_name_placeholder")}">
+        <label>${t("search.meta_caption_label")}</label>
+        <input id="meta-caption" placeholder="${t("search.meta_caption_placeholder")}">
         <label>${t("search.meta_camera_label")}</label>
         <input id="meta-camera" placeholder="${t("search.meta_camera_placeholder")}">
         <div style="display:flex; gap:12px; flex-wrap:wrap;">
@@ -826,6 +828,58 @@ views.search = async (el) => {
         }
       });
     });
+  }
+
+  function captionSectionHtml(d) {
+    const body = d.caption_ja
+      ? `<p>${escapeHtml(d.caption_ja)}</p><p class="muted">${t("search.caption_model_label")}: ${escapeHtml(d.caption_model || "-")}</p>`
+      : `<p class="muted">${t("search.caption_none")}</p>`;
+    const btnLabel = d.caption_ja ? t("search.regenerate_caption_btn") : t("search.generate_caption_btn");
+    return `<h3>${t("search.caption_title")}</h3>${body}<button class="btn secondary" id="generate-caption">${btnLabel}</button>`;
+  }
+
+  function wireCaptionButton(fileId) {
+    const btn = document.getElementById("generate-caption");
+    if (!btn) return;
+    btn.onclick = async () => {
+      btn.disabled = true;
+      const section = document.getElementById("caption-section");
+      const statusEl = document.createElement("p");
+      statusEl.className = "muted";
+      statusEl.textContent = t("search.caption_generating");
+      section.appendChild(statusEl);
+      try {
+        const { job_id } = await api.post(`/api/files/${fileId}/describe`, {});
+        const poll = setInterval(async () => {
+          let s;
+          try {
+            s = await api.get(`/api/jobs/${job_id}/status`);
+          } catch (e) {
+            clearInterval(poll);
+            btn.disabled = false;
+            statusEl.remove();
+            toast(t("search.caption_failed", { error: e.detail || e }), "error");
+            return;
+          }
+          if (s.running) return;
+          clearInterval(poll);
+          const info = describeExitCode(s.returncode);
+          toast(info.msg, info.kind);
+          if (selectedFileId !== fileId) return; // その間に別のサムネイルが選択された
+          const d = await api.get(`/api/files/${fileId}/detail`);
+          if (selectedFileId !== fileId) return;
+          const freshSection = document.getElementById("caption-section");
+          if (freshSection) {
+            freshSection.innerHTML = captionSectionHtml(d);
+            wireCaptionButton(fileId);
+          }
+        }, 1500);
+      } catch (e) {
+        btn.disabled = false;
+        statusEl.remove();
+        toast(t("search.caption_failed", { error: e.detail || e }), "error");
+      }
+    };
   }
 
   function closeDetail() {
@@ -868,10 +922,12 @@ views.search = async (el) => {
           <button class="btn secondary" id="use-for-dup">${t("search.use_for_dup_btn")}</button>
         </div>
         <div id="open-full-result" class="muted"></div>
+        <div id="caption-section" style="margin-top:12px;">${captionSectionHtml(d)}</div>
         ${dupHtml}`;
       panel.querySelectorAll(".copy-btn").forEach((btn) => {
         btn.onclick = () => copyToClipboard(btn.dataset.copy);
       });
+      wireCaptionButton(fileId);
       document.getElementById("use-for-similar").onclick = () => {
         const simTab = document.querySelector('.tab[data-t="similar"]');
         simTab.click();
@@ -943,11 +999,13 @@ views.search = async (el) => {
     }
     if (type === "meta") {
       const name = document.getElementById("meta-name").value.trim();
+      const caption = document.getElementById("meta-caption").value.trim();
       const camera = document.getElementById("meta-camera").value.trim();
       const after = document.getElementById("meta-after").value;
       const before = document.getElementById("meta-before").value;
       const driveLabel = document.getElementById("meta-drive").value;
       if (name) body.name = name;
+      if (caption) body.caption = caption;
       if (camera) body.camera = camera;
       if (after) body.after = after;
       if (before) body.before = before;
@@ -1224,6 +1282,25 @@ views.backup = async (el) => {
 
 // --- 設定 + SSD移行ウィザード ---
 
+function vlmCardHtml(status) {
+  if (!status) {
+    return `<p class="muted">${t("settings.vlm_loading")}</p>`;
+  }
+  if (status._error) {
+    return `<p class="error-box">${t("settings.vlm_status_failed", { error: status._error.detail || status._error })}</p>`;
+  }
+  const stateText = status.downloaded
+    ? t("settings.vlm_downloaded", { size: fmtBytes(status.size_bytes) })
+    : t("settings.vlm_not_downloaded");
+  return `
+    <p>${t("settings.vlm_name_label", { name: status.name })}</p>
+    <p id="vlm-state-text">${stateText}</p>
+    <div style="display:flex; gap:8px;">
+      <button class="btn secondary" id="vlm-download" ${status.downloaded ? "disabled" : ""}>${t("settings.vlm_download_btn")}</button>
+      <button class="btn danger" id="vlm-remove" ${status.downloaded ? "" : "disabled"}>${t("settings.vlm_remove_btn")}</button>
+    </div>`;
+}
+
 views.settings = async (el) => {
   const boot = await api.get("/api/bootstrap");
   const cfgResp = await api.get("/api/config").catch(() => ({ exists: false, raw: {} }));
@@ -1231,6 +1308,9 @@ views.settings = async (el) => {
   const ssdRoot = (raw.paths && raw.paths.ssd_root) || "";
   const sharing = raw.sharing || {};
   const mode = currentAccessMode;
+  const vlmStatus = boot.has_config
+    ? await api.get("/api/model/vlm/status").catch((e) => ({ _error: e }))
+    : null;
 
   el.innerHTML = `
     <h1>${t("settings.title")}</h1>
@@ -1250,6 +1330,12 @@ views.settings = async (el) => {
       <div id="cfg-result" class="muted"></div>
       <p class="muted">${t("settings.save_as_profile_note")}</p>
     </div>
+    ${boot.has_config ? `
+    <div class="card">
+      <h2>${t("settings.vlm_title")}</h2>
+      <p class="muted">${t("settings.vlm_desc")}</p>
+      <div id="vlm-card-body">${vlmCardHtml(vlmStatus)}</div>
+    </div>` : ""}
     <div class="card" id="relocate-wizard" style="display:none"></div>
     ${mode === "collaborative" ? `
     <div class="card">
@@ -1270,6 +1356,66 @@ views.settings = async (el) => {
     </div>` : ""}`;
 
   document.getElementById("pick-ssd-root").onclick = () => pickFolder(document.getElementById("cfg-ssd-root"));
+
+  async function refreshVlmCard() {
+    const body = document.getElementById("vlm-card-body");
+    if (!body) return;
+    const status = await api.get("/api/model/vlm/status").catch((e) => ({ _error: e }));
+    body.innerHTML = vlmCardHtml(status);
+    wireVlmCard();
+  }
+
+  function wireVlmCard() {
+    const downloadBtn = document.getElementById("vlm-download");
+    const removeBtn = document.getElementById("vlm-remove");
+    if (downloadBtn) {
+      downloadBtn.onclick = async () => {
+        downloadBtn.disabled = true;
+        const stateEl = document.getElementById("vlm-state-text");
+        stateEl.textContent = t("settings.vlm_downloading");
+        try {
+          const { job_id } = await api.post("/api/model/vlm/download", {});
+          const poll = setInterval(async () => {
+            let s;
+            try {
+              s = await api.get(`/api/jobs/${job_id}/status`);
+            } catch (e) {
+              clearInterval(poll);
+              toast(t("settings.vlm_download_failed", { error: e.detail || e }), "error");
+              await refreshVlmCard();
+              return;
+            }
+            if (s.running) return;
+            clearInterval(poll);
+            if (s.returncode === 0) {
+              toast(t("settings.vlm_download_done"));
+            } else {
+              toast(t("settings.vlm_download_failed", { error: (s.log_tail || []).slice(-1)[0] || s.returncode }), "error");
+            }
+            await refreshVlmCard();
+          }, 1500);
+        } catch (e) {
+          toast(t("settings.vlm_download_failed", { error: e.detail || e }), "error");
+          await refreshVlmCard();
+        }
+      };
+    }
+    if (removeBtn) {
+      removeBtn.onclick = async () => {
+        removeBtn.disabled = true;
+        const stateEl = document.getElementById("vlm-state-text");
+        stateEl.textContent = t("settings.vlm_removing");
+        try {
+          await api.post("/api/model/vlm/remove", {});
+          toast(t("settings.vlm_remove_done"));
+        } catch (e) {
+          toast(t("settings.vlm_remove_failed", { error: e.detail || e }), "error");
+        }
+        await refreshVlmCard();
+      };
+    }
+  }
+  wireVlmCard();
 
   document.getElementById("save-as-profile").onclick = async () => {
     const folder = document.getElementById("cfg-ssd-root").value.trim();

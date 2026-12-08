@@ -482,6 +482,7 @@ class SearchBody(BaseModel):
     after: str | None = None
     before: str | None = None
     name: str | None = None
+    caption: str | None = None
     drive_label: str | None = None
     width: str | None = None   # cli.py _parse_range_exprの式そのまま(例: ">=72 and <=144")
     height: str | None = None  # 同上
@@ -506,6 +507,8 @@ def search(body: SearchBody):
     elif body.type == "meta":
         if body.name:
             args += ["--name", body.name]
+        if body.caption:
+            args += ["--caption", body.caption]
         if body.before:
             args += ["--before", body.before]
         if body.drive_label:
@@ -562,6 +565,9 @@ def file_detail(file_id: int):
             "exif_taken_at": row.exif_taken_at,
             "exif_camera": row.exif_camera,
             "status": row.status,
+            "caption_ja": row.caption_ja,
+            "caption_model": row.caption_model,
+            "caption_generated_at": row.caption_generated_at,
             "duplicates": [
                 {
                     "file_id": s.file_id, "rel_path": s.rel_path,
@@ -573,24 +579,32 @@ def file_detail(file_id: int):
         }
 
 
+@app.post("/api/files/{file_id}/describe")
+def describe_file(file_id: int):
+    """「説明文を生成」(Phase6)。VLMのロードと推論に時間がかかるため、他の書込み系
+    操作(scan等)と同じくCLIサブプロセス(Job Object付き)で起動し、GUI側は既存の
+    /api/jobs/{job_id}/statusポーリングで完了を検知する。"""
+    _require_cfg()
+    job_id = job_manager.start(["describe", "--file-id", str(file_id), "--write-db"], _config_path())
+    return {"job_id": job_id}
+
+
 def _resolve_original_file(cfg, file_id: int) -> tuple[Path, str]:
-    """file_idから元ファイルの実パスを解決する(「フルサイズを開く」「ダウンロード」の
-    両方で共通)。該当ドライブ/フォルダが接続されていない場合・ファイルが実際には
-    見つからない場合は、理由が分かるHTTPExceptionを発生させる。戻り値はファイルの
-    実パスとファイル名(保存時のダウンロード名に使う)。"""
+    """file_idから元ファイルの実パスを解決する(「フルサイズを開く」「ダウンロード」・
+    「説明文を生成」の共通ロジックはMetadataDB.resolve_original_file(Phase6で切り出し)。
+    該当ドライブ/フォルダが接続されていない場合・ファイルが実際には見つからない場合は、
+    理由が分かるHTTPExceptionを発生させる。戻り値はファイルの実パスとファイル名
+    (保存時のダウンロード名に使う)。"""
     with MetadataDB(cfg.metadata_db_path) as db:
-        row = db.get_file(file_id)
-        if row is None:
-            raise HTTPException(status_code=404, detail=t("gui_file_not_found"))
-        drive = db.get_drive_by_id(row.drive_id)
-        root = db.resolve_drive_root(drive.volume_guid, drive.subpath) if drive else None
-    if root is None:
-        label = drive.label if drive else t("gui_target_drive_default")
+        resolved = db.resolve_original_file(file_id)
+    if resolved.error == "not_found":
+        raise HTTPException(status_code=404, detail=t("gui_file_not_found"))
+    if resolved.error == "drive_not_connected":
+        label = resolved.drive_label or t("gui_target_drive_default")
         raise HTTPException(status_code=400, detail=t("gui_connect_drive", label=label))
-    full_path = root / row.rel_path
-    if not full_path.exists():
-        raise HTTPException(status_code=404, detail=t("gui_file_not_found_path", path=full_path))
-    return full_path, row.file_name
+    if resolved.error == "missing":
+        raise HTTPException(status_code=404, detail=t("gui_file_not_found_path", path=resolved.full_path))
+    return resolved.full_path, resolved.file_name
 
 
 @app.post("/api/files/{file_id}/open")
@@ -673,6 +687,37 @@ def gc_thumbnails():
 class BackupBody(BaseModel):
     dest: str
     tier: Literal["1", "2", "all"] = "1"
+
+
+@app.get("/api/model/vlm/status")
+def model_vlm_status():
+    """説明文生成(VLM)モデルは数GB〜十数GBと巨大で常用しないこともあるため、
+    設定画面にローカルへダウンロード済みかどうか・使用容量を表示する(Phase6)。"""
+    _require_cfg()
+    rc, data, err = run_cli_json(["model", "status", "--format", "json"], _config_path())
+    if rc != 0:
+        raise HTTPException(status_code=500, detail=err)
+    return data
+
+
+@app.post("/api/model/vlm/download")
+def model_vlm_download():
+    """ダウンロードは数GB〜十数GBかかりうるため、他の書込み系操作と同じく
+    CLIサブプロセスのジョブとして起動し、既存の/api/jobs/{job_id}/statusポーリングで
+    完了を検知する(describe実行時の初回ダウンロードと同じキャッシュ先を使う)。"""
+    _require_cfg()
+    job_id = job_manager.start(["model", "download"], _config_path())
+    return {"job_id": job_id}
+
+
+@app.post("/api/model/vlm/remove")
+def model_vlm_remove():
+    """ローカルの削除のみでGPU/ネットワークを使わないため、ジョブ化せず同期的に返す。"""
+    _require_cfg()
+    rc, data, err = run_cli_json(["model", "remove", "--format", "json"], _config_path())
+    if rc != 0:
+        raise HTTPException(status_code=500, detail=err)
+    return data
 
 
 @app.post("/api/backup/run")

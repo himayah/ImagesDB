@@ -1,4 +1,4 @@
-# External HDD Image Management / Similarity Search System — Basic Design Document (Rev.10)
+# External HDD Image Management / Similarity Search System — Basic Design Document (Rev.12)
 
 [Japanese version](./ImageDB_BasicDesign.md)
 
@@ -456,9 +456,10 @@ flowchart TD
     P3["Phase3: Introduce HNSW<br/>vector_count approaching flat_max_vectors"] -->|"continued growth"| P4
     P4["Phase4: Migrate to IVF-PQ, operational hardening<br/>vector_count approaching hnsw_max_vectors,<br/>backup automation"]
     P1 -->|"request raised after GUI went into real use"| P5["Phase5: multi-profile management &<br/>multi-person sharing (planned)"]
+    P1 -->|"request raised after GUI went into real use"| P6["Phase6: Japanese image captioning<br/>via a VLM (implemented)"]
 ```
 
-Phase1 (the imgdb package and imgdb_gui) is implemented and ready for a trial run (§17). Phase2 through Phase4 have not yet been started. Phase5 (§21) is implemented, on both the CLI core and the GUI wrapper side (see §21.6 for the effort estimate). It is an independent request from the scale-related phases (Phase2-4) and can be started without them having progressed first.
+Phase1 (the imgdb package and imgdb_gui) is implemented and ready for a trial run (§17). Phase2 through Phase4 have not yet been started. Phase5 (§21) and Phase6 (§22) are implemented, on both the CLI core and the GUI wrapper side (see §21.6 for Phase5's effort estimate). Both are independent requests from the scale-related phases (Phase2-4) and can be started without them having progressed first.
 
 ## 17. Implementation Effort Estimate (WBS)
 
@@ -631,6 +632,44 @@ A rough estimate assuming AI-assisted implementation (Claude Code), in the same 
 >
 > **Actuals (Rev.10)**: The GUI wrapper (row 5) is now implemented as well. Added reading/writing `~/.imgdb/profiles.yaml`, the profile switch/add APIs and sidebar UI, screen gating by read-only/collaborative mode, the backup screen's publish/sync cards, and the maintenance screen's migrate-to-global-IDs button (see GUI Wrapper Design Rev.26 and its Change Log for details). This section (§21) is now implemented on both the CLI-core and GUI-wrapper sides.
 
+## 22. Japanese Image Captioning via a VLM (Phase6. Implemented)
+
+**Background**: A request to use the already-built image feature DB (CLIP vectors, metadata) to generate a natural-language Japanese caption for a single selected image via a Vision-Language Model (VLM), viewable in the GUI's detail panel, storable in the DB, and searchable through metadata search.
+
+### 22.1 Relationship to CLIP search
+
+CLIP's embedding vectors and VLM caption generation are completely independent processes. A CLIP vector cannot be reused as VLM input (CLIP is a contrastive model that maps images/text into a shared vector space, whereas a VLM is a different architecture that reads an image directly and generates natural-language text). The existing CLIP search pipeline (§4-§10) therefore needs no changes at all; this only adds a new model kind (VLM) with its own load/inference path.
+
+### 22.2 VLM selection
+
+Based on web research as of 2026 (direct benchmark comparisons specific to Japanese captioning are limited, so confidence is moderate):
+
+- **Qwen2.5-VL / Qwen3-VL (Alibaba, Apache-2.0)**: multilingual instruction models that follow Japanese prompts readily. Available in 2B/4B/8B/30B+ sizes, with the most mature `transformers` integration (plenty of GGUF-quantized builds too).
+- **Sarashina2-Vision (SB Intuitions, 3B/8B/14B)**: a Japanese-native VLM, further trained on Japanese data on top of a Japanese LLM (Sarashina2). Expected to produce more natural, less broken Japanese, but with a smaller ecosystem/track record than the Qwen line.
+- **InternVL3 (OpenGVLab, MIT)**: a general-purpose VLM in the same class as the Qwen line, but with little Japanese-specific track record.
+
+**Decision**: the default model is `Qwen/Qwen3-VL-8B-Instruct`, chosen for its versatility and ecosystem maturity. The model name is switchable via `model.vlm.name` in config.yaml alone, so switching to Sarashina2-Vision to try for more natural Japanese is a config-only change (the code does not depend strongly on any specific model; it runs on the `transformers` `AutoProcessor`/`AutoModelForImageTextToText`-equivalent API). Assuming roughly 12-16GB of GPU VRAM, `quantization: "int8"` (via `transformers`' `BitsAndBytesConfig`) is the default so an 8B-class model still fits. If VRAM is tighter still, switching `model.vlm.name` to `Qwen/Qwen3-VL-4B-Instruct` is enough to move to a smaller model.
+
+### 22.3 Scope: on-demand generation only (no batch generation)
+
+This feature is scoped to "generate for the one image currently selected in the GUI's detail panel, on demand." Batch generation of captions across search results or the whole DB (e.g. a resident worker process during scan) is out of scope for this revision. This keeps the implementation simple: the VLM model is loaded fresh on every invocation (the same approach as the existing `search text/image/similar` commands). If demand for batch generation becomes clear later, extending toward a resident worker / batched inference similar to `pipeline/embedding.py` (§8.4) can be considered separately.
+
+### 22.4 Reflecting into the DB and search
+
+The generated caption is stored in `files.caption_ja` (along with the model name and generation time), and becomes searchable via `search meta --caption`. For Japanese full-text search, a dedicated FTS5 table using SQLite's built-in `trigram` tokenizer is added, separate from the existing `files_fts` (used for file name/path, with the default `unicode61` tokenizer) — no extra dependency such as MeCab is needed. However, since `trigram` always returns zero matches for queries under 3 characters, 1-2 character queries (not uncommon in Japanese) fall back to a `LIKE` search on the application side.
+
+### 22.5 Image source
+
+The VLM is fed the original file, not the thumbnail (long edge 256px, §6) — a thumbnail's resolution carries too little information for the VLM, degrading caption accuracy. Resolving the original file's real path reuses the same logic as the GUI's "open full size" / "download" (checking that the relevant drive/folder is connected). If the drive/folder is not connected, this is an error; there is no fallback to the thumbnail.
+
+### 22.6 Detailed design / implementation
+
+See ImageDB_DetailedDesign.md §8.1 (VlmConfig, load_vlm_model), §8.2 (caption columns, update_caption, resolve_original_file), §8.6 (the caption_like filter), §8.8 (caption/describe.py), §10.1 (the describe subcommand), and §11 (config schema) for details. For the GUI wrapper side, see ImageDB_GUI_Design.md.
+
+### 22.7 On-demand model download / removal
+
+The VLM model's weight files are several GB to over ten GB, and some users never use the captioning feature at all, so in addition to the automatic first-use download on `describe` (§22.2), both the CLI (`imgdb model status`/`download`/`remove`) and the GUI (the settings screen's "Download"/"Delete" buttons) let a user explicitly fetch the model only when needed and delete it again once they no longer do. This does not load the model (no GPU/VRAM use); it only calls `huggingface_hub`'s cache-scan, download, and delete APIs, so it works even without a GPU. See ImageDB_DetailedDesign.md §8.1 (vlm_cache_info, download_vlm_model, remove_vlm_model) and §10.1 (the model subcommand) for details.
+
 ## Change Log
 
 This section records what changed and why in each revision; for the current specification, refer to the body of the document (§1 onward).
@@ -646,3 +685,5 @@ This section records what changed and why in each revision; for the current spec
   All of these were addressed: (a) collision detection is now a standing mechanism attached to ID computation itself, not a migration-tool-only special case (§21.3). (b) The diff computation is now unified on "comparison against a lightweight baseline saved at checkout time"; the `scan_sessions`-aggregation option was dropped as a non-starter on accuracy grounds (§21.4, Detailed Design §8.1/§8.7). (c) The publish history changed from a single append-only log to one exclusively-created file per version number, and checkout's "first participant" decision now goes through the exact same path as publishing (attempting to claim version 1), eliminating the special-cased race window (§21.4). (d) Conflict resolution now partially merges: only the overlapping `content_hash` values are excluded, and the rest is merged (§21.4, §21.5). (e) The tie-break for the residual cloud-sync race now compares publisher IDs (a deterministic identifier) instead of the wall clock (§21.4, item 3). (f) This wait time will be finalized as an explicit config.yaml setting (Detailed Design §8.7). (g) §21.6's estimate now includes a separate trial-use buffer (5-8 days) based on the Phase1 track record.
 - **Rev.9**: Completed the imgdb package (CLI core) implementation based on the policy finalized in Rev.7/Rev.8 (Detailed Design Rev.25; CLI Manual Rev.15 §5.11). Implemented global IDs (`compute_drive_id`/`compute_file_id`, the first 63 bits of a BLAKE3 hash), exclusive version-number claiming via `claim_seq` (a direct `O_CREAT|O_EXCL` creation rather than a temp-file-plus-rename), diff computation and partial merging via `check_and_merge`, `imgdb maintenance migrate-ids`, `imgdb share checkout`/`imgdb share publish`, and rejection of write commands under `"readonly"` mode (exit code 7) — adding 23 new tests, all of which pass along with the full existing suite. Two points changed from the original policy during implementation: (1) §21.4 had specified that `claim_seq` would "write to a temp file, then attempt a rename," but since rename does not guarantee the "fail if it already exists" exclusivity needed here, it was changed to a direct `os.open` with `O_CREAT|O_EXCL`. (2) An implementation review found that global-ID migration (`migrate-ids`) failed to include `vectors.wal` (the write-ahead log holding not-yet-checkpointed vectors) in the migration when the prior `scan` had been interrupted before its index checkpoint; this was fixed by replaying the WAL before migration and truncating it afterward (Detailed Design §8.7). The GUI wrapper's profile-management/sharing UI (GUI Wrapper Design, chapter 12) is out of scope for this revision and remains not started.
 - **Rev.10**: Implemented the GUI wrapper's profile-management/sharing UI described in §12 of the GUI Wrapper Design Document. Added reading/writing `~/.imgdb/profiles.yaml`, profile switch/add/delete APIs, the sidebar profile bar and add-profile wizard, screen gating by read-only/collaborative mode, the backup screen's publish/sync cards, and the maintenance screen's migrate-to-global-IDs button, plus `--format json` on `share checkout`/`share publish` so the GUI can read structured job results. §21's policy is now implemented on both the CLI-core and GUI-wrapper sides; see GUI Wrapper Design Rev.26 for implementation details.
+- **Rev.11**: In response to a request to generate a Japanese caption for a selected image using the already-built image feature DB, added and implemented new §22 (Phase6): requirements, VLM-selection policy, and scope. Added a VLM (default `Qwen/Qwen3-VL-8B-Instruct`) as a new model kind independent of CLIP search, scoped to "generate for one selected image on demand" only (batch generation is out of scope). See Detailed Design Rev.27 and GUI Wrapper Design Rev.28 for details.
+- **Rev.12**: Real-world verification found that the VLM model's weight files are several GB to over ten GB and sit on disk even when the captioning feature is never used. Added new §22.7: both the CLI (`imgdb model status`/`download`/`remove`) and the GUI settings screen can now download/delete the model on demand, separately from the automatic download on `describe`. See Detailed Design Rev.28 for details.

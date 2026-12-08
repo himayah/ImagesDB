@@ -33,6 +33,9 @@ _WRITE_SUBCOMMANDS = {
 def _is_write_command(args) -> bool:
     if args.command == "scan":
         return True
+    if args.command == "describe":
+        # --write-db無しは生成結果を表示するだけで、DBは変更しない(読み取り専用)
+        return bool(getattr(args, "write_db", False))
     return (args.command, getattr(args, "subcommand", None)) in _WRITE_SUBCOMMANDS
 
 
@@ -124,6 +127,7 @@ def build_parser() -> argparse.ArgumentParser:
     s_dup.add_argument("--format", choices=["table", "json"], default="table")
     s_meta = search.add_parser("meta")
     s_meta.add_argument("--name", default=None)
+    s_meta.add_argument("--caption", default=None, help="VLMが生成した日本語説明文に対する全文検索")
     s_meta.add_argument("--camera", default=None)
     s_meta.add_argument("--after", default=None)
     s_meta.add_argument("--before", default=None)
@@ -134,6 +138,11 @@ def build_parser() -> argparse.ArgumentParser:
     s_meta.add_argument("--size", type=_parse_range_expr, default=None, help="same syntax as --width (bytes)")
     s_meta.add_argument("--top-k", type=int, default=30)
     s_meta.add_argument("--format", choices=["table", "json"], default="table")
+
+    describe = sub.add_parser("describe")
+    describe.add_argument("--file-id", type=int, required=True)
+    describe.add_argument("--write-db", action="store_true")
+    describe.add_argument("--format", choices=["table", "json"], default="table")
 
     export = sub.add_parser("export")
     export.add_argument("--query-id", required=True)
@@ -179,6 +188,17 @@ def build_parser() -> argparse.ArgumentParser:
     cv.add_argument("--format", choices=["table", "json"], default="table")
     rs = config_sub.add_parser("relocate-ssd")
     rs.add_argument("--dest", required=True, type=Path)
+
+    # VLM(説明文生成)モデルは数GB〜十数GBと巨大で常用しないこともあるため、
+    # describe実行時の自動ダウンロードとは別に、使う時だけ取得・不要になったら
+    # 削除できるようにする(GUI設定画面の「ダウンロード」「削除」ボタンもこれを呼ぶ)。
+    model = sub.add_parser("model").add_subparsers(dest="subcommand")
+    ms = model.add_parser("status")
+    ms.add_argument("--format", choices=["table", "json"], default="table")
+    md = model.add_parser("download")
+    md.add_argument("--format", choices=["table", "json"], default="table")
+    mr = model.add_parser("remove")
+    mr.add_argument("--format", choices=["table", "json"], default="table")
 
     return p
 
@@ -267,6 +287,8 @@ def dispatch(args, cfg: AppConfig, config_path: Path) -> int:
         return run_scan(cfg, args.drive, args.drive_id, args.full, args.quiet)
     if args.command == "search":
         return _cmd_search(args, cfg)
+    if args.command == "describe":
+        return _cmd_describe(args, cfg)
     if args.command == "export":
         return _cmd_export(args, cfg)
     if args.command == "maintenance":
@@ -281,6 +303,8 @@ def dispatch(args, cfg: AppConfig, config_path: Path) -> int:
         return _cmd_relocate(args, cfg, config_path)
     if args.command == "share":
         return _cmd_share(args, cfg, config_path)
+    if args.command == "model":
+        return _cmd_model(args, cfg)
 
     print(t("usage_hint"), file=sys.stderr)
     return 1
@@ -400,6 +424,7 @@ def _cmd_search(args, cfg: AppConfig) -> int:
         if args.subcommand == "meta":
             filters = {"camera": args.camera, "date_from": args.after, "date_to": args.before,
                        "drive_label": args.drive_label, "name_like": args.name,
+                       "caption_like": args.caption,
                        "width": args.width, "height": args.height, "size": args.size}
             q = SearchQuery(meta_filters=filters, top_k=args.top_k)
             results = run_meta_search(q, db)
@@ -480,6 +505,81 @@ def _cmd_search(args, cfg: AppConfig) -> int:
             for r in results:
                 print(f"{r.file_id}\t{r.score}\t{r.rel_path}\t{r.drive_label}\t{r.full_path or ''}")
     return 0
+
+
+def _cmd_describe(args, cfg: AppConfig) -> int:
+    """`imgdb describe --file-id <id>`(詳細設計書8.8章・計画、Phase6)。VLMで日本語の
+    説明文を生成する。モデルは呼び出しごとにロードする(search text/image と同じ流儀)。
+    実体ファイルの解決はMetadataDB.resolve_original_file(GUIの「フルサイズを開く」等と
+    共通)に任せる。"""
+    from imgdb.caption.describe import generate_caption
+
+    with MetadataDB(cfg.metadata_db_path) as db:
+        resolved = db.resolve_original_file(args.file_id)
+        if resolved.error == "not_found":
+            print(t("file_id_not_found"), file=sys.stderr)
+            return 1
+        if resolved.error == "drive_not_connected":
+            print(t("describe_drive_not_connected", label=resolved.drive_label), file=sys.stderr)
+            return 1
+        if resolved.error == "missing":
+            print(t("describe_file_missing", path=resolved.full_path), file=sys.stderr)
+            return 1
+
+        caption = generate_caption(resolved.full_path, cfg.vlm)
+
+        if args.write_db:
+            db.update_caption(args.file_id, caption, cfg.vlm.name)
+
+    if args.format == "json":
+        _print({"file_id": args.file_id, "caption_ja": caption, "model": cfg.vlm.name,
+                "written": bool(args.write_db)}, "json")
+    else:
+        print(t("describe_done", file_id=args.file_id))
+        print(caption)
+    return 0
+
+
+def _cmd_model(args, cfg: AppConfig) -> int:
+    """`imgdb model status|download|remove`。VLM(説明文生成)モデルは数GB〜十数GBと
+    巨大で常用しないこともあるため、describe実行時の自動ダウンロードとは別に、
+    使う時だけ取得・不要になったら削除できるようにする(GUIの「ダウンロード」
+    「削除」ボタンも同じconfig.vlm_cache_info/download_vlm_model/remove_vlm_modelを呼ぶ)。
+    モデルのロード(GPU使用)は行わないため、GPU無し環境でも実行できる。"""
+    from imgdb.config import download_vlm_model, remove_vlm_model, vlm_cache_info
+
+    if args.subcommand == "status":
+        info = vlm_cache_info(cfg.vlm)
+        size_mb = info["size_bytes"] / (1024 * 1024)
+        if args.format == "json":
+            _print({"name": cfg.vlm.name, "downloaded": info["downloaded"],
+                    "size_bytes": info["size_bytes"]}, "json")
+        else:
+            state = t("model_downloaded") if info["downloaded"] else t("model_not_downloaded")
+            print(f"{cfg.vlm.name}\t{state}\t{size_mb:.0f}MB")
+        return 0
+    if args.subcommand == "download":
+        print(t("model_downloading", name=cfg.vlm.name))
+        download_vlm_model(cfg.vlm)
+        if args.format == "json":
+            info = vlm_cache_info(cfg.vlm)
+            _print({"name": cfg.vlm.name, "downloaded": info["downloaded"],
+                    "size_bytes": info["size_bytes"]}, "json")
+        else:
+            print(t("model_download_done", name=cfg.vlm.name))
+        return 0
+    if args.subcommand == "remove":
+        result = remove_vlm_model(cfg.vlm)
+        size_mb = result["size_bytes"] / (1024 * 1024)
+        if args.format == "json":
+            _print({"name": cfg.vlm.name, "removed": result["removed"],
+                    "size_bytes": result["size_bytes"]}, "json")
+        elif result["removed"]:
+            print(t("model_remove_done", name=cfg.vlm.name, size_mb=size_mb))
+        else:
+            print(t("model_remove_not_downloaded", name=cfg.vlm.name))
+        return 0
+    return 1
 
 
 def _cmd_export(args, cfg: AppConfig) -> int:

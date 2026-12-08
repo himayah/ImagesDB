@@ -1,4 +1,4 @@
-# imgdb CLI Manual (Rev.16)
+# imgdb CLI Manual (Rev.18)
 
 [Japanese version](./ImageDB_CLI_Manual.md)
 
@@ -336,6 +336,39 @@ imgdb search meta --width "<=100 or >=4000"
 
 All of these accept `--format json` to output structured JSON instead of a display-oriented table (Detailed Design, chapter 10.3). Not needed for a human reader, but used when another program (e.g. the GUI wrapper) ingests the results.
 
+### 5.3.1 Generating a Japanese Caption for an Image (describe)
+
+Uses a Vision-Language Model (VLM, default `Qwen/Qwen3-VL-8B-Instruct`) to generate a Japanese caption for one selected image (Basic Design, chapter 22, Phase6). This loads a model separate from CLIP search on every call, so the first run can take a few minutes, including the model download.
+
+```powershell
+# Generate a caption for a given file_id (display only, not saved to the DB)
+imgdb describe --file-id 12345
+
+# With --write-db, the generated caption is saved to files.caption_ja
+imgdb describe --file-id 12345 --write-db
+
+# A saved caption can be full-text searched via search meta --caption
+# (3+ character queries use FTS; 1-2 character queries fall back to LIKE automatically)
+imgdb search meta --caption "beach"
+```
+
+This is an error if the drive/folder holding the original file is not connected (there is no fallback to the thumbnail). If `model.vlm.device: cuda` is left set while no GPU is available, this fails the same way CLIP search does (exit code 5).
+
+### 5.3.2 Downloading / Removing the Captioning Model (model)
+
+The VLM model's weight files are several GB to over ten GB, and sit on disk doing nothing while the captioning feature is never used. Separately from the automatic download on `describe`, you can download it only when you need it and delete it again once you no longer do (Basic Design ch. 22.7, Phase6). This is a light operation that never loads the model, so it works even without a GPU.
+
+```powershell
+# Check whether it is downloaded, and how much space it uses
+imgdb model status
+
+# Fetch it if not already downloaded (writes to the same location as describe's automatic first-use download)
+imgdb model download
+
+# Delete it once no longer needed (frees disk space; the next describe re-downloads it)
+imgdb model remove
+```
+
 ### 5.4 Viewing Search Results (HTML Export)
 
 ```powershell
@@ -534,6 +567,10 @@ sharing:
 | `share checkout`'s shared destination is not migrated to global IDs, or `--dest` was omitted | Exit code 2 | Specify `--dest`, or run `migrate-ids` beforehand |
 | `share publish` omitted `--dest` and config.yaml's `sharing.shared_dest` is also unset (i.e. `share checkout` was never run) | Exit code 2 | Run `share checkout --dest <shared destination>` first |
 | `share publish`: some or all of your update conflicted with someone else's update | Exit code 3 (section 5.11, Basic Design §21.4) | Not an error — a normal outcome. Review the "excluded due to conflict" file list shown, redo those files if needed, then re-run. The non-conflicting portion has already been published |
+| The `--file-id` given to `describe` is not registered | Exit code 1 (section 5.3.1, Basic Design §22) | Check the correct file_id, e.g. via `search meta` |
+| The drive/folder holding `describe`'s target file is not connected, or the file itself is missing | Exit code 4 (section 5.3.1) | Connect the external HDD in question and re-run |
+| GPU not recognized / CUDA unavailable while running `describe` | `GpuNotAvailableError` / exit code 5 (section 5.3.1) | Same as `search text`, etc. Changing config.yaml's `model.vlm.device` to `"cpu"` lets it run (slowly) |
+| `describe --write-db` was run against a config.yaml with `sharing.mode: "readonly"` | `ReadOnlyModeError` / exit code 7 (section 5.3.1, Basic Design §22) | Without `--write-db` (display only), this is not rejected. If saving is needed, do it from a different (non-readonly) profile |
 
 ---
 
@@ -593,3 +630,5 @@ This section records what changed in each revision and why; refer to the chapter
 - **Rev.14**: In response to a request to "make it usable as-is on an English-language Windows environment," added a shared CLI/GUI display-language switching mechanism (`imgdb/i18n.py`) and added `--lang {en,ja}` (default `en`) as a global option (section 4.1). Following the change of default to English, the progress and error messages — previously fixed in Japanese — now appear in the Japanese wording documented in this manual only when `--lang ja` is given explicitly (they appear in English when `--lang` is omitted or `--lang en` is given explicitly). A CLI subprocess launched by the GUI wrapper also inherits the GUI's own `--lang` setting as-is (GUI Wrapper Design Rev.17).
 - **Rev.15**: With the CLI-core (imgdb package) implementation of Phase5 (multi-profile management and multi-person sharing) now complete, added section 5.11: the `sharing` section (config.yaml), `imgdb maintenance migrate-ids` (global-ID migration), `imgdb share checkout`/`imgdb share publish`, and how to set up a `"readonly"` profile. Added rows to chapter 7 for exit code 7 (`ReadOnlyModeError`) and the `migrate-ids`/`share checkout`/`share publish`-related errors and normal-outcome exit code 3. The GUI wrapper's profile-management/sharing UI (GUI Wrapper Design, chapter 12) remains unimplemented and out of scope (see the note at the top). Reflects Detailed Design Rev.25 and Basic Design Rev.9.
 - **Rev.16**: In response to requests to "also show the file's full path in search results" and to "let metadata search filter by the image's width/height in pixels and by file size" (Detailed Design Rev.26), added a `search meta` usage example in §5.3 for `--width`/`--height`/`--size` (`--size` in bytes only). The value is a range expression like `">=72"`, where `"and"` selects rows inside a range (both conditions) and `"or"` selects rows outside a range (either condition); a malformed expression exits with code 2. `--format json`'s `SearchResult` gained `size_bytes` and `full_path` (null when the drive/folder is not connected), and `--format table` rows gained a full-path column, but there is no other change to chapter 7's exit codes or overall behavior. Reflects Detailed Design Rev.26.
+- **Rev.17**: In response to a request to "use the already-built image feature DB to generate a Japanese caption for a selected image" (Basic Design chapter 22, Phase6; Detailed Design Rev.27), added new §5.3.1 with usage examples for `imgdb describe --file-id <id> [--write-db]` using a VLM (default `Qwen/Qwen3-VL-8B-Instruct`), and for full-text search via `search meta --caption`. Added `describe`-related errors to chapter 7 (file not registered, drive not connected, GPU unavailable, `--write-db` rejected under read-only mode).
+- **Rev.18**: In response to a request that "the VLM model file isn't always used, so let me download/delete it on demand" (Basic Design ch. 22.7; Detailed Design Rev.29), added new §5.3.2 with usage examples for `imgdb model status/download/remove`.

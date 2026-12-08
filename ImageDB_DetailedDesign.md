@@ -1,4 +1,4 @@
-# 外付けHDD画像管理・類似検索システム 詳細設計書(Rev.26)
+# 外付けHDD画像管理・類似検索システム 詳細設計書(Rev.29)
 
 [English version](./ImageDB_DetailedDesign_EN.md)
 
@@ -54,6 +54,9 @@ CREATE TABLE files (
     status           TEXT NOT NULL DEFAULT 'active', -- active/missing/deleted
     missing_since    TEXT,                   -- status='active'への復帰時はNULLに戻す(4.1章)
     vector_synced    INTEGER NOT NULL DEFAULT 0,  -- canonical行のみ意味を持つ
+    caption_ja           TEXT,  -- VLMが生成した日本語説明文(基本設計書22章、Phase6)
+    caption_model        TEXT,  -- 生成時のmodel.vlm.name
+    caption_generated_at TEXT,
     created_at       TEXT NOT NULL,
     updated_at       TEXT NOT NULL,
     UNIQUE(drive_id, rel_path)
@@ -82,6 +85,29 @@ CREATE TRIGGER files_au AFTER UPDATE ON files BEGIN
     VALUES ('delete', old.file_id, old.file_name, old.rel_path);
     INSERT INTO files_fts(rowid, file_name, rel_path)
     VALUES (new.file_id, new.file_name, new.rel_path);
+END;
+
+-- 日本語の説明文(caption_ja)専用のFTS5テーブル(基本設計書22章、Phase6)。
+-- 既定のunicode61トークナイザは日本語の分かち書きができないため、CJK向けに
+-- ビルトインのtrigramトークナイザを使う(MeCab等の追加依存は不要)。ただし
+-- trigramは3文字未満のMATCH問い合わせで常に0件になる仕様のため、1〜2文字の
+-- 検索語はアプリ側(search/meta_search.py)でLIKEへフォールバックする(8.6章)。
+CREATE VIRTUAL TABLE files_caption_fts USING fts5(caption_ja,
+    content='files', content_rowid='file_id', tokenize='trigram');
+
+CREATE TRIGGER files_caption_ai AFTER INSERT ON files BEGIN
+    INSERT INTO files_caption_fts(rowid, caption_ja)
+    VALUES (new.file_id, new.caption_ja);
+END;
+CREATE TRIGGER files_caption_ad AFTER DELETE ON files BEGIN
+    INSERT INTO files_caption_fts(files_caption_fts, rowid, caption_ja)
+    VALUES ('delete', old.file_id, old.caption_ja);
+END;
+CREATE TRIGGER files_caption_au AFTER UPDATE ON files BEGIN
+    INSERT INTO files_caption_fts(files_caption_fts, rowid, caption_ja)
+    VALUES ('delete', old.file_id, old.caption_ja);
+    INSERT INTO files_caption_fts(rowid, caption_ja)
+    VALUES (new.file_id, new.caption_ja);
 END;
 ```
 
@@ -316,6 +342,36 @@ def load_clip_model(cfg: ClipConfig):
     使うことを前提とする(日本語での検索品質低下は既知の仕様上の制約であり、
     不具合ではない。経緯は変更履歴Rev.17参照)。"""
 
+def load_vlm_model(cfg: VlmConfig) -> tuple:
+    """[基本設計書22章、Phase6] VLM(説明文生成)モデルを実際にロードする直前に呼ぶ
+    共通ヘルパー。load_clip_model()と同じ方針で、cfg.device=="cuda"かつCUDA利用不可なら
+    GpuNotAvailableErrorを発生させる。cfg.quantizationが"int8"/"int4"の場合は
+    transformers.BitsAndBytesConfig経由で量子化ロードする(VRAM 12〜16GB程度のGPUでも
+    8B級モデルを載せられるようにするため)。戻り値は(model, processor)。
+    caption/describe.py(8.8章)からのみ呼ばれ、CLIP検索コマンドの起動速度には影響しない
+    (transformersのimportはこの関数内でのみ行う遅延import)。"""
+
+def vlm_cache_info(cfg: VlmConfig) -> dict:
+    """[基本設計書22.7章、Phase6] CLI `model status`・GUI設定画面用。VLMモデルの
+    重みファイルがローカルのHF_HOMEキャッシュ(load_config()が設定済み)に
+    ダウンロード済みかどうかと、そのディスク使用量を返す。モデル自体はロードしない
+    (GPU/VRAMを使わず、huggingface_hub.scan_cache_dir()のみで判定する軽い処理)。
+    戻り値は{"downloaded": bool, "size_bytes": int}。"""
+
+def download_vlm_model(cfg: VlmConfig) -> None:
+    """[基本設計書22.7章、Phase6] CLI `model download`・GUI設定画面用。VLMモデルの
+    重みファイルのみをダウンロードする(GPUへロードしない)。huggingface_hub.
+    snapshot_download()を使い、describe実行時の初回ダウンロードと同じキャッシュ先
+    (HF_HOME)を使うため、ここで取得したファイルはdescribeからもそのまま使われる。"""
+
+def remove_vlm_model(cfg: VlmConfig) -> dict:
+    """[基本設計書22.7章、Phase6] CLI `model remove`・GUI設定画面用。ローカルに
+    ダウンロード済みのVLMモデルファイルを削除する。huggingface_hub.scan_cache_dir()で
+    対象リポジトリを見つけ、CacheInfo.delete_revisions()でblobs/snapshots/refsの
+    整合性を保ったまま削除する(手動でのフォルダ削除は壊れたキャッシュ状態を残す
+    おそれがあるため避ける)。戻り値は{"removed": bool, "size_bytes": int}
+    (removedは呼び出し時点でダウンロード済みだったかどうか)。"""
+
 def load_and_warmup(cfg: ClipConfig) -> tuple:
     """load_clip_model(cfg)でモデルをロードし、cfg.warmup_batches回のダミー推論
     (ゼロテンソル)でウォームアップする(基本設計18章)。戻り値は
@@ -349,9 +405,21 @@ class SharingConfig:
                                                    # (クラウド同期フォルダでの残存競合対策、21.4章3項)
 
 @dataclass
+class VlmConfig:
+    """VLMによる画像の日本語説明文生成(基本設計書22章、Phase6)。ClipConfigと対の
+    パターンで、画像キャプション生成でのみ使う(CLIP検索には影響しない)。"""
+    name: str = "Qwen/Qwen3-VL-8B-Instruct"   # Hugging Face repo id
+    device: Literal["cuda", "cpu"] = "cuda"
+    dtype: str = "bfloat16"
+    quantization: Literal["none", "int8", "int4"] = "int8"  # bitsandbytes経由(VRAM 12〜16GB想定)
+    max_new_tokens: int = 200
+    prompt: str = "この画像の内容を日本語で詳しく、自然な文章で説明してください。"
+
+@dataclass
 class AppConfig:
     ssd_root: Path
     clip: ClipConfig          # name, pretrained, device, batch_size, max_wait_ms, warmup_batches
+    vlm: VlmConfig            # name, device, dtype, quantization, max_new_tokens, prompt(22章)
     vector_index: VectorIndexConfig  # backend, flat_max_vectors, hnsw_max_vectors,
                                      # migrate_chunk_size, checkpoint: VectorIndexCheckpointConfig
     pipeline: PipelineConfig  # reader_threads, feature_backend, feature_workers, queue_sizes
@@ -419,6 +487,35 @@ class MetadataDB:
         AUTOINCREMENTに任せる(基本設計書21.3章・21.5章)。"""
     def update_feature_result(self, file_id: int, phash: str, width: int,
                                height: int, exif: dict) -> None: ...
+    def update_caption(self, file_id: int, caption: str, model_name: str) -> None:
+        """[基本設計書22章、Phase6] VLMが生成した日本語説明文をfiles.caption_ja/
+        caption_model/caption_generated_atへ保存する。update_feature_resultと同じ
+        パターン。files_caption_fts(下記)への反映はDBトリガー任せで、ここでは
+        明示的に行わない。"""
+    def _backfill_caption_fts(self) -> None:
+        """[Rev.28、既存行がある状態からの移行バグ修正] __init__()から呼ぶ。
+        files_caption_ftsを既存DBに`CREATE VIRTUAL TABLE IF NOT EXISTS`で追加
+        しただけでは、既存行が索引側(files_caption_fts_data等)へ反映されない。
+        この状態でfiles_caption_auトリガーが未索引行に対して'delete'コマンドを
+        発行すると、FTS5が内部不整合を検出してsqlite3.DatabaseError: database
+        disk image is malformedになる(実ディスク破損ではない)。schema_metaの
+        'caption_fts_backfilled'フラグで一度だけ全件を索引へ反映する。"""
+    @dataclass
+    class ResolvedFile:
+        """resolve_original_fileの戻り値。errorが設定されている場合、
+        full_path/file_nameのどちらか・両方がNoneになることがある。"""
+        full_path: Path | None
+        file_name: str | None
+        drive_label: str | None
+        error: str | None  # None(成功)|"not_found"|"drive_not_connected"|"missing"
+    def resolve_original_file(self, file_id: int) -> ResolvedFile:
+        """[Phase6で切り出し] file_idから元ファイルの実パスを解決する。従来は
+        imgdb_gui/server.pyの_resolve_original_file()にのみ実装されていた
+        (「フルサイズを開く」「ダウンロード」用)ロジックを、CLIの`describe`
+        コマンド(8.8章・10.1章)からも使えるようMetadataDB側へ切り出した。
+        GUI側はHTTPExceptionへ、CLI側は終了コード+メッセージへ、それぞれ
+        errorの値を見て変換する(重複を排除しつつ、呼び出し側ごとの表現は
+        自由に保つ)。"""
     def set_status(self, file_id: int, status: str) -> None:
         """status='active'に遷移する場合はmissing_sinceをNULLへクリアする。
         status='missing'に遷移する場合はmissing_sinceを現在時刻で上書きする
@@ -557,6 +654,7 @@ class SearchQuery:
     vector: np.ndarray | None = None
     phash: str | None = None
     meta_filters: dict | None = None   # date_from/date_to, camera, drive_label, name_like,
+                                       # caption_like(基本設計書22章、Phase6)、
                                        # width/height/size(各値はcli.py _parse_range_exprの
                                        # 戻り値{"op1","val1","logic","op2","val2"}、10.1章参照)
     top_k: int = 30
@@ -583,6 +681,7 @@ class SearchResult:
     full_path: str | None           # 該当ドライブ/フォルダが接続中でなければNone(Rev.26、
                                      # MetadataDB.resolve_full_path()。drive_label_cache等と同様
                                      # 検索1回あたりでキャッシュしてN+1問い合わせを避ける)
+    caption_ja: str | None          # VLMで生成済みの日本語説明文。未生成ならNone(22章、Phase6)
 
 def run_vector_search(q: SearchQuery, index: VectorIndexBackend,
                        meta_db: MetadataDB) -> list[SearchResult]:
@@ -607,7 +706,11 @@ def run_meta_search(q: SearchQuery, meta_db: MetadataDB) -> list[SearchResult]:
     name_likeを含むすべてのmeta_filtersはANDで組み合わせられる(Rev.26以前は
     name_like指定時に他の項目が無視される不具合があった)。width/height/sizeは
     それぞれ_range_condition()を介して別次元同士はAND、同じ次元内の2条件は
-    cond["logic"]どおりAND/ORで結合する。"""
+    cond["logic"]どおりAND/ORで結合する。
+    caption_like(22章、Phase6)はfiles_caption_fts(trigram)をMATCHで使うが、
+    クエリが3文字未満の場合はtrigramの仕様上常に0件になるため、f.caption_ja LIKE
+    '%...%'へフォールバックする(この場合に限りFTSのマッチ順ではなく撮影日時の
+    新しい順になる)。"""
 
 def embed_query_text(text: str, cfg: ClipConfig) -> np.ndarray: ...
 def embed_query_image(path: Path, cfg: ClipConfig) -> np.ndarray:
@@ -1014,6 +1117,26 @@ def relocate_ssd_root(cfg: AppConfig, config_path: Path, dest: Path) -> None:
     へ中断信号を送る(GUIラッパー設計書参照)。"""
 ```
 
+### 8.8 caption/describe.py(基本設計書22章、Phase6)
+
+```python
+def generate_caption(image_path: Path, cfg: VlmConfig) -> str:
+    """image_pathの画像についてcfg.promptで指示した日本語説明文を生成する。
+    load_vlm_model(cfg)(8.1章)でモデル・プロセッサを取得し、
+    processor.apply_chat_template(...)でVLM向けのchat形式入力を組み立て、
+    model.generate()で生成する。入力トークン分を除いた生成部分のみをデコードして
+    返す。CLIからの単発呼び出し(describe --file-id、10.1章)を想定し、呼び出し
+    ごとにモデルをロードする(search text/image/similarコマンドと同じ流儀。
+    GUIから都度起動されるdescribeサブプロセスも同様)。頻繁な一括生成が
+    将来必要になった場合は、pipeline/embedding.py(8.4章)と同様の常駐ワーカー
+    プロセス化を検討するが、本リビジョンでは「選んだ1枚を都度生成」のみに
+    スコープを絞り、バッチ生成は対象外とする。"""
+```
+
+**VLMの選定**: Qwen2.5-VL/Qwen3-VL(Alibaba, Apache-2.0)は多言語instructionモデルで、日本語プロンプトにも素直に従い、`transformers`での統合が最も成熟している。既定モデルは`Qwen/Qwen3-VL-8B-Instruct`とする。より自然な日本語出力を優先する場合は、日本語ネイティブのVLMであるSarashina2-Vision(SB Intuitions)へ`model.vlm.name`の値だけ変更して切り替えられる(コード側は特定モデルに強く依存しない、`transformers`の`AutoProcessor`/`AutoModelForImageTextToText`相当のAPIで動かす)。GPU VRAM 12〜16GB程度を想定し、既定で`quantization: "int8"`(`transformers`の`BitsAndBytesConfig`経由)にして8B級モデルを載せる。VRAMがさらに厳しい場合は`model.vlm.name`を`Qwen/Qwen3-VL-4B-Instruct`に変更するだけで小さいモデルへ切替できる。
+
+**画像の入力元**: VLMへはCLIPのベクトルを再利用せず、画像ファイルを直接読み込む(CLIPの埋め込みとVLMのキャプション生成は完全に独立した処理)。`describe`コマンドは`MetadataDB.resolve_original_file()`(8.2章)で解決した元ファイルの実パスをそのまま渡す(サムネイル(6章、長辺256px)は使わない。VLMの入力解像度としては低すぎ、説明文の精度が落ちるため)。ドライブ/フォルダが未接続の場合はエラーとし、サムネイルへのフォールバックは行わない。
+
 ## 9. エラーハンドリング・ログ仕様
 
 ```python
@@ -1040,10 +1163,10 @@ class ReadOnlyModeError(ImgDBError): pass     # sharing.mode=="readonly"のconfi
 - `logging.handlers.RotatingFileHandler`相当でファイルサイズ上限(既定100MB)とバックアップ数(既定3)を設定し、長時間スキャン(累計23〜46時間)でのログ肥大化を防ぐ
 - 1ファイル単位の例外(CorruptImageError等)はWARNINGでパスと理由を記録し処理続行
 - 致命的例外はERRORでトレースバックを記録し、Writerのバッファをフラッシュしてaborted/failedへ
-- `GpuNotAvailableError`はCLIPモデルをロードする直前(load_clip_model()内)でのみ判定する遅延チェック。`drives`/`maintenance`/`backup`/`index status`/`status`等、CLIPを使わないコマンドでは判定自体が行われないため、GPU非搭載機でも支障なく動作する
+- `GpuNotAvailableError`はCLIPモデルをロードする直前(load_clip_model()内)でのみ判定する遅延チェック。`drives`/`maintenance`/`backup`/`index status`/`status`等、CLIPを使わないコマンドでは判定自体が行われないため、GPU非搭載機でも支障なく動作する。VLMモデルをロードする直前(load_vlm_model()内、8.1章)でも同じ例外クラスを再利用して同様に判定する(`describe`コマンドでのみ発生する)
 - `AlreadyRunningError`は処理開始前(パイプライン起動・インデックス移行・削除実行・移行コピー開始のいずれも始める前)に判定するため、ロック競合時はDB・faissインデックスへの書込みが一切発生しない状態で即座に終了する
 - `RelocationError`はコピー開始前(移行先検証)またはコピー完了後(整合性検証)のいずれかの境界でのみ判定し、コピーの最中に判定することはない。いずれの場合も移行元のconfig.yaml・DB・faissインデックスには一切書き込みが発生しない(8.7章のops/relocate.py参照)
-- `ReadOnlyModeError`(基本設計書21章)は`main()`がサブコマンドを解析した直後、処理を何も開始する前に一元的に判定する(個々のops/*.pyやハンドラ側では判定しない)。このため、読み取り専用プロファイルに対して書込み系コマンドを実行しても、DB・faissインデックス・config.yamlへの書込みは一切発生しない(終了コード7、10.1章)。終了コード6(`AlreadyRunningError`)とは独立した判定であり、両方に該当する状況は起こらない(読み取り専用プロファイルではこれらのコマンド自体が常に即時拒否されるため、ロック取得の機会自体が無い)。`sharing.mode == "collaborative"`はローカルで通常の書込みを行うプロファイルであり、このエラーの対象ではない(`"readonly"`のみが対象)
+- `ReadOnlyModeError`(基本設計書21章)は`main()`がサブコマンドを解析した直後、処理を何も開始する前に一元的に判定する(個々のops/*.pyやハンドラ側では判定しない)。このため、読み取り専用プロファイルに対して書込み系コマンドを実行しても、DB・faissインデックス・config.yamlへの書込みは一切発生しない(終了コード7、10.1章)。`describe`(基本設計書22章、Phase6)は`--write-db`指定時のみ書込み系として扱う(指定無しなら生成結果を表示するだけで、DBは変更しない読み取り専用操作のため)。終了コード6(`AlreadyRunningError`)とは独立した判定であり、両方に該当する状況は起こらない(読み取り専用プロファイルではこれらのコマンド自体が常に即時拒否されるため、ロック取得の機会自体が無い)。`sharing.mode == "collaborative"`はローカルで通常の書込みを行うプロファイルであり、このエラーの対象ではない(`"readonly"`のみが対象)
 - `sharing.mode == "collaborative"`を指定したプロファイルのローカルDBが21.3章のグローバルIDへ未移行の場合は、既存の`ConfigError`を再利用して起動直後に拒否する(新しい例外クラスは設けない。「設定と実体の不整合」という点で既存のConfigErrorの用途と同種のため)。`imgdb share publish`が21.4章の判定で競合を検出し、競合した分(`conflicting_hashes`)だけを除外して残りを公開・マージする場合(全てが競合して何も公開するものが無い場合を含む)は、エラーではなく正常な結果(終了コード3、10.1章)として扱う(scanの「一部スキップ」等、既存の終了コード3の用法と揃える)
 - `scan`・`config relocate-ssd`はいずれも起動直後に、Windows環境でのみ存在する`signal.SIGBREAK`を`signal.default_int_handler`(`Ctrl+C`=`SIGINT`受信時にPythonが内部で使う、`KeyboardInterrupt`を発生させる標準関数)へ割り当てる。対話シェルから直接実行した場合は何も変わらない(`Ctrl+C`は元からこの経路を通る)。GUIラッパー(`CREATE_NO_WINDOW`+`CREATE_NEW_PROCESS_GROUP`で起動したコンソールを持たないサブプロセス)が`CTRL_BREAK_EVENT`を送った場合も、これにより全く同じ`KeyboardInterrupt`経路(`scan`は8.3章の再開性保証、`config relocate-ssd`は8.7章の二段階ガード)へ合流する。`config relocate-ssd`は`SIGINT`(対話シェルでの誤操作防止、二段階)と`SIGBREAK`(GUIは確認ダイアログを経てから送るため即時)でガードの強さを区別する(8.7章のops/relocate.py参照)
 - GUIがCLIサブプロセスを起動する際は、`sys.executable`ではなく`sys._base_executable`(Python 3.12のvenv特有の中継バイナリ=venvlauncherを介さない実体のpython.exe)を直接起動する(`imgdb_gui/pyexec.py`)。`sys.executable`で起動すると中継バイナリがもう1段子プロセスを起動してしまい、`imgdb.cli`本体(≒SIGBREAKハンドラの登録先)が「孫」プロセスになってしまうため、GUIが`CREATE_NEW_PROCESS_GROUP`で直接起動したつもりの「子」プロセスへ`CTRL_BREAK_EVENT`を送っても、実際にSIGBREAKハンドラを持つ孫プロセスには届かない。
@@ -1098,7 +1221,9 @@ imgdb = "imgdb.cli:main"
 | drives rename | --drive-id, --label(新しい表示名) | 0=成功, 2=drive_id未登録またはラベル重複, 7=sharing.mode=="readonly"のプロファイルで実行 |
 | drives delete | --drive-id, --yes(無指定ならdry-runで対象件数のみ表示), --format table\|json(dry-run・実行結果の件数表示用) | 0=成功(dry-run含む), 2=drive_id未登録, 6=--yes指定時のみ、他の書込み操作が実行中, 7=--yes指定時のみ、sharing.mode=="readonly"のプロファイルで実行 |
 | scan --drive &lt;label&gt; または --drive-id &lt;id&gt; | --full(明示フルスキャン), --quiet(進捗1行表示を抑制) | 0=成功, 1=利用者によるCtrl+C中断, 2=--drive/--drive-idが未登録, 3=一部スキップあり, 4=ドライブ/フォルダ未接続, 5=GPU利用不可, 6=他の書込み操作が実行中, 7=sharing.mode=="readonly"のプロファイルで実行 |
-| search text/image/similar/dup/meta ◆ | --top-k, --after, --camera, --phash-threshold, --format table\|json(metaのみ追加で--name, --before, --drive-label, --width/--height/--size(範囲式、例: ">=72"・">=72 and <=144"・"<=72 or >=144"、--size はバイト単位)) | 0, 1, 2=search imageで指定した画像が存在しない/読み込めない、または--width/--height/--sizeの式が不正(argparseのArgumentTypeError), 5=GPU利用不可(text/image/similarのみ。dup/metaはCLIP不使用のため対象外) |
+| search text/image/similar/dup/meta ◆ | --top-k, --after, --camera, --phash-threshold, --format table\|json(metaのみ追加で--name, --caption(基本設計書22章、Phase6), --before, --drive-label, --width/--height/--size(範囲式、例: ">=72"・">=72 and <=144"・"<=72 or >=144"、--size はバイト単位)) | 0, 1, 2=search imageで指定した画像が存在しない/読み込めない、または--width/--height/--sizeの式が不正(argparseのArgumentTypeError), 5=GPU利用不可(text/image/similarのみ。dup/metaはCLIP不使用のため対象外) |
+| describe --file-id &lt;id&gt;(基本設計書22章、Phase6) | --write-db(指定時のみDBのcaption_ja等を更新する。無指定なら生成結果の表示のみ), --format table\|json | 0=成功, 1=file_id未登録、該当ドライブ/フォルダ未接続、またはファイル実体が見つからない, 5=GPU利用不可, 7=--write-db指定時のみ、sharing.mode=="readonly"のプロファイルで実行 |
+| model status/download/remove(基本設計書22.7章、Phase6) | --format table\|json。VLMモデルの重みファイルの状態確認・取得・削除(モデルをロードしないため、どのサブコマンドもGPU無し環境・GPU利用不可時でも実行できる。readonlyプロファイルでも、ローカル専用キャッシュ(8.1章)にのみ作用するため7で拒否しない) | 0=成功, 1=download/removeでネットワークエラー等 |
 | export --query-id --out | (検索結果のHTML出力。生成されたHTMLをブラウザで開く行為自体は人間が行うものであり、CLI一貫性の対象外とする) | 0, 1 |
 | maintenance check-consistency ◆ | --format table\|json | 0=問題なし, 3=問題検出(ログ参照) |
 | maintenance review-missing ◆ | --retention-days(既定はlifecycle.missing_retention_days), --format table\|json。**読み取り専用**、何も変更しない | 0 |
@@ -1118,7 +1243,7 @@ imgdb = "imgdb.cli:main"
 >
 > `config relocate-ssd`の終了コード1〜3はいずれも「移行元データは無傷」という点で共通する。1と2はコピー自体が始まらない、または始まってもconfig.yamlを切り替える前に止まるケース、3は利用者自身が明示的に(二段階Ctrl+Cガードを経て)中断したケースである。中断・失敗後にdestへ残った不完全なコピーは、同じ`--dest`で再実行すれば自動的に消去されて最初からやり直される(8.7章のops/relocate.py)。
 >
-> 終了コード7(`ReadOnlyModeError`、9章・基本設計書21章)は、`sharing.mode: "readonly"`のconfig.yamlに対して書込み系コマンド(drives register/rename/delete、scan、maintenance confirm-delete/gc-thumbnails/migrate-ids、index migrate、config relocate-ssd、share publish)を実行した場合に、処理を一切開始せず即座に返す。`backup run`・`drives list`・`search *`・`maintenance check-consistency`/`review-missing`・`index status`・`status`・`licenses`・`config validate`は読み取り専用操作であり、`sharing.mode`の値に関わらず常に実行できる。終了コード6(多重起動)とは独立した判定であり、両方に該当する状況は起こらない(読み取り専用プロファイルではこれらのコマンド自体が常に即時拒否されるため、ロック取得の機会自体が無い)。`share checkout`はそもそも`"readonly"`プロファイルに対する操作ではないため終了コード7の対象に含めない。
+> 終了コード7(`ReadOnlyModeError`、9章・基本設計書21章)は、`sharing.mode: "readonly"`のconfig.yamlに対して書込み系コマンド(drives register/rename/delete、scan、maintenance confirm-delete/gc-thumbnails/migrate-ids、index migrate、config relocate-ssd、share publish、describe --write-db(基本設計書22章、Phase6))を実行した場合に、処理を一切開始せず即座に返す。`describe`は`--write-db`を指定しない限りこの対象に含まれない(表示のみの読み取り専用操作のため)。`backup run`・`drives list`・`search *`・`maintenance check-consistency`/`review-missing`・`index status`・`status`・`licenses`・`config validate`は読み取り専用操作であり、`sharing.mode`の値に関わらず常に実行できる。終了コード6(多重起動)とは独立した判定であり、両方に該当する状況は起こらない(読み取り専用プロファイルではこれらのコマンド自体が常に即時拒否されるため、ロック取得の機会自体が無い)。`share checkout`はそもそも`"readonly"`プロファイルに対する操作ではないため終了コード7の対象に含めない。
 >
 > 終了コード3は`share publish`では「collaborativeモードで公開直前に競合を検出し、競合した分(`conflicting_hashes`)だけを取り込まずに除外した」ことを示す(21.4章)。除外されなかった分は正常に公開・自動マージされる(全ての差分が競合した場合のみ、公開するものが無いため共有先は変更されない)。いずれもエラーではなく、他の誰かが同じ対象を先に公開していたという正常な結果である。
 
@@ -1148,10 +1273,23 @@ imgdb = "imgdb.cli:main"
          "score": 0.8732, "rel_path": "2020\\summer\\IMG_001.jpg", "drive_label": "HDD-01",
          "drive_id": 1, "exif_taken_at": "2020-07-15T10:22:00", "width": 4032,
          "height": 3024, "size_bytes": 5242880, "duplicate_count": 0,
-         "full_path": "D:\\2020\\summer\\IMG_001.jpg"}
+         "full_path": "D:\\2020\\summer\\IMG_001.jpg", "caption_ja": null}
     ],
     "count": 30
 }
+
+# describe --file-id <id> --format json(基本設計書22章、Phase6。--write-db未指定でも同じ形式)
+{"file_id": 12345, "caption_ja": "海辺で犬が走っている写真です。",
+ "model": "Qwen/Qwen3-VL-8B-Instruct", "written": true}
+
+# model status --format json(基本設計書22.7章、Phase6)
+{"name": "Qwen/Qwen3-VL-8B-Instruct", "downloaded": true, "size_bytes": 17757827072}
+
+# model download --format json(基本設計書22.7章、Phase6。ダウンロード後のstatusと同形式)
+{"name": "Qwen/Qwen3-VL-8B-Instruct", "downloaded": true, "size_bytes": 17757827072}
+
+# model remove --format json(基本設計書22.7章、Phase6。removedは呼び出し時点でダウンロード済みだったか)
+{"name": "Qwen/Qwen3-VL-8B-Instruct", "removed": true, "size_bytes": 17757827072}
 
 # drives list --format json
 {"drives": [{"drive_id": 1, "label": "HDD-01", "volume_guid": "{...}", "subpath": "",
@@ -1192,6 +1330,8 @@ imgdb = "imgdb.cli:main"
 - paths.ssd_root: 存在するディレクトリであること。無ければ初回起動時に作成を促す
 - model.clip.name / pretrained: open_clip.list_pretrained() に含まれる組み合わせであること。この検証はload_config()では行わず、load_clip_model()が実際にモデルをロードする直前に行う(8.1章。CLIPを使わないコマンドでopen_clip/torchのimportを強制しないため)
 - model.clip.device は `"cuda"` または `"cpu"` のいずれかであること(それ以外はConfigError)。実際のGPU利用可否チェックも同様にload_clip_model()が呼ばれた時点で判定する遅延チェック方式とする(9章参照)
+- model.vlm.device は `"cuda"` または `"cpu"` のいずれかであること(それ以外はConfigError。基本設計書22章、Phase6)。model.clip.deviceと同様、実際のGPU利用可否チェックはload_vlm_model()が呼ばれた時点で判定する遅延チェック方式とする
+- model.vlm.quantization は `"none"`・`"int8"`・`"int4"` のいずれかであること(それ以外はConfigError。既定`"int8"`)
 - vector_index.thresholds.flat_max_vectors < hnsw_max_vectors であること
 - vector_index.migrate_chunk_size は正の整数であること(既定100,000)
 - vector_index.checkpoint.growth_ratio は0より大きく1以下であること(既定0.02、8.1章)
@@ -1338,3 +1478,6 @@ flowchart LR
 - **Rev.24**: 経験豊富なプロジェクトマネジメント経験者の視点での第三者レビュー(基本設計書21章Rev.8)を受け、Rev.23の実装方針を以下のとおり見直した。**本リビジョンも方針確定のみであり、実装はまだ行っていない。** (1) 衝突検出(ソルト再計算)を移行ツール専用の処理から、`db/metadata.py`の共通関数`compute_drive_id`/`compute_file_id`へ切り出し、移行済みDBの`register_drive`/`insert_file`(8.2章)・`migrate_ids`(8.7章)の全てがこれを使う恒常的な仕組みに変更した。(2) 公開直前の差分計算を、曖昧だった「`scan_sessions`集計、またはローカル基準スナップショットとの比較」という両論併記から、チェックアウト/公開成功時点の軽量な基準テーブル`checkout_baseline_files`/`checkout_baseline_drives`(8.1章、thumbnails.dbは複製しない)との比較に一本化した。(3) 公開履歴(`history/`)を単一の追記ログから版番号ごとの排他的新規作成ファイルへ変更し、新設の`claim_seq()`(8.7章)に一本化した。`checkout_share()`の「最初の参加者」判定も特別扱いをやめ、claim_seqによる版番号1の確保という同じ経路に統一し、チェックアウト時に残っていたtest-and-set的な競合窓を解消した。(4) `check_and_merge()`の競合解決を、`conflicting_hashes`を実際に使った部分マージ(`action="partial_merge"`)に変更し、重なった`content_hash`だけを除外して残りは公開・マージするようにした(全差分が重なる場合のみ何も公開されない)。(5) 版番号確定の残存競合(クラウド同期フォルダ向け)のタイブレークを、`published_at`のようなウォールクロックから`publisher_id`の文字列比較のような決定的な基準へ変更した。(6) 公開後の再確認までの待機時間を`sharing.publish_recheck_delay_seconds`(既定10.0秒、8.1章・11章)としてconfig.yamlに明示した。9章・10.1章の終了コード3の説明、12章のテスト計画をいずれも上記に合わせて更新した。GUIラッパー側の詳細はGUIラッパー設計書Rev.24を参照。
 - **Rev.25**: Rev.22〜24で確定した方針に基づき、imgdbパッケージ(CLI本体)側の実装を完了した。本章全体(3章のスキーマ・8.1章・8.2章・8.7章・9章・10.1章・11章・12章)から「計画」「現時点では未実装」の記述を外し、実装済みの仕様として記述し直した。実装にあたり、本文の方針から以下の2点を変更した: (1) `claim_seq()`(8.7章)は、21.4章・本章Rev.24時点では「一時ファイルへ書いてから`os.replace`を試みる」としていたが、renameは「既に存在すれば失敗する」という排他性を保証しないため、`os.open(path, os.O_CREAT|os.O_EXCL|os.O_WRONLY)`による直接の新規作成に変更した(8.7章)。(2) `migrate_ids()`(8.7章)が、直前の`scan`がインデックスのチェックポイント前に中断していた場合に`vectors.wal`(未チェックポイント分のベクトルを保持する書き込み先行ログ、`scan/runner.py`は次回`scan`開始時にのみこれを再生する)を移行対象に含めていなかった欠陥を実装レビューで発見し、移行前にWALを旧インデックスへ再生してから`iter_reconstruct`する処理と、移行成功後にWALを空へ戻す処理を追加して解決した(8.7章)。また、ドキュメント化が本文に欠けていた以下の実装詳細を追記した: `checkout_share()`の署名に`config_path`引数(呼び出し元のconfig.yaml自身のパス)が必要であること、`MergeDecision`データクラスの定義(`claimed_seq`・`publish_file_ids`・`publish_drive_ids`)、collaborativeモードでの実際の書き出し手順(「スクラッチマージ」、`_write_merged_snapshot()`)、スナップショットを別ディレクトリへコピーした後に`vector_index_state.index_file_path`を書き換える`_rewrite_index_file_path()`(いずれも8.7章)。新規23件のテスト(`tests/test_global_ids.py`・`tests/test_idmigrate.py`・`tests/test_sharing_config.py`・`tests/test_share.py`・`tests/test_cli_sharing.py`)を追加し、既存分を含め全テストが通ることを確認した。GUIラッパー側(GUIラッパー設計書12章)は本リビジョンの対象外で未着手のまま残っている。基本設計書Rev.9・CLI取扱説明書Rev.15を参照。
 - **Rev.26**: 「検索結果にファイルのフルパスも表示してほしい」「メタデータ検索で画像の縦横のドット数・ファイルサイズをそれぞれ以上/以下で絞り込みたい」という要望を受け対応した。`MetadataDB.resolve_full_path(drive_id, rel_path, cache=None)`(8.2章)を新設し、`resolve_drive_root`で該当ドライブ/フォルダが接続中と判定できた場合のみ絶対パス文字列を返す(未接続時はNone、呼び出し側はrel_path+drive_labelで代替表示する)。`SearchResult`(8.6章)に`size_bytes`・`full_path`を追加し、`_to_result()`は`drive_label_cache`等と同様の検索1回あたりのキャッシュ(`full_path_cache`)を使ってN+1問い合わせを避ける。`search meta`(10.1章)に`--width`/`--height`/`--size`(`--size`のみバイト単位)を追加した。いずれも範囲式(`cli.py _parse_range_expr`、正規表現で検証)を受け取り、単一条件(`">=72"`)のほか、`and`で両条件を満たす行(範囲の内側、例: `">=72 and <=144"`)、`or`でいずれかを満たす行(範囲の外側、例: `"<=72 or >=144"`。`and`では表現できないためGUI側の「以上/以下」選択肢に`or`も用意する根拠になった)を指定できる。`run_meta_search()`(8.6章)に新設した`_range_condition()`がこれをSQLへ変換する(`op1`/`op2`は正規表現で`">="`/`"<="`の2値に限定済みのため、そのままSQLへ埋め込んでも injection の懸念はない)。当初`--width-min`/`--width-max`方式(AND専用)で実装したが、利用者からのフィードバックで「範囲の外側」を指定する手段が無いこと、2つの入力欄のどちらが以上/以下かが分かりにくいことが判明し、本リビジョン内で範囲式方式に改めた(CLIフラグの変更を伴うため、GUIラッパー設計書Rev.27時点の実装からは置き換えとなる)。あわせて、`run_meta_search()`が`--name`(name_like)指定時に他の条件(`--camera`/`--after`/`--before`/`--drive-label`)を無視していた不具合(利用者向け説明文は「組み合わせられる」としていたため、実装側の不備と判断)を修正し、name_likeを含むすべての条件がANDで組み合わせられるようにした。GUIラッパー側の詳細はGUIラッパー設計書Rev.27を参照。
+- **Rev.27**: 「構築した画像特徴量のDBを利用して、選んだ画像の説明文を日本語で生成したい」という要望(基本設計書22章・Phase6)を受け対応した。CLIP検索とは独立した新しいモデル種別(VLM)として`VlmConfig`(8.1章、既定`Qwen/Qwen3-VL-8B-Instruct`・`quantization: "int8"`)・`load_vlm_model()`を追加し、`caption/describe.py`(新設、8.8章)の`generate_caption()`が画像ファイルを直接読み込んで日本語の説明文を生成する(CLIPの埋め込みは再利用しない)。`files`テーブルに`caption_ja`/`caption_model`/`caption_generated_at`列と、trigramトークナイザによる専用FTS5テーブル`files_caption_fts`(3章)を追加し、`MetadataDB.update_caption()`・`resolve_original_file()`(8.2章、GUIの`_resolve_original_file()`から切り出し共通化)を新設した。CLIに`imgdb describe --file-id <id> [--write-db]`(10.1章)を追加し、`--write-db`指定時のみ書込み系コマンドとして`sharing.mode=="readonly"`で拒否する(終了コード7)。`search meta`に`--caption`を追加し、`run_meta_search()`(8.6章)は3文字以上ならFTS、未満ならLIKEへフォールバックする(trigramは3文字未満のMATCHで常に0件を返す仕様のため)。GUIラッパー側の詳細はGUIラッパー設計書Rev.28を参照。
+- **Rev.28**: 実機検証で、既に92,686件のファイルが登録済みの本番DBに対して`describe --write-db`を実行すると、ファイルを問わず`sqlite3.DatabaseError: database disk image is malformed`になる不具合が見つかった(実ディスクの物理破損ではない)。原因は、`files_caption_fts`(Rev.27で追加)を既存DBに対して`CREATE VIRTUAL TABLE IF NOT EXISTS`で追加しただけでは既存行が索引側(`files_caption_fts_data`等)へ反映されず、この状態で`files_caption_au`トリガーが未索引の行に対して`'delete'`コマンドを発行してFTS5が内部不整合を検出していたため。`MetadataDB.__init__()`に`_backfill_caption_fts()`(8.2章)を追加し、`schema_meta`のフラグで一度だけ既存行を索引へ反映するようにした。既存行がある状態からの移行を再現する回帰テスト(`tests/test_metadata_db.py::test_migration_backfills_caption_fts_for_preexisting_rows`)を追加した。
+- **Rev.29**: 「VLMモデルファイルは常用しないこともあるので、必要な時にGUI/CLIからダウンロード・削除できるようにしたい」という要望(基本設計書22.7章)を受け対応した。`imgdb/config.py`に`vlm_cache_info()`・`download_vlm_model()`・`remove_vlm_model()`(8.1章、いずれも`huggingface_hub`のキャッシュAPIのみを使い、モデルをロードしない)を追加し、CLIに`imgdb model status/download/remove`(10.1章・10.3章)を新設した。GUIラッパー側の詳細はGUIラッパー設計書Rev.29を参照。

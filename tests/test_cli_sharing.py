@@ -50,6 +50,22 @@ def test_readonly_mode_blocks_write_but_not_read_commands(tmp_path):
     assert json.loads(out)["drives"] == []
 
 
+def test_readonly_mode_blocks_describe_write_db_but_allows_plain_describe(tmp_path):
+    """Phase6。describe --write-dbはDBを書き換えるため通常の書込み系コマンドと同様に
+    readonlyでブロックされるが、--write-db無し(表示のみ)はブロックされない。
+    file_id=1は存在しないため、ブロックされない場合はfile_id_not_found(rc=1)で
+    終わる(VLM/モデルの読込みは一切発生しない)。"""
+    ssd_root = tmp_path / "ssd"
+    ssd_root.mkdir()
+    config_path = _write_config(tmp_path, "ro", ssd_root, "sharing:\n  mode: readonly\n")
+
+    rc, out, err = _run(config_path, "describe", "--file-id", "1", "--write-db")
+    assert rc == 7, (out, err)
+
+    rc, out, err = _run(config_path, "describe", "--file-id", "1")
+    assert rc != 7, (out, err)
+
+
 def test_migrate_ids_is_idempotent_via_cli(tmp_path):
     ssd_root = tmp_path / "ssd"
     ssd_root.mkdir()

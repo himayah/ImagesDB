@@ -265,3 +265,139 @@ def test_files_fts_sync(db, tmp_path):
     db.insert_file(drive_id, "beach_photo.jpg", stat, "blake3:x", None)
     rows = db.conn.execute("SELECT rowid FROM files_fts WHERE files_fts MATCH 'beach'").fetchall()
     assert len(rows) == 1
+
+
+def test_update_caption_and_caption_fts_sync(db, tmp_path):
+    """Phase6。update_caption()でcaption_ja等が更新され、files_caption_fts(trigram)
+    で日本語の説明文が全文検索できることを確認する(files_ftsと同様のトリガー同期)。"""
+    drive_id = db.register_drive("{g}", "D", 1)
+    stat = make_stat(tmp_path, "dog.jpg")
+    fid = db.insert_file(drive_id, "dog.jpg", stat, "blake3:dog", None)
+
+    row = db.get_file(fid)
+    assert row.caption_ja is None
+
+    db.update_caption(fid, "海辺で犬が走っている写真です。", "Qwen/Qwen3-VL-8B-Instruct")
+    row = db.get_file(fid)
+    assert row.caption_ja == "海辺で犬が走っている写真です。"
+    assert row.caption_model == "Qwen/Qwen3-VL-8B-Instruct"
+    assert row.caption_generated_at is not None
+
+    # trigramトークナイザは3文字未満のクエリでは常に0件になる仕様のため、3文字以上で確認する
+    rows = db.conn.execute("SELECT rowid FROM files_caption_fts WHERE files_caption_fts MATCH '海辺で'").fetchall()
+    assert len(rows) == 1
+
+    # 再スキャンで内容が変化した場合、古い説明文は無効なのでクリアされる(phashと同様)
+    db.update_file_modified(fid, stat, "blake3:dog-changed", None)
+    row = db.get_file(fid)
+    assert row.caption_ja is None
+    assert row.caption_model is None
+
+
+def test_migration_adds_caption_columns_to_old_schema(tmp_path):
+    """caption_ja等の追加前に作られたDB(CREATE TABLE IF NOT EXISTSだけでは既存の
+    filesテーブルに新カラムが追加されないため)でも、開き直すだけでALTER TABLEにより
+    追従できることを確認する(files_totalと同じマイグレーションパターン)。"""
+    import sqlite3
+
+    path = tmp_path / "metadata.db"
+    conn = sqlite3.connect(str(path))
+    conn.execute(
+        "CREATE TABLE files (file_id INTEGER PRIMARY KEY AUTOINCREMENT, "
+        "drive_id INTEGER NOT NULL, rel_path TEXT NOT NULL, file_name TEXT NOT NULL, ext TEXT, "
+        "size_bytes INTEGER NOT NULL, mtime_utc TEXT NOT NULL, content_hash TEXT NOT NULL, "
+        "canonical_file_id INTEGER, phash TEXT, width INTEGER, height INTEGER, "
+        "exif_taken_at TEXT, exif_camera TEXT, exif_json TEXT, "
+        "status TEXT NOT NULL DEFAULT 'active', missing_since TEXT, "
+        "vector_synced INTEGER NOT NULL DEFAULT 0, "
+        "created_at TEXT NOT NULL, updated_at TEXT NOT NULL, UNIQUE(drive_id, rel_path))"
+    )
+    conn.commit()
+    conn.close()
+
+    with MetadataDB(path) as reopened:
+        drive_id = reopened.register_drive("{g}", "D", 1)
+        stat = make_stat(tmp_path)
+        fid = reopened.insert_file(drive_id, "a.jpg", stat, "blake3:abc", None)
+        reopened.update_caption(fid, "テストの説明文です。", "test-model")
+        assert reopened.get_file(fid).caption_ja == "テストの説明文です。"
+
+
+def test_migration_backfills_caption_fts_for_preexisting_rows(tmp_path):
+    """caption_ja等・files_caption_fts追加前から行が入っていたDB(本番相当。files_fts
+    自体は以前から存在し正しく同期済みという状態を再現する)を開き直すケース。
+    CREATE VIRTUAL TABLE IF NOT EXISTSは既存行を索引側(files_caption_fts_data等)へ
+    反映しないため、バックフィルせずにいるとfiles_caption_auトリガーの'delete'
+    コマンドが未索引行を削除しようとしてsqlite3.DatabaseError: database disk image
+    is malformedになる(実機のdescribe --write-dbで発覚した不具合の再現)。"""
+    import sqlite3
+
+    path = tmp_path / "metadata.db"
+    conn = sqlite3.connect(str(path))
+    conn.executescript(
+        """
+        CREATE TABLE drives (
+            drive_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            volume_guid TEXT NOT NULL UNIQUE,
+            volume_serial TEXT, label TEXT, capacity_bytes INTEGER,
+            first_seen_at TEXT NOT NULL, last_seen_at TEXT, notes TEXT
+        );
+        CREATE TABLE files (
+            file_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            drive_id INTEGER NOT NULL, rel_path TEXT NOT NULL, file_name TEXT NOT NULL, ext TEXT,
+            size_bytes INTEGER NOT NULL, mtime_utc TEXT NOT NULL, content_hash TEXT NOT NULL,
+            canonical_file_id INTEGER, phash TEXT, width INTEGER, height INTEGER,
+            exif_taken_at TEXT, exif_camera TEXT, exif_json TEXT,
+            status TEXT NOT NULL DEFAULT 'active', missing_since TEXT,
+            vector_synced INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL, updated_at TEXT NOT NULL, UNIQUE(drive_id, rel_path)
+        );
+        -- files_fts(ファイル名検索)はPhase6より前から存在し、正しく同期済みという
+        -- 本番相当の状態を作る(files_caption_ftsだけが後から追加された状態の再現)。
+        CREATE VIRTUAL TABLE files_fts USING fts5(file_name, rel_path,
+            content='files', content_rowid='file_id');
+        CREATE TRIGGER files_ai AFTER INSERT ON files BEGIN
+            INSERT INTO files_fts(rowid, file_name, rel_path)
+            VALUES (new.file_id, new.file_name, new.rel_path);
+        END;
+        CREATE TRIGGER files_ad AFTER DELETE ON files BEGIN
+            INSERT INTO files_fts(files_fts, rowid, file_name, rel_path)
+            VALUES ('delete', old.file_id, old.file_name, old.rel_path);
+        END;
+        CREATE TRIGGER files_au AFTER UPDATE ON files BEGIN
+            INSERT INTO files_fts(files_fts, rowid, file_name, rel_path)
+            VALUES ('delete', old.file_id, old.file_name, old.rel_path);
+            INSERT INTO files_fts(rowid, file_name, rel_path)
+            VALUES (new.file_id, new.file_name, new.rel_path);
+        END;
+        INSERT INTO drives(volume_guid, label, capacity_bytes, first_seen_at)
+          VALUES ('{g}', 'D', 1, '2025-01-01T00:00:00');
+        -- files_aiトリガー経由でfiles_ftsにも正しく同期される(本番相当)
+        INSERT INTO files(drive_id, rel_path, file_name, size_bytes, mtime_utc, content_hash,
+                           created_at, updated_at)
+          VALUES (1, 'a.jpg', 'a.jpg', 1, '2025-01-01T00:00:00', 'blake3:x',
+                  '2025-01-01T00:00:00', '2025-01-01T00:00:00');
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    with MetadataDB(path) as reopened:
+        fid = reopened.conn.execute("SELECT file_id FROM files").fetchone()["file_id"]
+        reopened.update_caption(fid, "テストの説明文です。", "test-model")
+        assert reopened.get_file(fid).caption_ja == "テストの説明文です。"
+
+
+def test_resolve_original_file(db, tmp_path):
+    """GUIの「フルサイズを開く」・CLIのdescribeで共通利用するresolve_original_fileの
+    成功/各エラー経路(Phase6で切り出し)。"""
+    drive_id = db.register_drive("{00000000-0000-0000-0000-000000000000}", "D", 1)
+    stat = make_stat(tmp_path, "a.jpg")
+    fid = db.insert_file(drive_id, "a.jpg", stat, "blake3:abc", None)
+
+    assert db.resolve_original_file(999999).error == "not_found"
+
+    # 接続されていない(未知の)volume_guidなので、ドライブ未接続として扱われる
+    resolved = db.resolve_original_file(fid)
+    assert resolved.error == "drive_not_connected"
+    assert resolved.drive_label == "D"

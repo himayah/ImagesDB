@@ -140,3 +140,33 @@ def test_run_meta_search_combines_name_like_with_other_filters(db, tmp_path):
 
     q = SearchQuery(meta_filters={"name_like": "photo", "camera": "Canon"}, top_k=10)
     assert [r.rel_path for r in run_meta_search(q, db)] == ["photo_canon.jpg"]
+
+
+def test_run_meta_search_filters_by_caption_like(db, tmp_path):
+    """Phase6。VLMが生成した日本語説明文(caption_ja)に対するtrigram全文検索
+    (3文字以上のクエリ)。"""
+    drive_id = db.register_drive("{g}", "D", 1)
+
+    dog_id = db.insert_file(drive_id, "a.jpg", make_stat(tmp_path, "a.jpg"), "blake3:dog", None)
+    db.update_caption(dog_id, "海辺で犬が走っている写真です。", "test-model")
+    cat_id = db.insert_file(drive_id, "b.jpg", make_stat(tmp_path, "b.jpg"), "blake3:cat", None)
+    db.update_caption(cat_id, "部屋の中で猫が眠っている写真です。", "test-model")
+
+    q = SearchQuery(meta_filters={"caption_like": "海辺で"}, top_k=10)
+    results = run_meta_search(q, db)
+    assert [r.rel_path for r in results] == ["a.jpg"]
+    assert results[0].caption_ja == "海辺で犬が走っている写真です。"
+
+
+def test_run_meta_search_caption_like_falls_back_to_like_for_short_queries(db, tmp_path):
+    """trigramトークナイザは3文字未満のMATCH問い合わせで常に0件を返す仕様のため、
+    1〜2文字の検索語(日本語では珍しくない)はLIKEへフォールバックする(meta_search.py)。"""
+    drive_id = db.register_drive("{g}", "D", 1)
+
+    dog_id = db.insert_file(drive_id, "a.jpg", make_stat(tmp_path, "a.jpg"), "blake3:dog", None)
+    db.update_caption(dog_id, "海辺で犬が走っている写真です。", "test-model")
+    cat_id = db.insert_file(drive_id, "b.jpg", make_stat(tmp_path, "b.jpg"), "blake3:cat", None)
+    db.update_caption(cat_id, "部屋の中で猫が眠っている写真です。", "test-model")
+
+    q = SearchQuery(meta_filters={"caption_like": "犬"}, top_k=10)
+    assert [r.rel_path for r in run_meta_search(q, db)] == ["a.jpg"]

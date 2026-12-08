@@ -58,6 +58,9 @@ class FileRecord:
     status: str
     missing_since: str | None
     vector_synced: int
+    caption_ja: str | None
+    caption_model: str | None
+    caption_generated_at: str | None
     created_at: str
     updated_at: str
 
@@ -77,6 +80,17 @@ class DriveRecord:
     first_seen_at: str
     last_seen_at: str | None
     notes: str | None
+
+
+@dataclass
+class ResolvedFile:
+    """resolve_original_fileの戻り値(GUI「フルサイズを開く」「ダウンロード」とCLI
+    `describe`で共通、Phase6)。errorが設定されている場合、full_path/file_nameの
+    どちらか・両方がNoneになることがある。"""
+    full_path: Path | None
+    file_name: str | None
+    drive_label: str | None
+    error: str | None  # None(成功) | "not_found" | "drive_not_connected" | "missing"
 
 
 @dataclass
@@ -104,7 +118,40 @@ class MetadataDB:
             self.conn.execute("ALTER TABLE scan_sessions ADD COLUMN files_total INTEGER")
         except sqlite3.OperationalError:
             pass  # 既に存在する(新規作成したDBではCREATE TABLE側で既に定義済み)
+        # 【VLM説明文生成(Phase6)で追加】同様にCREATE TABLE IF NOT EXISTSは既存のfiles
+        # テーブルには効かないため、旧スキーマのDBにも列を反映する。
+        for column_sql in (
+            "ALTER TABLE files ADD COLUMN caption_ja TEXT",
+            "ALTER TABLE files ADD COLUMN caption_model TEXT",
+            "ALTER TABLE files ADD COLUMN caption_generated_at TEXT",
+        ):
+            try:
+                self.conn.execute(column_sql)
+            except sqlite3.OperationalError:
+                pass  # 既に存在する(新規作成したDBではCREATE TABLE側で既に定義済み)
+        self._backfill_caption_fts()
         self._migrate_drives_subpath()
+
+    def _backfill_caption_fts(self) -> None:
+        """【VLM説明文生成(Phase6)で追加】files_caption_ftsは既存DBに対してCREATE
+        VIRTUAL TABLE IF NOT EXISTSで追加しただけでは、既存行が索引側
+        (files_caption_fts_data等)へ反映されない。この状態でfiles_caption_auトリガーが
+        未索引の行に対して'delete'コマンドを発行すると、FTS5が内部不整合を検出して
+        sqlite3.DatabaseError: database disk image is malformedを返す(実ディスク破損
+        ではないが、既存行が1件でも残っているとdescribe --write-dbが必ず失敗する)。
+        schema_metaのフラグで一度だけ既存行を索引へ反映する。"""
+        row = self.conn.execute(
+            "SELECT value FROM schema_meta WHERE key = 'caption_fts_backfilled'"
+        ).fetchone()
+        if row is not None and row["value"] == "1":
+            return
+        self.conn.execute(
+            "INSERT INTO files_caption_fts(rowid, caption_ja) SELECT file_id, caption_ja FROM files"
+        )
+        self.conn.execute(
+            "INSERT INTO schema_meta(key, value) VALUES ('caption_fts_backfilled', '1') "
+            "ON CONFLICT(key) DO UPDATE SET value = '1'"
+        )
 
     def _migrate_drives_subpath(self) -> None:
         """【フォルダ指定スキャン対応で追加】drives.subpathが無い旧スキーマのDB(試運転中に
@@ -267,6 +314,23 @@ class MetadataDB:
                 cache[drive_id] = root
         return str(root / rel_path) if root is not None else None
 
+    def resolve_original_file(self, file_id: int) -> ResolvedFile:
+        """file_idから元ファイルの実パスを解決する(GUI「フルサイズを開く」「ダウンロード」
+        ・CLI `describe`で共通のロジック、Phase6で切り出し)。該当ドライブ/フォルダが
+        接続されていない場合・実体が見つからない場合は、呼び出し側がerrorを見て
+        それぞれ分かりやすいメッセージを組み立てる。"""
+        row = self.get_file(file_id)
+        if row is None:
+            return ResolvedFile(None, None, None, "not_found")
+        drive = self.get_drive_by_id(row.drive_id)
+        root = self.resolve_drive_root(drive.volume_guid, drive.subpath) if drive else None
+        if root is None:
+            return ResolvedFile(None, row.file_name, drive.label if drive else None, "drive_not_connected")
+        full_path = root / row.rel_path
+        if not full_path.exists():
+            return ResolvedFile(full_path, row.file_name, drive.label, "missing")
+        return ResolvedFile(full_path, row.file_name, drive.label, None)
+
     def list_drives(self) -> list[DriveRecord]:
         rows = self.conn.execute("SELECT * FROM drives ORDER BY drive_id").fetchall()
         return [DriveRecord(**{k: r[k] for k in r.keys()}) for r in rows]
@@ -389,7 +453,9 @@ class MetadataDB:
         以前の特徴量(phash/vector_synced)はいったんクリアする(再計算が必要なため)。"""
         self.conn.execute(
             "UPDATE files SET size_bytes = ?, mtime_utc = ?, content_hash = ?, "
-            "canonical_file_id = ?, phash = NULL, vector_synced = 0, updated_at = ? WHERE file_id = ?",
+            "canonical_file_id = ?, phash = NULL, vector_synced = 0, "
+            "caption_ja = NULL, caption_model = NULL, caption_generated_at = NULL, "
+            "updated_at = ? WHERE file_id = ?",
             (stat.st_size, dt.datetime.fromtimestamp(stat.st_mtime, dt.timezone.utc).isoformat(),
              content_hash, canonical_file_id, _now(), file_id),
         )
@@ -402,6 +468,15 @@ class MetadataDB:
             "exif_camera = ?, exif_json = ?, vector_synced = 1, updated_at = ? WHERE file_id = ?",
             (phash, width, height, exif.get("taken_at"), exif.get("camera"),
              json.dumps(exif, ensure_ascii=False), _now(), file_id),
+        )
+
+    def update_caption(self, file_id: int, caption: str, model_name: str) -> None:
+        """VLMが生成した日本語説明文を保存する(Phase6)。update_feature_resultと同様の
+        パターン。files_caption_ftsへの反映はfiles_caption_auトリガーに任せる。"""
+        self.conn.execute(
+            "UPDATE files SET caption_ja = ?, caption_model = ?, caption_generated_at = ?, "
+            "updated_at = ? WHERE file_id = ?",
+            (caption, model_name, _now(), _now(), file_id),
         )
 
     def set_status(self, file_id: int, status: str) -> None:
