@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+import dataclasses
 import os
 import tempfile
 from contextlib import suppress
@@ -48,6 +49,87 @@ class VlmConfig:
     quantization: Literal["none", "int8", "int4"] = "int8"
     max_new_tokens: int = 200
     prompt: str = "この画像の内容を日本語で詳しく、自然な文章で説明してください。"
+
+
+@dataclass(frozen=True)
+class VlmModelPreset:
+    """[Phase6拡張] CLI `model list`・GUI設定画面のVLM選択UIで提示する既知モデルの
+    1件。disk_gb/vram_gbはHugging Faceのモデルカード・公開済み量子化版のファイルサイズ
+    から得た概算値であり、実際の値はtransformers/bitsandbytesのバージョンや実行環境に
+    よって変動する(ダウンロード前の判断材料としての目安)。vram_gbのキーはVlmConfig.
+    quantizationと同じ "none"/"int8"/"int4"。"""
+    repo_id: str
+    label: str
+    params_b: float
+    vision_encoder: str
+    note: str
+    disk_gb: float
+    vram_gb: dict[str, float]
+
+
+# CLIPと相性の良い(=CLIP系のビジョンエンコーダを採用した、またはCLIPの後継である
+# SigLIP系を採用した)VLMと、現行の既定モデル(Qwen3-VL系)の軽量/重量バリエーションを
+# 候補として用意する。describe.py・load_vlm_model()はtransformersの
+# AutoModelForImageTextToText/AutoProcessor + chat_template方式で動かす前提のため、
+# ここには公式にその経路で動作する(trust_remote_code不要の)モデルのみを入れる。
+VLM_MODEL_PRESETS: tuple[VlmModelPreset, ...] = (
+    VlmModelPreset(
+        repo_id="Qwen/Qwen3-VL-2B-Instruct",
+        label="Qwen3-VL-2B-Instruct",
+        params_b=2.0,
+        vision_encoder="Qwen3-VL専用ビジョンエンコーダ",
+        note="最軽量。VRAMが少ないGPUでも動かしやすいが、説明文の精度は8B版に劣る。",
+        disk_gb=4.5,
+        vram_gb={"none": 6.0, "int8": 3.5, "int4": 2.5},
+    ),
+    VlmModelPreset(
+        repo_id="Qwen/Qwen3-VL-4B-Instruct",
+        label="Qwen3-VL-4B-Instruct",
+        params_b=4.0,
+        vision_encoder="Qwen3-VL専用ビジョンエンコーダ",
+        note="軽量とバランスの中間。多言語(日本語含む)対応。",
+        disk_gb=8.0,
+        vram_gb={"none": 9.5, "int8": 5.0, "int4": 3.0},
+    ),
+    VlmModelPreset(
+        repo_id="Qwen/Qwen3-VL-8B-Instruct",
+        label="Qwen3-VL-8B-Instruct(既定)",
+        params_b=8.0,
+        vision_encoder="Qwen3-VL専用ビジョンエンコーダ",
+        note="このツールの既定モデル。多言語(日本語含む)対応で精度と速度のバランスが良い。",
+        disk_gb=16.0,
+        vram_gb={"none": 18.0, "int8": 9.5, "int4": 5.5},
+    ),
+    VlmModelPreset(
+        repo_id="llava-hf/llava-1.5-7b-hf",
+        label="LLaVA-1.5-7B",
+        params_b=7.06,
+        vision_encoder="OpenAI CLIP ViT-L/14-336px(本家CLIPそのもの)",
+        note="CLIPのビジョンエンコーダを直接採用した代表的なVLM。LLMが英語中心のため、"
+             "日本語説明文の精度・流暢さはQwen3-VL系に劣る可能性がある。",
+        disk_gb=14.0,
+        vram_gb={"none": 15.5, "int8": 7.7, "int4": 4.7},
+    ),
+    VlmModelPreset(
+        repo_id="llava-hf/llava-v1.6-mistral-7b-hf",
+        label="LLaVA-NeXT (Mistral-7B)",
+        params_b=7.57,
+        vision_encoder="OpenAI CLIP ViT-L/14-336px(本家CLIP、高解像度入力に対応)",
+        note="LLaVA-1.5の改良版。LLMが英語中心のため、日本語説明文の精度・流暢さは"
+             "Qwen3-VL系に劣る可能性がある。",
+        disk_gb=15.0,
+        vram_gb={"none": 16.5, "int8": 8.5, "int4": 5.0},
+    ),
+)
+
+
+def find_vlm_preset(name: str) -> VlmModelPreset | None:
+    """nameがVLM_MODEL_PRESETSのいずれかのrepo_idと一致すれば、そのプリセットを返す。
+    一致しない場合(任意のHugging Face repo idを直接指定した場合)はNoneを返す。"""
+    for preset in VLM_MODEL_PRESETS:
+        if preset.repo_id == name:
+            return preset
+    return None
 
 
 @dataclass
@@ -397,42 +479,65 @@ def load_vlm_model(cfg: VlmConfig):
     return model, processor
 
 
-def vlm_cache_info(cfg: VlmConfig) -> dict:
-    """[CLI `model status`・GUI設定画面用] VLMモデルの重みファイルがローカルの
-    HF_HOMEキャッシュ(load_config()が設定済み)にダウンロード済みかどうかと、
-    そのディスク使用量を返す。モデル自体はロードしない(GPU/VRAMを使わず、
-    huggingface_hubのキャッシュ走査APIのみで判定する軽い処理)。"""
+def vlm_cache_info(name: str) -> dict:
+    """[CLI `model status`・GUI設定画面用] 指定したrepo id(VLM_MODEL_PRESETSの候補
+    または任意のHugging Face repo id)の重みファイルがローカルのHF_HOMEキャッシュ
+    (load_config()が設定済み)にダウンロード済みかどうかと、そのディスク使用量を
+    返す。モデル自体はロードしない(GPU/VRAMを使わず、huggingface_hubのキャッシュ
+    走査APIのみで判定する軽い処理)。HF_HOMEは作成済みでも、その下のhuggingface_hub
+    自身のキャッシュ(hubサブディレクトリ)はまだ1件もダウンロードしていない環境
+    では存在せず、scan_cache_dir()がCacheNotFoundを出すため、未ダウンロード扱いに
+    読み替える(`model list`を初回セットアップ直後の環境でも使えるようにするため)。"""
     from huggingface_hub import scan_cache_dir
+    from huggingface_hub.errors import CacheNotFound
 
-    cache_info = scan_cache_dir()
+    try:
+        cache_info = scan_cache_dir()
+    except CacheNotFound:
+        return {"downloaded": False, "size_bytes": 0}
     for repo in cache_info.repos:
-        if repo.repo_type == "model" and repo.repo_id == cfg.name:
+        if repo.repo_type == "model" and repo.repo_id == name:
             return {"downloaded": True, "size_bytes": repo.size_on_disk}
     return {"downloaded": False, "size_bytes": 0}
 
 
-def download_vlm_model(cfg: VlmConfig) -> None:
-    """[CLI `model download`・GUI設定画面用] VLMモデルの重みファイルのみを
-    ダウンロードする(GPUへロードしない。describe実行時の初回ダウンロードと同じ
-    キャッシュ先(HF_HOME、load_config()が設定済み)を使うため、ここで取得した
-    ファイルはdescribeからもそのまま使われる)。"""
+def download_vlm_model(name: str) -> None:
+    """[CLI `model download`・GUI設定画面用] 指定したrepo idのVLMモデルの重み
+    ファイルのみをダウンロードする(GPUへロードしない。describe実行時の初回
+    ダウンロードと同じキャッシュ先(HF_HOME、load_config()が設定済み)を使うため、
+    ここで取得したファイルはdescribeからもそのまま使われる)。"""
     from huggingface_hub import snapshot_download
 
-    snapshot_download(repo_id=cfg.name)
+    snapshot_download(repo_id=name)
 
 
-def remove_vlm_model(cfg: VlmConfig) -> dict:
-    """[CLI `model remove`・GUI設定画面用] ローカルにダウンロード済みのVLMモデル
-    ファイルを削除する。huggingface_hubのキャッシュ管理APIを使い、blobs/snapshots/
-    refsを整合性を保ったまま削除する(手動でのフォルダ削除は壊れたキャッシュ状態
-    を残すおそれがあるため避ける)。"""
+def remove_vlm_model(name: str) -> dict:
+    """[CLI `model remove`・GUI設定画面用] ローカルにダウンロード済みの、指定した
+    repo idのVLMモデルファイルを削除する。huggingface_hubのキャッシュ管理APIを
+    使い、blobs/snapshots/refsを整合性を保ったまま削除する(手動でのフォルダ削除は
+    壊れたキャッシュ状態を残すおそれがあるため避ける)。vlm_cache_info()と同様、
+    hubキャッシュがまだ存在しない環境ではCacheNotFoundを「何も削除するものがない」
+    に読み替える。"""
     from huggingface_hub import scan_cache_dir
+    from huggingface_hub.errors import CacheNotFound
 
-    cache_info = scan_cache_dir()
+    try:
+        cache_info = scan_cache_dir()
+    except CacheNotFound:
+        return {"removed": False, "size_bytes": 0}
     for repo in cache_info.repos:
-        if repo.repo_type == "model" and repo.repo_id == cfg.name:
+        if repo.repo_type == "model" and repo.repo_id == name:
             size_bytes = repo.size_on_disk
             strategy = cache_info.delete_revisions(*(rev.commit_hash for rev in repo.revisions))
             strategy.execute()
             return {"removed": True, "size_bytes": size_bytes}
     return {"removed": False, "size_bytes": 0}
+
+
+def set_vlm_model(path: Path, cfg: AppConfig, name: str) -> AppConfig:
+    """[CLI `model use`・GUI設定画面用] 説明文生成に使うVLMのrepo idをconfig.yaml
+    へ永続化する(モデル自体のダウンロードは行わない。未ダウンロードのまま使うと
+    describe実行時にそこで自動ダウンロードされる、既存の挙動に委ねる)。"""
+    new_cfg = dataclasses.replace(cfg, vlm=dataclasses.replace(cfg.vlm, name=name))
+    write_config(path, new_cfg)
+    return new_cfg

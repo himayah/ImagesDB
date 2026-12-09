@@ -192,13 +192,22 @@ def build_parser() -> argparse.ArgumentParser:
     # VLM(説明文生成)モデルは数GB〜十数GBと巨大で常用しないこともあるため、
     # describe実行時の自動ダウンロードとは別に、使う時だけ取得・不要になったら
     # 削除できるようにする(GUI設定画面の「ダウンロード」「削除」ボタンもこれを呼ぶ)。
+    # --nameを省略した場合はconfig.yamlのmodel.vlm.name(現在使用中のモデル)が対象。
     model = sub.add_parser("model").add_subparsers(dest="subcommand")
+    ml = model.add_parser("list")
+    ml.add_argument("--format", choices=["table", "json"], default="table")
     ms = model.add_parser("status")
+    ms.add_argument("--name", default=None)
     ms.add_argument("--format", choices=["table", "json"], default="table")
     md = model.add_parser("download")
+    md.add_argument("--name", default=None)
     md.add_argument("--format", choices=["table", "json"], default="table")
     mr = model.add_parser("remove")
+    mr.add_argument("--name", default=None)
     mr.add_argument("--format", choices=["table", "json"], default="table")
+    mu = model.add_parser("use")
+    mu.add_argument("--name", required=True)
+    mu.add_argument("--format", choices=["table", "json"], default="table")
 
     return p
 
@@ -304,7 +313,7 @@ def dispatch(args, cfg: AppConfig, config_path: Path) -> int:
     if args.command == "share":
         return _cmd_share(args, cfg, config_path)
     if args.command == "model":
-        return _cmd_model(args, cfg)
+        return _cmd_model(args, cfg, config_path)
 
     print(t("usage_hint"), file=sys.stderr)
     return 1
@@ -540,44 +549,92 @@ def _cmd_describe(args, cfg: AppConfig) -> int:
     return 0
 
 
-def _cmd_model(args, cfg: AppConfig) -> int:
-    """`imgdb model status|download|remove`。VLM(説明文生成)モデルは数GB〜十数GBと
-    巨大で常用しないこともあるため、describe実行時の自動ダウンロードとは別に、
-    使う時だけ取得・不要になったら削除できるようにする(GUIの「ダウンロード」
-    「削除」ボタンも同じconfig.vlm_cache_info/download_vlm_model/remove_vlm_modelを呼ぶ)。
-    モデルのロード(GPU使用)は行わないため、GPU無し環境でも実行できる。"""
-    from imgdb.config import download_vlm_model, remove_vlm_model, vlm_cache_info
+def _cmd_model(args, cfg: AppConfig, config_path: Path) -> int:
+    """`imgdb model list|status|download|remove|use`。VLM(説明文生成)モデルは
+    数GB〜十数GBと巨大で常用しないこともあるため、describe実行時の自動ダウンロード
+    とは別に、CLIPと相性の良い(CLIP/SigLIP系ビジョンエンコーダを採用した)候補も
+    含むVLM_MODEL_PRESETSから使う時だけ任意に選んで取得・不要になったら削除・既定
+    モデルとして採用できるようにする(GUIの「ダウンロード」「削除」「使用する」
+    ボタンも同じconfig.vlm_cache_info/download_vlm_model/remove_vlm_model/
+    set_vlm_modelを呼ぶ)。status/download/removeのモデルロード(GPU使用)は
+    行わないため、GPU無し環境でも実行できる。"""
+    from imgdb.config import (
+        VLM_MODEL_PRESETS, download_vlm_model, find_vlm_preset, remove_vlm_model,
+        set_vlm_model, vlm_cache_info,
+    )
+
+    if args.subcommand == "list":
+        rows = []
+        for preset in VLM_MODEL_PRESETS:
+            info = vlm_cache_info(preset.repo_id)
+            rows.append({
+                "name": preset.repo_id, "label": preset.label,
+                "current": preset.repo_id == cfg.vlm.name,
+                "downloaded": info["downloaded"],
+                "disk_gb_estimate": preset.disk_gb,
+                "vram_gb_estimate": dict(preset.vram_gb),
+                "vision_encoder": preset.vision_encoder,
+                "note": preset.note,
+            })
+        if args.format == "json":
+            _print(rows, "json")
+        else:
+            print(t("model_list_header"))
+            for row in rows:
+                state = t("model_downloaded") if row["downloaded"] else t("model_not_downloaded")
+                mark = "*" if row["current"] else " "
+                v = row["vram_gb_estimate"]
+                print(f"{mark}{row['name']}\t{state}\t~{row['disk_gb_estimate']:.1f}GB\t"
+                      f"~{v['none']:.1f}/{v['int8']:.1f}/{v['int4']:.1f}GB\t{row['vision_encoder']}")
+        return 0
+
+    name = args.name or cfg.vlm.name
 
     if args.subcommand == "status":
-        info = vlm_cache_info(cfg.vlm)
-        size_mb = info["size_bytes"] / (1024 * 1024)
+        info = vlm_cache_info(name)
+        size_gb = info["size_bytes"] / (1024 ** 3)
         if args.format == "json":
-            _print({"name": cfg.vlm.name, "downloaded": info["downloaded"],
+            _print({"name": name, "downloaded": info["downloaded"],
                     "size_bytes": info["size_bytes"]}, "json")
         else:
             state = t("model_downloaded") if info["downloaded"] else t("model_not_downloaded")
-            print(f"{cfg.vlm.name}\t{state}\t{size_mb:.0f}MB")
+            print(f"{name}\t{state}\t{size_gb:.1f}GB")
         return 0
     if args.subcommand == "download":
-        print(t("model_downloading", name=cfg.vlm.name))
-        download_vlm_model(cfg.vlm)
+        preset = find_vlm_preset(name)
+        if preset is not None and args.format != "json":
+            print(t("model_download_estimate", disk_gb=preset.disk_gb,
+                     quantization=cfg.vlm.quantization,
+                     vram_gb=preset.vram_gb.get(cfg.vlm.quantization, preset.vram_gb["none"])))
+        print(t("model_downloading", name=name))
+        download_vlm_model(name)
         if args.format == "json":
-            info = vlm_cache_info(cfg.vlm)
-            _print({"name": cfg.vlm.name, "downloaded": info["downloaded"],
+            info = vlm_cache_info(name)
+            _print({"name": name, "downloaded": info["downloaded"],
                     "size_bytes": info["size_bytes"]}, "json")
         else:
-            print(t("model_download_done", name=cfg.vlm.name))
+            print(t("model_download_done", name=name))
         return 0
     if args.subcommand == "remove":
-        result = remove_vlm_model(cfg.vlm)
-        size_mb = result["size_bytes"] / (1024 * 1024)
+        result = remove_vlm_model(name)
+        size_gb = result["size_bytes"] / (1024 ** 3)
         if args.format == "json":
-            _print({"name": cfg.vlm.name, "removed": result["removed"],
+            _print({"name": name, "removed": result["removed"],
                     "size_bytes": result["size_bytes"]}, "json")
         elif result["removed"]:
-            print(t("model_remove_done", name=cfg.vlm.name, size_mb=size_mb))
+            print(t("model_remove_done", name=name, size_gb=size_gb))
         else:
-            print(t("model_remove_not_downloaded", name=cfg.vlm.name))
+            print(t("model_remove_not_downloaded", name=name))
+        return 0
+    if args.subcommand == "use":
+        set_vlm_model(config_path, cfg, name)
+        info = vlm_cache_info(name)
+        if args.format == "json":
+            _print({"name": name, "downloaded": info["downloaded"]}, "json")
+        else:
+            print(t("model_use_done", name=name))
+            if not info["downloaded"]:
+                print(t("model_use_not_downloaded_note", name=name))
         return 0
     return 1
 

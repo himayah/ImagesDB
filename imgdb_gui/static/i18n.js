@@ -293,21 +293,30 @@ const STRINGS = {
     "settings.checkout_btn": "Join",
 
     "settings.vlm_title": "Caption model (VLM)",
-    "settings.vlm_desc": "Used by \"Generate caption\" on a file's detail panel. The model file is"
-      + " several GB to over ten GB, so it is not downloaded until you need it, and you can"
-      + " delete it again once you no longer do.",
+    "settings.vlm_desc": "Used by \"Generate caption\" on a file's detail panel. Pick any model"
+      + " below, including ones well-suited to pairing with CLIP; its estimated disk and VRAM"
+      + " usage is shown before you download. Model files are several GB to over ten GB, so"
+      + " they are not downloaded until you need them, and you can delete them again once you"
+      + " no longer do.",
+    "settings.vlm_select_label": "Model",
     "settings.vlm_name_label": "Model: {name}",
     "settings.vlm_loading": "Checking status...",
     "settings.vlm_downloaded": "Downloaded ({size})",
     "settings.vlm_not_downloaded": "Not downloaded",
+    "settings.vlm_current_badge": "in use",
+    "settings.vlm_estimate_disk": "Estimated disk usage: ~{size}",
+    "settings.vlm_estimate_vram": "Estimated VRAM (quantization={quant}): ~{size}",
     "settings.vlm_download_btn": "Download",
     "settings.vlm_remove_btn": "Delete",
+    "settings.vlm_use_btn": "Use this model",
     "settings.vlm_downloading": "Downloading... this can take a while on the first run",
     "settings.vlm_download_done": "Download complete",
     "settings.vlm_download_failed": "Download failed: {error}",
     "settings.vlm_removing": "Deleting...",
     "settings.vlm_remove_done": "Deleted",
     "settings.vlm_remove_failed": "Delete failed: {error}",
+    "settings.vlm_use_done": "Switched the caption model",
+    "settings.vlm_use_failed": "Failed to switch model: {error}",
     "settings.vlm_status_failed": "Failed to fetch status: {error}",
 
     "info.title": "Info",
@@ -606,19 +615,26 @@ const STRINGS = {
     "settings.checkout_btn": "参加",
 
     "settings.vlm_title": "説明文生成モデル(VLM)",
-    "settings.vlm_desc": "ファイル詳細パネルの「説明文を生成」で使われます。モデルファイルは数GB〜十数GBと大きいため、使う時だけダウンロードし、不要になったら削除できます。",
+    "settings.vlm_desc": "ファイル詳細パネルの「説明文を生成」で使われます。CLIPと相性の良いモデルを含む候補から任意に選べ、ダウンロード前に推定ディスク使用量・VRAM使用量を確認できます。モデルファイルは数GB〜十数GBと大きいため、使う時だけダウンロードし、不要になったら削除できます。",
+    "settings.vlm_select_label": "モデル",
     "settings.vlm_name_label": "モデル: {name}",
     "settings.vlm_loading": "状態を確認しています...",
     "settings.vlm_downloaded": "ダウンロード済み({size})",
     "settings.vlm_not_downloaded": "未ダウンロード",
+    "settings.vlm_current_badge": "使用中",
+    "settings.vlm_estimate_disk": "推定ディスク使用量: 約{size}",
+    "settings.vlm_estimate_vram": "推定VRAM使用量(quantization={quant}): 約{size}",
     "settings.vlm_download_btn": "ダウンロード",
     "settings.vlm_remove_btn": "削除",
+    "settings.vlm_use_btn": "このモデルを使用する",
     "settings.vlm_downloading": "ダウンロード中です(初回は時間がかかります)",
     "settings.vlm_download_done": "ダウンロードが完了しました",
     "settings.vlm_download_failed": "ダウンロードに失敗しました: {error}",
     "settings.vlm_removing": "削除しています...",
     "settings.vlm_remove_done": "削除しました",
     "settings.vlm_remove_failed": "削除に失敗しました: {error}",
+    "settings.vlm_use_done": "使用するモデルを変更しました",
+    "settings.vlm_use_failed": "モデルの変更に失敗しました: {error}",
     "settings.vlm_status_failed": "状態の取得に失敗しました: {error}",
 
     "info.title": "情報",

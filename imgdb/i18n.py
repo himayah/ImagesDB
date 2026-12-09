@@ -110,8 +110,28 @@ _MESSAGES: dict[str, dict[str, str]] = {
         "ja": "{name} はダウンロードされていないため、削除は不要です",
     },
     "model_remove_done": {
-        "en": "Removed {name} ({size_mb:.0f} MB freed)",
-        "ja": "{name} を削除しました({size_mb:.0f}MB解放)",
+        "en": "Removed {name} ({size_gb:.1f} GB freed)",
+        "ja": "{name} を削除しました({size_gb:.1f}GB解放)",
+    },
+    "model_list_header": {
+        "en": "name\tstate\tdisk(est.)\tVRAM none/int8/int4(est.)\tvision encoder",
+        "ja": "モデル名\t状態\tディスク(目安)\tVRAM none/int8/int4(目安)\tビジョンエンコーダ",
+    },
+    "model_download_estimate": {
+        "en": "Estimated disk usage: ~{disk_gb:.1f} GB. Estimated VRAM"
+              " (quantization={quantization}): ~{vram_gb:.1f} GB.",
+        "ja": "推定ディスク使用量: 約{disk_gb:.1f}GB。推定VRAM使用量"
+              "(quantization={quantization}): 約{vram_gb:.1f}GB。",
+    },
+    "model_use_done": {
+        "en": "Set {name} as the model used for captioning (saved to config.yaml).",
+        "ja": "{name} を説明文生成に使用するモデルに設定しました(config.yamlへ保存)。",
+    },
+    "model_use_not_downloaded_note": {
+        "en": "Note: {name} is not downloaded yet. It will be downloaded automatically"
+              " on the first 'describe' run, or you can fetch it now with 'model download'.",
+        "ja": "注意: {name} はまだダウンロードされていません。初回の describe 実行時に"
+              "自動的にダウンロードされますが、先に model download で取得することもできます。",
     },
     "export_done": {
         "en": "Exported {count} item(s) to {out}",
@@ -499,6 +519,10 @@ _MESSAGES: dict[str, dict[str, str]] = {
     "gui_profile_switch_job_running": {
         "en": "Please wait for the running job to finish before switching profiles",
         "ja": "実行中の処理が完了してから切り替えてください",
+    },
+    "gui_model_name_required": {
+        "en": "Select a model first",
+        "ja": "モデルを選択してください",
     },
 }
 

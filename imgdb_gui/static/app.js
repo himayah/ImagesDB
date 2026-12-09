@@ -1282,22 +1282,39 @@ views.backup = async (el) => {
 
 // --- 設定 + SSD移行ウィザード ---
 
-function vlmCardHtml(status) {
-  if (!status) {
-    return `<p class="muted">${t("settings.vlm_loading")}</p>`;
-  }
-  if (status._error) {
-    return `<p class="error-box">${t("settings.vlm_status_failed", { error: status._error.detail || status._error })}</p>`;
-  }
-  const stateText = status.downloaded
-    ? t("settings.vlm_downloaded", { size: fmtBytes(status.size_bytes) })
+function vlmPresetDetailHtml(preset, quantization) {
+  if (!preset) return "";
+  const v = preset.vram_gb_estimate || {};
+  const vram = v[quantization] ?? v.none;
+  const stateText = preset.downloaded
+    ? t("settings.vlm_downloaded", { size: `${preset.disk_gb_estimate.toFixed(1)} GB` })
     : t("settings.vlm_not_downloaded");
   return `
-    <p>${t("settings.vlm_name_label", { name: status.name })}</p>
-    <p id="vlm-state-text">${stateText}</p>
-    <div style="display:flex; gap:8px;">
-      <button class="btn secondary" id="vlm-download" ${status.downloaded ? "disabled" : ""}>${t("settings.vlm_download_btn")}</button>
-      <button class="btn danger" id="vlm-remove" ${status.downloaded ? "" : "disabled"}>${t("settings.vlm_remove_btn")}</button>
+    <p class="muted">${escapeHtml(preset.vision_encoder)}</p>
+    <p class="muted">${escapeHtml(preset.note)}</p>
+    <p>${t("settings.vlm_estimate_disk", { size: `${preset.disk_gb_estimate.toFixed(1)} GB` })}</p>
+    ${vram != null ? `<p>${t("settings.vlm_estimate_vram", { quant: quantization, size: `${vram.toFixed(1)} GB` })}</p>` : ""}
+    <p id="vlm-state-text">${stateText}${preset.current ? ` (${t("settings.vlm_current_badge")})` : ""}</p>`;
+}
+
+function vlmCardHtml(presets) {
+  if (!presets) {
+    return `<p class="muted">${t("settings.vlm_loading")}</p>`;
+  }
+  if (presets._error) {
+    return `<p class="error-box">${t("settings.vlm_status_failed", { error: presets._error.detail || presets._error })}</p>`;
+  }
+  const options = presets
+    .map((p) => `<option value="${escapeHtml(p.name)}">${escapeHtml(p.label)}${p.current ? ` ★` : ""}</option>`)
+    .join("");
+  return `
+    <label>${t("settings.vlm_select_label")}</label>
+    <select id="vlm-select" style="width:100%; margin-bottom:8px;">${options}</select>
+    <div id="vlm-detail"></div>
+    <div style="display:flex; gap:8px; margin-top:8px;">
+      <button class="btn secondary" id="vlm-download">${t("settings.vlm_download_btn")}</button>
+      <button class="btn danger" id="vlm-remove">${t("settings.vlm_remove_btn")}</button>
+      <button class="btn" id="vlm-use">${t("settings.vlm_use_btn")}</button>
     </div>`;
 }
 
@@ -1308,8 +1325,9 @@ views.settings = async (el) => {
   const ssdRoot = (raw.paths && raw.paths.ssd_root) || "";
   const sharing = raw.sharing || {};
   const mode = currentAccessMode;
-  const vlmStatus = boot.has_config
-    ? await api.get("/api/model/vlm/status").catch((e) => ({ _error: e }))
+  const vlmQuantization = ((raw.model || {}).vlm || {}).quantization || "int8";
+  const vlmPresets = boot.has_config
+    ? await api.get("/api/model/vlm/presets").catch((e) => ({ _error: e }))
     : null;
 
   el.innerHTML = `
@@ -1334,7 +1352,7 @@ views.settings = async (el) => {
     <div class="card">
       <h2>${t("settings.vlm_title")}</h2>
       <p class="muted">${t("settings.vlm_desc")}</p>
-      <div id="vlm-card-body">${vlmCardHtml(vlmStatus)}</div>
+      <div id="vlm-card-body">${vlmCardHtml(vlmPresets)}</div>
     </div>` : ""}
     <div class="card" id="relocate-wizard" style="display:none"></div>
     ${mode === "collaborative" ? `
@@ -1357,24 +1375,56 @@ views.settings = async (el) => {
 
   document.getElementById("pick-ssd-root").onclick = () => pickFolder(document.getElementById("cfg-ssd-root"));
 
+  let vlmCurrentPresets = vlmPresets;
+
   async function refreshVlmCard() {
     const body = document.getElementById("vlm-card-body");
     if (!body) return;
-    const status = await api.get("/api/model/vlm/status").catch((e) => ({ _error: e }));
-    body.innerHTML = vlmCardHtml(status);
+    const selected = document.getElementById("vlm-select")?.value;
+    const presets = await api.get("/api/model/vlm/presets").catch((e) => ({ _error: e }));
+    vlmCurrentPresets = presets;
+    body.innerHTML = vlmCardHtml(presets);
     wireVlmCard();
+    if (selected && document.getElementById("vlm-select")) {
+      document.getElementById("vlm-select").value = selected;
+    }
+    updateVlmDetail();
+  }
+
+  function selectedVlmPreset() {
+    if (!Array.isArray(vlmCurrentPresets)) return null;
+    const name = document.getElementById("vlm-select")?.value;
+    return vlmCurrentPresets.find((p) => p.name === name) || null;
+  }
+
+  function updateVlmDetail() {
+    const detailEl = document.getElementById("vlm-detail");
+    const preset = selectedVlmPreset();
+    if (detailEl) detailEl.innerHTML = vlmPresetDetailHtml(preset, vlmQuantization);
+    const downloadBtn = document.getElementById("vlm-download");
+    const removeBtn = document.getElementById("vlm-remove");
+    const useBtn = document.getElementById("vlm-use");
+    if (preset && downloadBtn) downloadBtn.disabled = preset.downloaded;
+    if (preset && removeBtn) removeBtn.disabled = !preset.downloaded;
+    if (preset && useBtn) useBtn.disabled = preset.current;
   }
 
   function wireVlmCard() {
+    const selectEl = document.getElementById("vlm-select");
     const downloadBtn = document.getElementById("vlm-download");
     const removeBtn = document.getElementById("vlm-remove");
+    const useBtn = document.getElementById("vlm-use");
+    if (selectEl) {
+      selectEl.onchange = updateVlmDetail;
+    }
     if (downloadBtn) {
       downloadBtn.onclick = async () => {
+        const name = document.getElementById("vlm-select").value;
         downloadBtn.disabled = true;
         const stateEl = document.getElementById("vlm-state-text");
-        stateEl.textContent = t("settings.vlm_downloading");
+        if (stateEl) stateEl.textContent = t("settings.vlm_downloading");
         try {
-          const { job_id } = await api.post("/api/model/vlm/download", {});
+          const { job_id } = await api.post("/api/model/vlm/download", { name });
           const poll = setInterval(async () => {
             let s;
             try {
@@ -1402,11 +1452,12 @@ views.settings = async (el) => {
     }
     if (removeBtn) {
       removeBtn.onclick = async () => {
+        const name = document.getElementById("vlm-select").value;
         removeBtn.disabled = true;
         const stateEl = document.getElementById("vlm-state-text");
-        stateEl.textContent = t("settings.vlm_removing");
+        if (stateEl) stateEl.textContent = t("settings.vlm_removing");
         try {
-          await api.post("/api/model/vlm/remove", {});
+          await api.post("/api/model/vlm/remove", { name });
           toast(t("settings.vlm_remove_done"));
         } catch (e) {
           toast(t("settings.vlm_remove_failed", { error: e.detail || e }), "error");
@@ -1414,6 +1465,20 @@ views.settings = async (el) => {
         await refreshVlmCard();
       };
     }
+    if (useBtn) {
+      useBtn.onclick = async () => {
+        const name = document.getElementById("vlm-select").value;
+        useBtn.disabled = true;
+        try {
+          await api.post("/api/model/vlm/use", { name });
+          toast(t("settings.vlm_use_done"));
+        } catch (e) {
+          toast(t("settings.vlm_use_failed", { error: e.detail || e }), "error");
+        }
+        await refreshVlmCard();
+      };
+    }
+    updateVlmDetail();
   }
   wireVlmCard();
 

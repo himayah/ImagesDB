@@ -689,34 +689,77 @@ class BackupBody(BaseModel):
     tier: Literal["1", "2", "all"] = "1"
 
 
-@app.get("/api/model/vlm/status")
-def model_vlm_status():
-    """説明文生成(VLM)モデルは数GB〜十数GBと巨大で常用しないこともあるため、
-    設定画面にローカルへダウンロード済みかどうか・使用容量を表示する(Phase6)。"""
+@app.get("/api/model/vlm/presets")
+def model_vlm_presets():
+    """CLIPと相性の良い(CLIP/SigLIP系ビジョンエンコーダを採用した)候補を含む、
+    選択可能なVLMの一覧を返す。各候補の推定ディスク使用量・推定VRAM使用量
+    (quantization別)・現在ダウンロード済みかどうか・現在使用中かどうかを含む
+    (設定画面でダウンロード前にサイズ・VRAM要件を提示するため)。"""
     _require_cfg()
-    rc, data, err = run_cli_json(["model", "status", "--format", "json"], _config_path())
+    rc, data, err = run_cli_json(["model", "list", "--format", "json"], _config_path())
+    if rc != 0:
+        raise HTTPException(status_code=500, detail=err)
+    return data
+
+
+class VlmModelBody(BaseModel):
+    name: str | None = None
+
+
+@app.get("/api/model/vlm/status")
+def model_vlm_status(name: str | None = None):
+    """説明文生成(VLM)モデルは数GB〜十数GBと巨大で常用しないこともあるため、
+    設定画面にローカルへダウンロード済みかどうか・使用容量を表示する(Phase6)。
+    nameを省略した場合は現在config.yamlで使用中のモデルが対象。"""
+    _require_cfg()
+    args = ["model", "status", "--format", "json"]
+    if name:
+        args += ["--name", name]
+    rc, data, err = run_cli_json(args, _config_path())
     if rc != 0:
         raise HTTPException(status_code=500, detail=err)
     return data
 
 
 @app.post("/api/model/vlm/download")
-def model_vlm_download():
+def model_vlm_download(body: VlmModelBody):
     """ダウンロードは数GB〜十数GBかかりうるため、他の書込み系操作と同じく
     CLIサブプロセスのジョブとして起動し、既存の/api/jobs/{job_id}/statusポーリングで
-    完了を検知する(describe実行時の初回ダウンロードと同じキャッシュ先を使う)。"""
+    完了を検知する(describe実行時の初回ダウンロードと同じキャッシュ先を使う)。
+    body.nameを省略した場合は現在config.yamlで使用中のモデルが対象。"""
     _require_cfg()
-    job_id = job_manager.start(["model", "download"], _config_path())
+    args = ["model", "download"]
+    if body.name:
+        args += ["--name", body.name]
+    job_id = job_manager.start(args, _config_path())
     return {"job_id": job_id}
 
 
 @app.post("/api/model/vlm/remove")
-def model_vlm_remove():
-    """ローカルの削除のみでGPU/ネットワークを使わないため、ジョブ化せず同期的に返す。"""
+def model_vlm_remove(body: VlmModelBody):
+    """ローカルの削除のみでGPU/ネットワークを使わないため、ジョブ化せず同期的に返す。
+    body.nameを省略した場合は現在config.yamlで使用中のモデルが対象。"""
     _require_cfg()
-    rc, data, err = run_cli_json(["model", "remove", "--format", "json"], _config_path())
+    args = ["model", "remove", "--format", "json"]
+    if body.name:
+        args += ["--name", body.name]
+    rc, data, err = run_cli_json(args, _config_path())
     if rc != 0:
         raise HTTPException(status_code=500, detail=err)
+    return data
+
+
+@app.post("/api/model/vlm/use")
+def model_vlm_use(body: VlmModelBody):
+    """選んだモデルをconfig.yamlのmodel.vlm.nameへ保存する(ダウンロードは行わない。
+    未ダウンロードならdescribe実行時に自動的にダウンロードされる)。"""
+    _require_cfg()
+    if not body.name:
+        raise HTTPException(status_code=400, detail=t("gui_model_name_required"))
+    rc, data, err = run_cli_json(["model", "use", "--name", body.name, "--format", "json"], _config_path())
+    if rc != 0:
+        raise HTTPException(status_code=500, detail=err)
+    get_state().reload()
     return data
 
 
