@@ -1,4 +1,4 @@
-# imgdb CLI Manual (Rev.20)
+# imgdb CLI Manual (Rev.21)
 
 [Japanese version](./ImageDB_CLI_Manual.md)
 
@@ -125,6 +125,12 @@ imgdb --help
 
 ## 3. Configuration Before First Launch
 
+> [!NOTE]
+> **Prerequisite for this chapter**: work in a terminal with the virtual environment created in chapter 2 activated. If you open a new terminal, move to the folder where you placed the repository and run the following before any command below.
+> ```powershell
+> .venv\Scripts\Activate.ps1
+> ```
+
 ### 3.1 Connect the External SSD and HDD
 
 Connect the external HDD holding your images and the external SSD for DB storage to your PC (USB 3.0 ports recommended for both). After connecting, check the drive letters in Windows Explorer (e.g. `D:` for the image HDD, `E:` for the SSD).
@@ -211,6 +217,12 @@ The CLIP model weights used for similarity search (about 580MB) are automaticall
 
 ## 4. How to Launch
 
+> [!NOTE]
+> **Prerequisite for this chapter**: work in a terminal with the virtual environment created in chapter 2 activated. If you open a new terminal, move to the folder where you placed the repository and run the following before any command below.
+> ```powershell
+> .venv\Scripts\Activate.ps1
+> ```
+
 imgdb is not a resident application. **Each command runs its own processing and the process exits when done** (it does not stay "running" in the background). The basic invocation form is:
 
 ```text
@@ -239,6 +251,9 @@ If this shows the subcommand list without error, the installation succeeded.
 ---
 
 ## 5. Operating Procedures
+
+> [!NOTE]
+> **Prerequisite for this chapter**: work in a terminal with the virtual environment activated (chapter 2; re-run `.venv\Scripts\Activate.ps1` if you open a new terminal). Each command also needs to be able to resolve the location of config.yaml. Unless you have already set the `IMGDB_CONFIG` environment variable (section 3.3), add `--config <path to config.yaml>` right after `imgdb` in each example command below.
 
 Typical usage flow:
 
@@ -579,6 +594,9 @@ sharing:
 
 ## 6. How to Stop
 
+> [!NOTE]
+> **What this chapter covers**: how to stop processing that is already running, and what happens when you do — no additional setup is needed. The main action is pressing `Ctrl+C` in the terminal where the process is running.
+
 - Each command **exits automatically** once its processing is done. There is no explicit "stop command"
 - To stop a long-running operation such as `scan` partway through, press `Ctrl+C` in the terminal. You may lose the file currently being processed, but the next `scan` run automatically resumes from the diff (the resumability guarantee in Basic Design, section 8.3). **Data is never corrupted.** If `scan` is interrupted with Ctrl+C, it exits with code 1
 - **Exception: only `config relocate-ssd` (section 5.9) behaves differently with `Ctrl+C`.** A single press does not interrupt it — it just shows a warning and continues; only a second press within 10 seconds actually interrupts it (exit code 3). This is because, unlike other commands, interrupting it means "starting over from scratch" (it cannot resume), so this guards against wasting a long copy due to an accidental keypress (Detailed Design, chapter 8.7)
@@ -588,6 +606,9 @@ sharing:
 ---
 
 ## 7. Expected Errors and How to Handle Them
+
+> [!NOTE]
+> To actually try the commands in this table yourself, you need the same prerequisites as chapter 5 (virtual environment activated, config.yaml location specified).
 
 | Situation | Exception / exit code | What to do |
 |---|---|---|
@@ -682,3 +703,4 @@ This section records what changed in each revision and why; refer to the chapter
 - **Rev.18**: In response to a request that "the VLM model file isn't always used, so let me download/delete it on demand" (Basic Design ch. 22.7; Detailed Design Rev.29), added new §5.3.2 with usage examples for `imgdb model status/download/remove`.
 - **Rev.19**: In response to a request to "let me pick from several VLMs well-suited to pairing with CLIP and download one, showing its storage and VRAM requirements at selection time" (Detailed Design Rev.30), extended §5.3.2: added `imgdb model list` (lists candidates with estimated disk/VRAM usage and vision-encoder type) and `imgdb model use --name` (switches the model in use, saved to config.yaml), and added `--name` (defaulting to config.yaml's current value) to `model status/download/remove`. Also added the candidate list table.
 - **Rev.20**: Re-checked this manual against `imgdb/cli.py` in response to a request to bring the documentation up to date with the code and re-check consistency across documents, including any remaining references to outdated specs. Fixed `describe`'s exit code for a disconnected drive/missing file from an unused 4 to the correct 1. The lists of commands subject to the multi-launch-prevention lock (ch. 7, §8.5) were missing `maintenance migrate-ids` and `share checkout`, which actually acquire the same lock; added them. Added to §5.11: the case where `share publish` can invalidate a publish after detecting a diverging copy on a cloud-sync folder (exit code 1), the `--format json` shapes for `share checkout`/`share publish`, and a note that `model download`/`remove`/`use` act only on local-only state and so are not rejected on a read-only profile. Added `drives delete --format json`, `search dup --file-id`, `--format json` support for the `model` subcommands, and repeated `--file-id` for `maintenance confirm-delete` — all already implemented but previously undocumented — to §5.1/§5.3/§5.3.2/§5.5. Updated the Basic Design / Detailed Design reference versions at the top. Fixed the `search meta --caption` example, which used the English word "beach" even though a VLM-generated caption is always Japanese and an English term would never match — changed to a Japanese example.
+- **Rev.21**: In response to feedback that readers often jump straight to the one chapter they need instead of reading the manual start to finish, added a note at the top of chapters 3–7 stating the prerequisites for that chapter's operations (virtual environment activated, and where applicable, config.yaml location specified). This lets each chapter be read and followed on its own without having read the earlier chapters first; no command behavior changed.
