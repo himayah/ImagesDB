@@ -1,11 +1,11 @@
-# imgdb CLI 取扱説明書(Rev.18)
+# imgdb CLI 取扱説明書(Rev.20)
 
 [English version](./ImageDB_CLI_Manual_EN.md)
 
 外付けHDD画像管理・類似検索システム「imgdb」の、CLI(コマンドラインツール)としての取扱説明書です。
 
 > [!NOTE]
-> 本書は[基本設計書](./ImageDB_BasicDesign.md)(Rev.10)・[詳細設計書](./ImageDB_DetailedDesign.md)(Rev.26)で確定した仕様に基づいて作成したマニュアルです。Phase1実装(imgdb本体)は完了しています。Phase5(マルチプロファイル管理・複数人での共有、5.11章・基本設計書21章)はCLI本体(imgdbパッケージ)側・GUIラッパー側(GUIラッパー設計書12章)ともに実装済みです([GUI取扱説明書](./ImageDB_GUI_Manual.md)4.9章参照)。実際の挙動(エラーメッセージの文言、出力フォーマットの細部など)に差異が見つかった場合は本書を実機に合わせて更新してください。過去の改訂内容・経緯は巻末の「変更履歴」を参照してください。
+> 本書は[基本設計書](./ImageDB_BasicDesign.md)(Rev.14)・[詳細設計書](./ImageDB_DetailedDesign.md)(Rev.31)で確定した仕様に基づいて作成したマニュアルです。Phase1実装(imgdb本体)は完了しています。Phase5(マルチプロファイル管理・複数人での共有、5.11章・基本設計書21章)はCLI本体(imgdbパッケージ)側・GUIラッパー側(GUIラッパー設計書12章)ともに実装済みです([GUI取扱説明書](./ImageDB_GUI_Manual.md)4.9章参照)。実際の挙動(エラーメッセージの文言、出力フォーマットの細部など)に差異が見つかった場合は本書を実機に合わせて更新してください。過去の改訂内容・経緯は巻末の「変更履歴」を参照してください。
 
 ---
 
@@ -281,6 +281,9 @@ imgdb drives delete --drive-id 1
 
 # 確認した上で実際に削除する
 imgdb drives delete --drive-id 1 --yes
+
+# --format jsonを付けると{"file_count": <件数>, "executed": <実行したかどうか>}を返す
+imgdb drives delete --drive-id 1 --format json
 ```
 
 ### 5.2 スキャン(画像の取り込み)
@@ -318,8 +321,11 @@ imgdb search image .\query.jpg --top-k 30
 # 登録済みのファイルIDに似た画像を検索
 imgdb search similar --file-id 12345 --top-k 20
 
-# ほぼ同一の重複画像を探す
+# ほぼ同一の重複画像を探す(起点ファイル--file-idを省略するとDB内の任意の1件が起点になる)
 imgdb search dup --phash-threshold 6
+
+# 起点ファイルを明示して重複を探す
+imgdb search dup --file-id 12345 --phash-threshold 6
 
 # ファイル名・撮影日・カメラ・保存先ドライブで絞り込む(embeddingを使わない、高速なメタデータ検索)
 imgdb search meta --name "IMG_" --camera "Canon" --after 2020-01-01 --before 2020-12-31 --drive-label "HDD-01"
@@ -350,24 +356,53 @@ imgdb describe --file-id 12345 --write-db
 # 保存した説明文は search meta --caption で全文検索できる(3文字以上ならFTS、
 # 1〜2文字ならLIKEへ自動的にフォールバックする)
 imgdb search meta --caption "海辺"
+
+# --format jsonを付けると{"file_id","caption_ja","model","written"}を返す(--write-db未指定でも同形式)
+imgdb describe --file-id 12345 --format json
 ```
 
-元ファイルの実体が置かれているドライブ/フォルダが接続されていない場合はエラーになる(サムネイルへの代替は行わない)。GPUが使えない状態で`model.vlm.device: cuda`のままだと、CLIP検索と同様にエラーで終了する(終了コード5)。
+元ファイルの実体が置かれているドライブ/フォルダが接続されていない場合はエラーになる(サムネイルへの代替は行わない、終了コード1)。GPUが使えない状態で`model.vlm.device: cuda`のままだと、CLIP検索と同様にエラーで終了する(終了コード5)。
 
-### 5.3.2 説明文生成モデルのダウンロード・削除(model)
+### 5.3.2 説明文生成モデルの選択・ダウンロード・削除(model)
 
-VLMモデルの重みファイルは数GB〜十数GBと大きく、説明文生成機能を使わない間はディスクを占有するだけになる。`describe`実行時の自動ダウンロードとは別に、使う時だけ明示的にダウンロードし、不要になったら削除できる(基本設計書22.7章・Phase6)。モデルをロードしない軽い処理のため、GPUが無い環境でも実行できる。
+VLMモデルの重みファイルは数GB〜十数GBと大きく、説明文生成機能を使わない間はディスクを占有するだけになる。`describe`実行時の自動ダウンロードとは別に、使う時だけ明示的にダウンロードし、不要になったら削除できる(基本設計書22.7章・Phase6)。また、CLIPと相性の良い(CLIP/SigLIP系ビジョンエンコーダを採用した)モデルを含む候補一覧から任意に選んで使用モデルを切り替えられる(Phase6拡張)。status/list/download/removeはモデルをロードしない軽い処理のため、GPUが無い環境でも実行できる。
 
 ```powershell
-# ダウンロード済みかどうか・使用容量を確認する
+# 選択可能なモデルの一覧を見る(各モデルの推定ディスク使用量・推定VRAM使用量・
+# ビジョンエンコーダの種類・ダウンロード済みかどうか・現在使用中かどうかを含む)
+imgdb model list
+
+# 現在config.yamlのmodel.vlm.nameに設定されているモデルのダウンロード状態・使用容量を確認する
 imgdb model status
 
-# まだダウンロードしていなければ取得する(describeの初回自動ダウンロードと同じ保存先を使う)
-imgdb model download
+# 任意のモデルの状態を確認する(--name省略時はconfig.yamlの現在値が対象)
+imgdb model status --name Qwen/Qwen3-VL-4B-Instruct
 
-# 不要になったら削除する(disk使用量を解放する。describeを次に実行すると再ダウンロードされる)
-imgdb model remove
+# まだダウンロードしていなければ取得する(describeの初回自動ダウンロードと同じ保存先を使う。
+# --name省略時はconfig.yamlの現在値、ダウンロード前に推定サイズ・VRAM使用量を表示する)
+imgdb model download --name llava-hf/llava-1.5-7b-hf
+
+# 不要になったら削除する(disk使用量を解放する。再度使う場合は再ダウンロードされる)
+imgdb model remove --name llava-hf/llava-1.5-7b-hf
+
+# 以後describe/GUIの「説明文を生成」が使うモデルを切り替える(config.yamlへ保存するのみで、
+# 自動ダウンロードはしない。未ダウンロードならdescribe実行時に自動的にダウンロードされる)
+imgdb model use --name Qwen/Qwen3-VL-4B-Instruct
 ```
+
+`list`/`status`/`download`/`remove`/`use`いずれも`--format json`に対応する。
+
+`model list`が提示する候補(`imgdb/config.py`の`VLM_MODEL_PRESETS`)は以下の通り。disk/VRAMの数値はHugging Faceのモデルカード等から得た概算値で、実行環境により変動する目安。`--name`には一覧に無い任意のHugging Face repo idも指定できる(transformersの`AutoModelForImageTextToText`/`AutoProcessor`で動作するモデルに限る)。
+
+| repo id | 概算パラメータ数 | ビジョンエンコーダ | 概算ディスク | 概算VRAM(none/int8/int4) |
+| --- | --- | --- | --- | --- |
+| `Qwen/Qwen3-VL-2B-Instruct` | 2B | Qwen3-VL専用 | ~4.5GB | ~6.0/3.5/2.5GB |
+| `Qwen/Qwen3-VL-4B-Instruct` | 4B | Qwen3-VL専用 | ~8.0GB | ~9.5/5.0/3.0GB |
+| `Qwen/Qwen3-VL-8B-Instruct`(既定) | 8B | Qwen3-VL専用 | ~16.0GB | ~18.0/9.5/5.5GB |
+| `llava-hf/llava-1.5-7b-hf` | 7B | OpenAI CLIP ViT-L/14-336px | ~14.0GB | ~15.5/7.7/4.7GB |
+| `llava-hf/llava-v1.6-mistral-7b-hf` | 7B | OpenAI CLIP ViT-L/14-336px(高解像度) | ~15.0GB | ~16.5/8.5/5.0GB |
+
+LLaVA系はCLIPのビジョンエンコーダを直接採用しているが、LLMが英語中心のため、`model.vlm.prompt`の日本語指示に対する説明文の精度・流暢さはQwen3-VL系に劣る可能性がある。
 
 ### 5.4 検索結果の閲覧(HTML出力)
 
@@ -391,6 +426,9 @@ imgdb maintenance review-missing --retention-days 30
 
 # 一覧を確認した上で、実際にdeleted状態にする(--yesを付けない限り何も変更されない)
 imgdb maintenance confirm-delete --all-reviewed --yes
+
+# file_idを個別に指定することもできる(--file-idは複数回指定可能)
+imgdb maintenance confirm-delete --file-id 101 --file-id 102 --yes
 
 # 孤立したサムネイルを削除する
 imgdb maintenance gc-thumbnails
@@ -449,7 +487,7 @@ imgdb config relocate-ssd --dest E:\ImageDB
 - コピーは差分再開に対応していない。**中断すると次回は最初からやり直しになる**(数十〜数百GB規模だと数時間かかる場合がある)。このため`Ctrl+C`を1回押しただけでは中断されず、「中断すると最初からやり直しになります。本当に中断する場合は10秒以内にもう一度Ctrl+Cを押してください」という警告が表示されるだけで処理が続く。本当に中断したい場合は10秒以内に2回目の`Ctrl+C`を押す
 - `taskkill /F`での強制終了やPCのクラッシュ等、警告を出す機会が無い終了の場合は、常に「次回は最初からやり直し」側の挙動になる。移行先に残った不完全なコピーは、同じ`--dest`で再実行すれば自動的に消去されてから最初からやり直されるため、手動で片付ける必要はない
 - 完了しても**移行元フォルダは自動削除されない**。新しい場所で問題なく動作することを確認してから、利用者が手動で削除する
-- 実行中は、同じ`ssd_root`に対する`scan`/`index migrate`/`maintenance confirm-delete --yes`/`drives delete --yes`を同時に実行できない(8.5章の多重起動防止ロックの対象。終了コード6になる)
+- 実行中は、同じ`ssd_root`に対する`scan`/`index migrate`/`maintenance confirm-delete --yes`/`maintenance migrate-ids`/`drives delete --yes`/`share checkout`を同時に実行できない(8.5章の多重起動防止ロックの対象。終了コード6になる)
 
 GUIラッパーから行う場合は、設定画面のウィザードで移行先フォルダを選ぶだけでよく、上記のコマンドをGUIが代わりに実行する(GUIラッパー取扱説明書参照)。
 
@@ -494,6 +532,9 @@ imgdb maintenance migrate-ids
 
 ```powershell
 imgdb share checkout --dest \\NAS\ImageDB_Shared
+
+# --format jsonを付けると{"dest","seq"}(チェックアウト時点の共有先の版番号)を返す
+imgdb share checkout --dest \\NAS\ImageDB_Shared --format json
 ```
 
 - 指定した共有先にまだ何も無ければ、ローカルのDBをそのまま共有先へ公開し、自分がその共有先の最初の参加者になる
@@ -512,6 +553,8 @@ imgdb share publish
 - 自分より後に別のプロファイルが先に公開していた場合、別々のファイル/ドライブの追加であれば自動的にマージして公開される(終了コード0)
 - 同じファイルの状態を双方が別々に変えていた場合は、重なった分だけが「他の人の更新と競合したため取り込まれませんでした」として除外され、残りは公開される(終了コード3)。除外された分のローカルの状態は変更されず、次回の`share checkout`で共有先の内容に上書きされる
 - 重なった分が自分の更新の全部を占める場合は何も公開されない(終了コード3)
+- クラウド同期フォルダ(OneDrive/Google Drive等)を共有先にしている場合、版番号を確保した直後の再確認(`sharing.publish_recheck_delay_seconds`秒後)で、同期の遅延により他の参加者の書き込みと分岐コピーが生じていたことが判明すると、自分の公開が無効化されることがある(終了コード1。次回の`share publish`で最新の内容を土台に取り直せば解決する)
+- `--format json`を付けると`{"dest","conflicting_hashes","nothing_published","invalidated","published"}`を返す
 
 **閲覧専用プロファイルの用意(`"readonly"`)**: 共有先を閲覧のみしたい人は、`paths.ssd_root`を共有先そのものに向けたconfig.yamlを別途作る(チェックアウトは不要)。
 
@@ -522,7 +565,8 @@ sharing:
   mode: "readonly"
 ```
 
-- このconfig.yamlでは、`drives register`・`scan`・`maintenance confirm-delete`等の書込み系コマンドは全て処理を始める前に即座に拒否される(終了コード7)。`search`・`status`・`drives list`等の読み取り系コマンドはそのまま使える
+- このconfig.yamlでは、`drives register/rename/delete`・`scan`・`maintenance confirm-delete/gc-thumbnails/migrate-ids`・`index migrate`・`config relocate-ssd`・`share publish`・`describe --write-db`は全て処理を始める前に即座に拒否される(終了コード7)。`search`・`status`・`drives list`等の読み取り系コマンドはそのまま使える
+- `model download`/`model remove`/`model use`は、ローカル専用のモデルキャッシュ・ローカル専用のconfig.yamlにのみ作用するため、この拒否の対象外(readonlyプロファイルでも実行できる)
 - CLIPモデルのキャッシュ(数百MB〜)は共有先ではなく、閲覧者ごとのローカル専用フォルダ(`~/.imgdb/shared_cache/`)に保存される(共有先の肥大化・同期対象の増大を避けるため)
 
 **既知の限界**(詳細は基本設計書21.5章): 複数人が**同時に**書き込む運用(リアルタイム共同編集)は対象外で、「交代で更新する」運用のみを想定している。元画像(フルサイズ)そのものは共有されず、共有されるのはサムネイル・メタデータ・ベクトルインデックスのみ。クラウド同期フォルダ(OneDrive/Google Drive等)では、同期が完了する前に共有先を開くと一時的に新旧データが混在して見える場合があるため、同期完了を確認してから開くこと。
@@ -557,7 +601,7 @@ sharing:
 | `drives rename`で指定した`--drive-id`が登録されていない、または新しいラベルが別のdrive_idで既に使われている | 終了コード2 | `drives list`で正しいdrive_idを確認する。ラベル重複の場合は別の表示名を指定する |
 | `drives delete`/`scan --drive-id`で指定した`--drive-id`が登録されていない | 終了コード2 | `drives list`で正しいdrive_idを確認する |
 | `search image`で指定したパスが存在しない、または画像として読み込めない | 終了コード2 | パスを確認する。GUI版は「画像ファイルのパス」欄に直接入力する方式のため、誤字・コピー時の余分な引用符等に注意する |
-| 既に同じSSD(`ssd_root`)に対して`scan`/`index migrate`/`maintenance confirm-delete --yes`/`config relocate-ssd`/`drives delete --yes`のいずれかが実行中だった(多重起動) | `AlreadyRunningError` / 終了コード6(詳細設計書8.7章・9章) | 実行中のジョブが終わるまで待って再実行する。ロックはOSが自動管理するため、前回の実行が正常終了・強制終了のいずれであっても、プロセスが終了した時点で既に解放されている。`imgdb.lock`ファイル自体を手動で削除する必要はない(8.5章)。このエラーが出続ける場合は、タスクマネージャで本当に別のimgdbプロセスが動いていないか確認する |
+| 既に同じSSD(`ssd_root`)に対して`scan`/`index migrate`/`maintenance confirm-delete --yes`/`maintenance migrate-ids`/`config relocate-ssd`/`drives delete --yes`/`share checkout`のいずれかが実行中だった(多重起動) | `AlreadyRunningError` / 終了コード6(詳細設計書8.7章・9章) | 実行中のジョブが終わるまで待って再実行する。ロックはOSが自動管理するため、前回の実行が正常終了・強制終了のいずれであっても、プロセスが終了した時点で既に解放されている。`imgdb.lock`ファイル自体を手動で削除する必要はない(8.5章)。このエラーが出続ける場合は、タスクマネージャで本当に別のimgdbプロセスが動いていないか確認する |
 | `config relocate-ssd`の移行先フォルダが空でない、移行元と同一パスである、または空き容量が不足している | `RelocationError` / 終了コード2(詳細設計書8.7章・9章) | 空のフォルダ(移行元とは別のフォルダ)を指定し直す、または空き容量を確保してから再実行する。移行元・移行先のいずれも変更されていない |
 | `config relocate-ssd`のコピーまたは整合性検証に失敗した | `RelocationError` / 終了コード1 | ログを確認する。移行元は無傷のまま残っているため、問題を解消してから同じ`--dest`で再実行すればよい(移行先に残った不完全なコピーは自動的に消去されてからやり直される) |
 | `config relocate-ssd`を二段階の`Ctrl+C`で利用者自身が中断した | 終了コード3(5.9章) | 中断は安全に行われており、移行元は無傷。再開はできないため、やり直す場合は同じコマンドを再実行する(最初から) |
@@ -568,7 +612,7 @@ sharing:
 | `share publish`で`--dest`を省略し、config.yamlの`sharing.shared_dest`も設定されていない(`share checkout`未実行) | 終了コード2 | 先に`share checkout --dest <共有先>`を実行する |
 | `share publish`で、自分の更新の一部または全部が他の人の更新と競合した | 終了コード3(5.11章・基本設計書21.4章) | エラーではなく正常な結果。表示された「競合により除外されたファイル」を確認し、必要なら再度更新してから再実行する。競合しなかった分は既に公開済み |
 | `describe`で指定した`--file-id`が登録されていない | 終了コード1(5.3.1章・基本設計書22章) | `search meta`等で正しいfile_idを確認する |
-| `describe`の対象ファイルが置かれているドライブ/フォルダが接続されていない、またはファイル自体が見つからない | 終了コード4(5.3.1章) | 対象の外付けHDDを接続してから再実行する |
+| `describe`の対象ファイルが置かれているドライブ/フォルダが接続されていない、またはファイル自体が見つからない | 終了コード1(5.3.1章) | 対象の外付けHDDを接続してから再実行する |
 | GPUが認識されない/CUDAが使えない状態で`describe`を実行した | `GpuNotAvailableError` / 終了コード5(5.3.1章) | `search text`等と同様。config.yamlの`model.vlm.device`を`"cpu"`に変更すれば(低速ながら)動かせる |
 | `sharing.mode: "readonly"`のconfig.yamlで`describe --write-db`を実行した | `ReadOnlyModeError` / 終了コード7(5.3.1章・基本設計書22章) | `--write-db`を付けない場合(表示のみ)は拒否されない。保存が必要な場合は別の(readonlyでない)プロファイルから行う |
 
@@ -602,7 +646,7 @@ sharing:
 
 ### 8.5 多重起動の防止
 
-`imgdb scan`・`imgdb index migrate`・`imgdb maintenance confirm-delete --yes`・`imgdb config relocate-ssd`・`imgdb drives delete --yes`は、同一のSSD(`ssd_root`)に対して同時に1つしか実行できない(詳細設計書8.7章)。これらのコマンドを実行すると`<ssd_root>\imgdb.lock`という空のロック用ファイルが(無ければ)作られ、どのプロセスがロックを保持しているかをOSが管理する。既に他のimgdbプロセスが実行中の状態で上記コマンドを実行すると、待たされることなく即座に`AlreadyRunningError`(終了コード6、7章)で終了する。
+`imgdb scan`・`imgdb index migrate`・`imgdb maintenance confirm-delete --yes`・`imgdb maintenance migrate-ids`・`imgdb config relocate-ssd`・`imgdb drives delete --yes`・`imgdb share checkout`は、同一のSSD(`ssd_root`)に対して同時に1つしか実行できない(詳細設計書8.7章)。これらのコマンドを実行すると`<ssd_root>\imgdb.lock`という空のロック用ファイルが(無ければ)作られ、どのプロセスがロックを保持しているかをOSが管理する。既に他のimgdbプロセスが実行中の状態で上記コマンドを実行すると、待たされることなく即座に`AlreadyRunningError`(終了コード6、7章)で終了する。
 
 このロックはOSのファイルハンドルに紐づくものであり、ファイルの「存在」そのものがロックではない。そのため、プロセスがどのように終了しても(正常終了・`Ctrl+C`・タスクマネージャでの強制終了・クラッシュ・電源断)、OSがプロセス終了時に必ず解放する。**`imgdb.lock`ファイル自体を手動で削除したり、ロックを解除する操作を行う必要は一切無い**(削除しても解決しない場合は、本当に他のimgdbプロセスがまだ動いていないかタスクマネージャで確認すること)。
 
@@ -632,3 +676,5 @@ sharing:
 - **Rev.16**: 「検索結果にファイルのフルパスも表示してほしい」「メタデータ検索で画像の縦横のドット数・ファイルサイズを絞り込みたい」という要望(詳細設計書Rev.26)を受け、5.3章に`search meta`の`--width`/`--height`/`--size`(`--size`のみバイト単位)の使用例を追加した。値は`">=72"`のような範囲式で、`"and"`で範囲の内側(両条件を満たす)、`"or"`で範囲の外側(いずれかを満たす)を指定できる(不正な式は終了コード2)。`--format json`の`SearchResult`に`size_bytes`・`full_path`(該当ドライブ/フォルダ未接続時はnull)が追加され、`--format table`の各行にもフルパス列が追加されたが、7章の終了コード・大枠の挙動には変更が無い。詳細設計書Rev.26を反映。
 - **Rev.17**: 「構築した画像特徴量のDBを利用して、選んだ画像の説明文を日本語で生成したい」という要望(基本設計書22章・Phase6、詳細設計書Rev.27)を受け、新設の5.3.1章にVLM(既定`Qwen/Qwen3-VL-8B-Instruct`)による`imgdb describe --file-id <id> [--write-db]`の使用例、`search meta --caption`での全文検索の例を追加した。7章に`describe`関連のエラー(ファイル未登録・ドライブ未接続・GPU利用不可・readonlyモードでの`--write-db`拒否)を追加した。
 - **Rev.18**: 「VLMモデルファイルは常用しないこともあるので、必要な時にダウンロード・削除できるようにしたい」という要望(基本設計書22.7章、詳細設計書Rev.29)を受け、新設の5.3.2章に`imgdb model status/download/remove`の使用例を追加した。
+- **Rev.19**: 「CLIPと相性の良いVLMをいくつか選んでダウンロードできるようにし、選択時にストレージ・VRAM使用量を提示してほしい」という要望(詳細設計書Rev.30)を受け、5.3.2章を拡張した: `imgdb model list`(候補一覧・推定ディスク/VRAM使用量・ビジョンエンコーダ種別の表示)・`imgdb model use --name`(使用モデルの切替、config.yamlへ保存)を追加し、`model status/download/remove`に`--name`(省略時はconfig.yamlの現在値)を追加した。候補一覧の表も掲載した。
+- **Rev.20**: 「ドキュメントをコードに合わせて最新化してほしい。古い仕様やコードに依拠した記述が残っていないか、各ドキュメント間の一貫性も含めて再点検してほしい」という依頼を受け、`imgdb/cli.py`との再照合を行った。`describe`のドライブ未接続/ファイル不明時の終了コードを、実際には使われていない4から正しい1へ修正した。多重起動防止の対象コマンド列挙(7章・8.5章)に、実際には同じロックを取得している`maintenance migrate-ids`・`share checkout`が漏れていたため追加した。5.11章に、`share publish`がクラウド同期フォルダでの分岐コピー検出時に公開を無効化するケース(終了コード1)の記載、`share checkout`/`share publish`の`--format json`出力形式の記載、`model download`/`remove`/`use`がローカル専用のため読み取り専用プロファイルでも拒否されない旨の記載を追加した。5.1章・5.3章・5.3.2章・5.5章に、既に実装されているが未記載だった`drives delete --format json`・`search dup --file-id`・`model`系各コマンドの`--format json`対応・`maintenance confirm-delete --file-id`の複数指定を追記した。冒頭の基本設計書・詳細設計書参照Rev番号を更新した。英語版では、`search meta --caption`の例文が英語の"beach"になっており日本語キャプションに対して意味を持たない(VLMは常に日本語で生成するため)不備があったため、日本語の例文に修正した。

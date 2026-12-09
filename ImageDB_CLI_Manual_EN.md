@@ -1,11 +1,11 @@
-# imgdb CLI Manual (Rev.18)
+# imgdb CLI Manual (Rev.20)
 
 [Japanese version](./ImageDB_CLI_Manual.md)
 
 User manual for "imgdb", the CLI (command-line tool) of the external HDD image management / similarity search system.
 
 > [!NOTE]
-> This manual is based on the specifications finalized in the [Basic Design](./ImageDB_BasicDesign_EN.md) (Rev.10) and [Detailed Design](./ImageDB_DetailedDesign_EN.md) (Rev.26). Phase 1 implementation (the imgdb core) is complete. Phase 5 (multi-profile management and multi-person sharing, section 5.11, Basic Design §21) is implemented on both the CLI core (the imgdb package) side and the GUI wrapper side (GUI Wrapper Design, chapter 12) — see [GUI Manual](./ImageDB_GUI_Manual_EN.md) §4.9. If any discrepancy is found with actual behavior (error message wording, output format details, etc.), update this manual to match the real system. See the "Change Log" at the end for past revision history and rationale.
+> This manual is based on the specifications finalized in the [Basic Design](./ImageDB_BasicDesign_EN.md) (Rev.14) and [Detailed Design](./ImageDB_DetailedDesign_EN.md) (Rev.31). Phase 1 implementation (the imgdb core) is complete. Phase 5 (multi-profile management and multi-person sharing, section 5.11, Basic Design §21) is implemented on both the CLI core (the imgdb package) side and the GUI wrapper side (GUI Wrapper Design, chapter 12) — see [GUI Manual](./ImageDB_GUI_Manual_EN.md) §4.9. If any discrepancy is found with actual behavior (error message wording, output format details, etc.), update this manual to match the real system. See the "Change Log" at the end for past revision history and rationale.
 
 ---
 
@@ -281,6 +281,9 @@ imgdb drives delete --drive-id 1
 
 # After confirming, actually delete
 imgdb drives delete --drive-id 1 --yes
+
+# --format json returns {"file_count": <count>, "executed": <whether it ran>}
+imgdb drives delete --drive-id 1 --format json
 ```
 
 ### 5.2 Scan (Ingesting Images)
@@ -321,6 +324,9 @@ imgdb search similar --file-id 12345 --top-k 20
 # Find near-duplicate images
 imgdb search dup --phash-threshold 6
 
+# Explicitly specify the reference file
+imgdb search dup --file-id 12345 --phash-threshold 6
+
 # Filter by file name, capture date, camera, and storage drive (fast metadata search, no embedding used)
 imgdb search meta --name "IMG_" --camera "Canon" --after 2020-01-01 --before 2020-12-31 --drive-label "HDD-01"
 
@@ -349,25 +355,58 @@ imgdb describe --file-id 12345 --write-db
 
 # A saved caption can be full-text searched via search meta --caption
 # (3+ character queries use FTS; 1-2 character queries fall back to LIKE automatically)
-imgdb search meta --caption "beach"
+imgdb search meta --caption "海辺"
+
+# --format json returns {"file_id","caption_ja","model","written"} (same shape even without --write-db)
+imgdb describe --file-id 12345 --format json
 ```
 
-This is an error if the drive/folder holding the original file is not connected (there is no fallback to the thumbnail). If `model.vlm.device: cuda` is left set while no GPU is available, this fails the same way CLIP search does (exit code 5).
+(The caption itself is always generated in Japanese by the VLM, so the search term here must be Japanese too — an English term such as "beach" would not match anything.)
 
-### 5.3.2 Downloading / Removing the Captioning Model (model)
+This is an error (exit code 1) if the drive/folder holding the original file is not connected (there is no fallback to the thumbnail). If `model.vlm.device: cuda` is left set while no GPU is available, this fails the same way CLIP search does (exit code 5).
 
-The VLM model's weight files are several GB to over ten GB, and sit on disk doing nothing while the captioning feature is never used. Separately from the automatic download on `describe`, you can download it only when you need it and delete it again once you no longer do (Basic Design ch. 22.7, Phase6). This is a light operation that never loads the model, so it works even without a GPU.
+### 5.3.2 Selecting / Downloading / Removing the Captioning Model (model)
+
+The VLM model's weight files are several GB to over ten GB, and sit on disk doing nothing while the captioning feature is never used. Separately from the automatic download on `describe`, you can download it only when you need it and delete it again once you no longer do (Basic Design ch. 22.7, Phase6). You can also pick any model from a list of candidates that includes ones well-suited to pairing with CLIP (CLIP/SigLIP-family vision encoders), and switch the model in use (Phase6 extension). `status`/`list`/`download`/`remove` are light operations that never load the model, so they work even without a GPU.
 
 ```powershell
-# Check whether it is downloaded, and how much space it uses
+# List the selectable models (each entry shows estimated disk usage, estimated VRAM usage,
+# vision encoder type, whether it's downloaded, and whether it's currently in use)
+imgdb model list
+
+# Check whether the model currently set in config.yaml's model.vlm.name is downloaded, and how much space it uses
 imgdb model status
 
-# Fetch it if not already downloaded (writes to the same location as describe's automatic first-use download)
-imgdb model download
+# Check the state of any model (omit --name to target config.yaml's current value)
+imgdb model status --name Qwen/Qwen3-VL-4B-Instruct
 
-# Delete it once no longer needed (frees disk space; the next describe re-downloads it)
-imgdb model remove
+# Fetch it if not already downloaded (writes to the same location as describe's automatic
+# first-use download; omit --name to target config.yaml's current value; prints the
+# estimated size/VRAM usage before downloading)
+imgdb model download --name llava-hf/llava-1.5-7b-hf
+
+# Delete it once no longer needed (frees disk space; downloading it again re-fetches it)
+imgdb model remove --name llava-hf/llava-1.5-7b-hf
+
+# Switch the model that describe/the GUI's "Generate caption" uses from now on (only saves to
+# config.yaml; does not download automatically. If not yet downloaded, it is downloaded
+# automatically the next time describe runs)
+imgdb model use --name Qwen/Qwen3-VL-4B-Instruct
 ```
+
+`list`/`status`/`download`/`remove`/`use` all support `--format json`.
+
+The candidates `model list` presents (`VLM_MODEL_PRESETS` in `imgdb/config.py`) are:
+
+| repo id | approx. params | vision encoder | approx. disk | approx. VRAM (none/int8/int4) |
+| --- | --- | --- | --- | --- |
+| `Qwen/Qwen3-VL-2B-Instruct` | 2B | Qwen3-VL-specific | ~4.5GB | ~6.0/3.5/2.5GB |
+| `Qwen/Qwen3-VL-4B-Instruct` | 4B | Qwen3-VL-specific | ~8.0GB | ~9.5/5.0/3.0GB |
+| `Qwen/Qwen3-VL-8B-Instruct` (default) | 8B | Qwen3-VL-specific | ~16.0GB | ~18.0/9.5/5.5GB |
+| `llava-hf/llava-1.5-7b-hf` | 7B | OpenAI CLIP ViT-L/14-336px | ~14.0GB | ~15.5/7.7/4.7GB |
+| `llava-hf/llava-v1.6-mistral-7b-hf` | 7B | OpenAI CLIP ViT-L/14-336px (higher resolution) | ~15.0GB | ~16.5/8.5/5.0GB |
+
+These disk/VRAM figures are rough estimates taken from Hugging Face model cards and similar sources, and vary by runtime environment. `--name` also accepts any Hugging Face repo id not in this list (limited to models that work through transformers' `AutoModelForImageTextToText`/`AutoProcessor`). The LLaVA entries use CLIP's vision encoder directly, but since their LLM is English-centric, caption quality/fluency for the Japanese instruction in `model.vlm.prompt` may be weaker than the Qwen3-VL family.
 
 ### 5.4 Viewing Search Results (HTML Export)
 
@@ -391,6 +430,9 @@ imgdb maintenance review-missing --retention-days 30
 
 # After reviewing the list, actually mark them as deleted (nothing changes unless --yes is given)
 imgdb maintenance confirm-delete --all-reviewed --yes
+
+# Individual file_ids can also be specified (--file-id can be repeated)
+imgdb maintenance confirm-delete --file-id 101 --file-id 102 --yes
 
 # Delete orphaned thumbnails
 imgdb maintenance gc-thumbnails
@@ -449,7 +491,7 @@ imgdb config relocate-ssd --dest E:\ImageDB
 - The copy does not support resuming a partial transfer. **If interrupted, the next run starts over from scratch** (this can take several hours at tens/hundreds of GB scale). Because of this, a single `Ctrl+C` does not interrupt it — it just shows a warning ("Aborting now means the copy will start over from scratch next time. If you really want to abort, press Ctrl+C again within 10 seconds.") and continues. To really interrupt, press `Ctrl+C` a second time within 10 seconds
 - For a termination with no chance to show a warning, such as `taskkill /F` or a PC crash, the result is always the "starts from scratch next time" behavior. Any incomplete copy left at the destination is automatically cleared and restarted from scratch the next time you re-run with the same `--dest`, so there's nothing to clean up manually
 - The source folder is **never automatically deleted** on completion. Delete it manually once you've confirmed the new location works correctly
-- While running, `scan`/`index migrate`/`maintenance confirm-delete --yes`/`drives delete --yes` cannot be run concurrently against the same `ssd_root` (subject to the multi-launch-prevention lock in chapter 8.5; exit code 6)
+- While running, `scan`/`index migrate`/`maintenance confirm-delete --yes`/`maintenance migrate-ids`/`drives delete --yes`/`share checkout` cannot be run concurrently against the same `ssd_root` (subject to the multi-launch-prevention lock in chapter 8.5; exit code 6)
 
 When done via the GUI wrapper, you just pick the destination folder in the setup-screen wizard, and the GUI runs the command above on your behalf (see the GUI Manual).
 
@@ -494,6 +536,9 @@ imgdb maintenance migrate-ids
 
 ```powershell
 imgdb share checkout --dest \\NAS\ImageDB_Shared
+
+# --format json returns {"dest","seq"} (the shared destination's version number at checkout time)
+imgdb share checkout --dest \\NAS\ImageDB_Shared --format json
 ```
 
 - If the given shared destination has nothing in it yet, the local DB is published there as-is, and this profile becomes the first participant for that destination
@@ -512,6 +557,8 @@ imgdb share publish
 - If another profile already published since you did, and the changes were to different files/drives, they are auto-merged and published together (exit code 0)
 - If both sides independently changed the same file's state, only the overlapping portion is excluded as "conflicted with someone else's update and was not incorporated," and the rest is published (exit code 3). The excluded file's local state is left unchanged, and gets overwritten with the shared destination's contents at the next `share checkout`
 - If the overlap covers the entirety of your update, nothing is published (exit code 3)
+- If the shared destination is a cloud-sync folder (OneDrive/Google Drive, etc.), the post-claim re-check (after `sharing.publish_recheck_delay_seconds` seconds) may discover that sync delay let another participant's write create a diverging copy, in which case your publish can be invalidated (exit code 1 — re-running `share publish`, which rebuilds on top of the latest content, resolves it)
+- `--format json` returns `{"dest","conflicting_hashes","nothing_published","invalidated","published"}`
 
 **Setting up a read-only viewing profile (`"readonly"`)**: anyone who only wants to browse the shared destination creates a separate config.yaml whose `paths.ssd_root` points directly at the shared destination itself (no checkout needed).
 
@@ -522,7 +569,8 @@ sharing:
   mode: "readonly"
 ```
 
-- Under this config.yaml, every write command (`drives register`, `scan`, `maintenance confirm-delete`, etc.) is rejected immediately, before doing anything (exit code 7). Read-only commands (`search`, `status`, `drives list`, etc.) work as usual
+- Under this config.yaml, `drives register/rename/delete`, `scan`, `maintenance confirm-delete/gc-thumbnails/migrate-ids`, `index migrate`, `config relocate-ssd`, `share publish`, and `describe --write-db` are all rejected immediately, before doing anything (exit code 7). Read-only commands (`search`, `status`, `drives list`, etc.) work as usual
+- `model download`/`model remove`/`model use` act only on the local-only model cache and the local-only config.yaml, so they are exempt from this rejection (they work even on a readonly profile)
 - The CLIP model cache (hundreds of MB or more) is not stored at the shared destination; it goes to a local-only folder per viewer (`~/.imgdb/shared_cache/`), to avoid bloating the shared destination or its sync footprint
 
 **Known limitations** (see Basic Design §21.5 for details): multiple people writing **at the same time** (real-time collaborative editing) is out of scope; only a "take turns updating" workflow is supported. The original full-size images themselves are never shared — only thumbnails, metadata, and the vector index are. On cloud-sync folders (OneDrive, Google Drive, etc.), opening the shared destination before sync has finished may briefly show a mix of old and new data; confirm sync has completed before opening it.
@@ -557,7 +605,7 @@ sharing:
 | The `--drive-id` given to `drives rename` is not registered, or the new label is already used by a different drive_id | Exit code 2 | Check the correct drive_id with `drives list`. For a duplicate label, specify a different display name |
 | The `--drive-id` given to `drives delete`/`scan --drive-id` is not registered | Exit code 2 | Check the correct drive_id with `drives list` |
 | The path given to `search image` does not exist, or cannot be read as an image | Exit code 2 | Check the path. In the GUI, this is entered directly into the "image file path" field, so watch out for typos or stray quotes from copy-pasting |
-| `scan`/`index migrate`/`maintenance confirm-delete --yes`/`config relocate-ssd`/`drives delete --yes` was already running against the same SSD (`ssd_root`) (multiple launch) | `AlreadyRunningError` / exit code 6 (Detailed Design, chapter 8.7 and chapter 9) | Wait for the running job to finish and re-run. The lock is managed automatically by the OS, so whether the previous run ended normally or was force-killed, it is already released once that process has exited. There's no need to manually delete the `imgdb.lock` file itself (chapter 8.5). If this error keeps appearing, check in Task Manager whether another imgdb process is really still running |
+| `scan`/`index migrate`/`maintenance confirm-delete --yes`/`maintenance migrate-ids`/`config relocate-ssd`/`drives delete --yes`/`share checkout` was already running against the same SSD (`ssd_root`) (multiple launch) | `AlreadyRunningError` / exit code 6 (Detailed Design, chapter 8.7 and chapter 9) | Wait for the running job to finish and re-run. The lock is managed automatically by the OS, so whether the previous run ended normally or was force-killed, it is already released once that process has exited. There's no need to manually delete the `imgdb.lock` file itself (chapter 8.5). If this error keeps appearing, check in Task Manager whether another imgdb process is really still running |
 | `config relocate-ssd`'s destination folder is not empty, is the same path as the source, or has insufficient free space | `RelocationError` / exit code 2 (Detailed Design, chapter 8.7 and chapter 9) | Specify an empty folder (different from the source), or free up space and re-run. Neither the source nor the destination is changed |
 | `config relocate-ssd`'s copy or integrity verification failed | `RelocationError` / exit code 1 | Check the log. The source remains untouched, so once the issue is resolved, simply re-run with the same `--dest` (any incomplete copy left at the destination is automatically cleared before starting over) |
 | The user interrupted `config relocate-ssd` via the two-step `Ctrl+C` | Exit code 3 (section 5.9) | The interruption is safe and the source is untouched. Resuming is not possible, so re-run the same command to start over from scratch if needed |
@@ -568,7 +616,7 @@ sharing:
 | `share publish` omitted `--dest` and config.yaml's `sharing.shared_dest` is also unset (i.e. `share checkout` was never run) | Exit code 2 | Run `share checkout --dest <shared destination>` first |
 | `share publish`: some or all of your update conflicted with someone else's update | Exit code 3 (section 5.11, Basic Design §21.4) | Not an error — a normal outcome. Review the "excluded due to conflict" file list shown, redo those files if needed, then re-run. The non-conflicting portion has already been published |
 | The `--file-id` given to `describe` is not registered | Exit code 1 (section 5.3.1, Basic Design §22) | Check the correct file_id, e.g. via `search meta` |
-| The drive/folder holding `describe`'s target file is not connected, or the file itself is missing | Exit code 4 (section 5.3.1) | Connect the external HDD in question and re-run |
+| The drive/folder holding `describe`'s target file is not connected, or the file itself is missing | Exit code 1 (section 5.3.1) | Connect the external HDD in question and re-run |
 | GPU not recognized / CUDA unavailable while running `describe` | `GpuNotAvailableError` / exit code 5 (section 5.3.1) | Same as `search text`, etc. Changing config.yaml's `model.vlm.device` to `"cpu"` lets it run (slowly) |
 | `describe --write-db` was run against a config.yaml with `sharing.mode: "readonly"` | `ReadOnlyModeError` / exit code 7 (section 5.3.1, Basic Design §22) | Without `--write-db` (display only), this is not rejected. If saving is needed, do it from a different (non-readonly) profile |
 
@@ -602,7 +650,7 @@ sharing:
 
 ### 8.5 Preventing Multiple Launches
 
-`imgdb scan`, `imgdb index migrate`, `imgdb maintenance confirm-delete --yes`, `imgdb config relocate-ssd`, and `imgdb drives delete --yes` can each run only once at a time against the same SSD (`ssd_root`) (Detailed Design, chapter 8.7). Running these commands creates an empty lock file at `<ssd_root>\imgdb.lock` (if it doesn't already exist), and the OS tracks which process holds the lock. If another imgdb process is already running one of the commands above, a new attempt exits immediately with `AlreadyRunningError` (exit code 6, chapter 7) with no waiting.
+`imgdb scan`, `imgdb index migrate`, `imgdb maintenance confirm-delete --yes`, `imgdb maintenance migrate-ids`, `imgdb config relocate-ssd`, `imgdb drives delete --yes`, and `imgdb share checkout` can each run only once at a time against the same SSD (`ssd_root`) (Detailed Design, chapter 8.7). Running these commands creates an empty lock file at `<ssd_root>\imgdb.lock` (if it doesn't already exist), and the OS tracks which process holds the lock. If another imgdb process is already running one of the commands above, a new attempt exits immediately with `AlreadyRunningError` (exit code 6, chapter 7) with no waiting.
 
 This lock is tied to an OS file handle; the file's mere "existence" is not itself the lock. So no matter how the process ends (normal exit, `Ctrl+C`, a forced kill in Task Manager, a crash, a power loss), the OS always releases it when the process exits. **There is never any need to manually delete the `imgdb.lock` file or perform any kind of lock-release operation** (if deleting it doesn't fix things, check in Task Manager whether another imgdb process is genuinely still running).
 
@@ -632,3 +680,5 @@ This section records what changed in each revision and why; refer to the chapter
 - **Rev.16**: In response to requests to "also show the file's full path in search results" and to "let metadata search filter by the image's width/height in pixels and by file size" (Detailed Design Rev.26), added a `search meta` usage example in §5.3 for `--width`/`--height`/`--size` (`--size` in bytes only). The value is a range expression like `">=72"`, where `"and"` selects rows inside a range (both conditions) and `"or"` selects rows outside a range (either condition); a malformed expression exits with code 2. `--format json`'s `SearchResult` gained `size_bytes` and `full_path` (null when the drive/folder is not connected), and `--format table` rows gained a full-path column, but there is no other change to chapter 7's exit codes or overall behavior. Reflects Detailed Design Rev.26.
 - **Rev.17**: In response to a request to "use the already-built image feature DB to generate a Japanese caption for a selected image" (Basic Design chapter 22, Phase6; Detailed Design Rev.27), added new §5.3.1 with usage examples for `imgdb describe --file-id <id> [--write-db]` using a VLM (default `Qwen/Qwen3-VL-8B-Instruct`), and for full-text search via `search meta --caption`. Added `describe`-related errors to chapter 7 (file not registered, drive not connected, GPU unavailable, `--write-db` rejected under read-only mode).
 - **Rev.18**: In response to a request that "the VLM model file isn't always used, so let me download/delete it on demand" (Basic Design ch. 22.7; Detailed Design Rev.29), added new §5.3.2 with usage examples for `imgdb model status/download/remove`.
+- **Rev.19**: In response to a request to "let me pick from several VLMs well-suited to pairing with CLIP and download one, showing its storage and VRAM requirements at selection time" (Detailed Design Rev.30), extended §5.3.2: added `imgdb model list` (lists candidates with estimated disk/VRAM usage and vision-encoder type) and `imgdb model use --name` (switches the model in use, saved to config.yaml), and added `--name` (defaulting to config.yaml's current value) to `model status/download/remove`. Also added the candidate list table.
+- **Rev.20**: Re-checked this manual against `imgdb/cli.py` in response to a request to bring the documentation up to date with the code and re-check consistency across documents, including any remaining references to outdated specs. Fixed `describe`'s exit code for a disconnected drive/missing file from an unused 4 to the correct 1. The lists of commands subject to the multi-launch-prevention lock (ch. 7, §8.5) were missing `maintenance migrate-ids` and `share checkout`, which actually acquire the same lock; added them. Added to §5.11: the case where `share publish` can invalidate a publish after detecting a diverging copy on a cloud-sync folder (exit code 1), the `--format json` shapes for `share checkout`/`share publish`, and a note that `model download`/`remove`/`use` act only on local-only state and so are not rejected on a read-only profile. Added `drives delete --format json`, `search dup --file-id`, `--format json` support for the `model` subcommands, and repeated `--file-id` for `maintenance confirm-delete` — all already implemented but previously undocumented — to §5.1/§5.3/§5.3.2/§5.5. Updated the Basic Design / Detailed Design reference versions at the top. Fixed the `search meta --caption` example, which used the English word "beach" even though a VLM-generated caption is always Japanese and an English term would never match — changed to a Japanese example.

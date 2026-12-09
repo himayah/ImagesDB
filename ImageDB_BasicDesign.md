@@ -1,4 +1,4 @@
-# 外付けHDD画像管理・類似検索システム 基本設計書(Rev.12)
+# 外付けHDD画像管理・類似検索システム 基本設計書(Rev.14)
 
 [English version](./ImageDB_BasicDesign_EN.md)
 
@@ -70,7 +70,9 @@ imgdb/
 ├─ cli.py             # argparseサブコマンド
 ├─ i18n.py            # 表示メッセージの英語/日本語切替(--lang、既定en。詳細設計書10.1章)
 ├─ db/
-│   ├─ metadata.py    # drives/files/scan_sessions/vector_index_state CRUD
+│   ├─ metadata.py    # drives/files/scan_sessions/vector_index_state CRUD、グローバルID
+│   │                 # 計算(compute_drive_id/compute_file_id)・sync_state・
+│   │                 # checkout_baseline_*・caption関連CRUD(21章・22章、Phase5/6)
 │   ├─ thumbnails.py  # thumbnails.db CRUD(別ファイル)
 │   ├─ schema_metadata.sql    # metadata.dbのDDL
 │   └─ schema_thumbnails.sql  # thumbnails.dbのDDL(metadata.dbとはファイル単位で分離)
@@ -87,12 +89,16 @@ imgdb/
 │   └─ wal.py             # vectors.wal 追記/再生/truncate(全バックエンド共通)
 ├─ search/
 │   └─ query.py / vector_search.py / meta_search.py / phash_search.py
-├─ ops/                # ドライブ識別・保守・バックアップ(詳細設計書8.7章)
+├─ caption/
+│   └─ describe.py    # VLMによる画像の日本語説明文生成(22章、Phase6)
+├─ ops/                # ドライブ識別・保守・バックアップ・共有(詳細設計書8.7章)
 │   ├─ volume.py       # ctypesによるvolume_guid解決(追加パッケージ・管理者権限不要、実機検証済み)
 │   ├─ maintenance.py  # review_missing / confirm_delete / delete_drive(対話プロンプト無し、dry-run既定)
 │   ├─ backup.py       # run_backup(SQLite VACUUM INTOによるオンラインバックアップ)
 │   ├─ lock.py         # OSレベルの排他ロックによる多重起動防止(詳細設計書8.7章)
 │   ├─ relocate.py     # ssd_root移行(詳細設計書8.7章)
+│   ├─ share.py        # publish_share/checkout_share/check_and_merge(複数人での共有、21章、Phase5)
+│   ├─ idmigrate.py    # migrate_ids(ローカル連番IDからグローバルIDへの移行、21.3章、Phase5)
 │   └─ licenses.py     # 使用パッケージの名前・版数・ライセンス種別を列挙(詳細設計書8.7章)
 └─ ui/
     └─ html_export.py  # 検索結果サムネ一覧をHTML出力
@@ -128,6 +134,7 @@ erDiagram
         string status
         string missing_since
         int vector_synced
+        string caption_ja
     }
     SCAN_SESSIONS {
         int session_id PK
@@ -182,6 +189,9 @@ CREATE TABLE files (
     status          TEXT NOT NULL DEFAULT 'active',  -- active/missing/deleted
     missing_since   TEXT,                   -- active復帰時はNULLに戻す(詳細設計書4章)
     vector_synced   INTEGER NOT NULL DEFAULT 0,
+    caption_ja           TEXT,  -- VLMが生成した日本語説明文(22章、Phase6)
+    caption_model        TEXT,  -- 生成時のmodel.vlm.name
+    caption_generated_at TEXT,
     created_at      TEXT NOT NULL,
     updated_at      TEXT NOT NULL,
     UNIQUE(drive_id, rel_path)
@@ -212,6 +222,13 @@ CREATE TRIGGER files_au AFTER UPDATE ON files BEGIN
     VALUES (new.file_id, new.file_name, new.rel_path);
 END;
 
+-- 日本語の説明文(caption_ja)専用のFTS5テーブル(22章、Phase6)。files_ftsの既定
+-- unicode61トークナイザは日本語の分かち書きができないため、CJK向けの
+-- trigramトークナイザを使う(MeCab等の追加依存は不要)
+CREATE VIRTUAL TABLE files_caption_fts USING fts5(caption_ja,
+    content='files', content_rowid='file_id', tokenize='trigram');
+-- files_ai/ad/auと同様のトリガーをcaption_ja用にも設ける(詳細設計書3章)
+
 CREATE TABLE scan_sessions (
     session_id    INTEGER PRIMARY KEY AUTOINCREMENT,
     drive_id      INTEGER REFERENCES drives(drive_id),
@@ -236,6 +253,32 @@ CREATE TABLE vector_index_state (
     last_synced_vector_id  INTEGER NOT NULL DEFAULT 0,
     index_file_path        TEXT NOT NULL,
     updated_at             TEXT NOT NULL
+);
+
+-- DB単位の単一行キー値ストア(グローバルID移行済みフラグ等、21.3章)
+CREATE TABLE schema_meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
+-- sharing.mode=="collaborative"のチェックアウト/公開状態(1行限り、21.4章)
+CREATE TABLE sync_state (
+    shared_dest  TEXT,
+    base_seq     INTEGER NOT NULL DEFAULT 0,
+    publisher_id TEXT
+);
+
+-- チェックアウト/公開成功時点のfiles/drivesの軽量な基準(21.4章)。1世代のみ保持
+CREATE TABLE checkout_baseline_files (
+    file_id           INTEGER PRIMARY KEY,
+    content_hash      TEXT NOT NULL,
+    status            TEXT NOT NULL,
+    canonical_file_id INTEGER
+);
+CREATE TABLE checkout_baseline_drives (
+    drive_id    INTEGER PRIMARY KEY,
+    volume_guid TEXT NOT NULL,
+    subpath     TEXT NOT NULL
 );
 
 -- thumbnails.db
@@ -455,7 +498,7 @@ flowchart TD
     P2["Phase2: スケールアウト<br/>複数ドライブ管理、WAL再開性、<br/>FTS5検索、HTML出力"] -->|"複数ドライブ運用開始"| P3
     P3["Phase3: HNSW導入<br/>vector_countがflat_max_vectorsに接近"] -->|"継続成長"| P4
     P4["Phase4: IVF-PQ移行・運用強化<br/>vector_countがhnsw_max_vectorsに接近、<br/>バックアップ自動化"]
-    P1 -->|"GUI実運用開始後の要望"| P5["Phase5: マルチプロファイル管理・<br/>複数人での共有(計画)"]
+    P1 -->|"GUI実運用開始後の要望"| P5["Phase5: マルチプロファイル管理・<br/>複数人での共有(実装済み)"]
     P1 -->|"GUI実運用開始後の要望"| P6["Phase6: VLMによる画像の<br/>日本語説明文生成(実装済み)"]
 ```
 
@@ -549,7 +592,7 @@ open_clip_torch等を素のpip installで追加する過程で、依存解決に
 
 ## 20. 次のステップ
 
-本基本設計書の内容に基づき、詳細設計([ImageDB_DetailedDesign.md](./ImageDB_DetailedDesign.md))でDDL最終化・モジュールインターフェース定義を行い、Phase1の実装は完了している。残るは実データでの受け入れテスト(15章)。Phase5(21章)もCLI本体・GUIラッパーともに実装が完了している。
+本基本設計書の内容に基づき、詳細設計([ImageDB_DetailedDesign.md](./ImageDB_DetailedDesign.md))でDDL最終化・モジュールインターフェース定義を行い、Phase1の実装は完了している。残るは実データでの受け入れテスト(15章)。Phase5(21章)・Phase6(22章)もCLI本体・GUIラッパーともに実装が完了している。
 
 ## 21. マルチプロファイル管理と複数人での共有(Phase5。実装済み)
 
@@ -581,7 +624,7 @@ open_clip_torch等を素のpip installで追加する過程で、依存解決に
 
 - `drive_id`: `(volume_guid, subpath)`から決定的に計算する(`volume_guid`はハードウェア由来のGUIDで、元から全プロファイル共通の値)
 - `file_id`: `(volume_guid, subpath, rel_path)`から決定的に計算する(ファイルの「置かれている場所」の識別子。同一content_hashの重複ファイルは別々の場所にあるため、同一視してはいけないことに注意。重複検出自体は既存どおり`content_hash`で行う)
-- いずれも計算結果をfaissが要求する`int64`の範囲に収める(64bitへの切り詰め)。これにより、2人が独立に見つけた別々のファイル・ドライブは、連絡なしに同じID空間へ書き込んでも衝突しない(ごくわずかな確率を除く、21.5章参照)
+- いずれも計算結果をfaissが要求する`int64`の範囲に収める(ハッシュの先頭8バイトから符号ビットを0に固定した63bit相当の値を使う)。これにより、2人が独立に見つけた別々のファイル・ドライブは、連絡なしに同じID空間へ書き込んでも衝突しない(ごくわずかな確率を除く、21.5章参照)
 - `canonical_file_id`(重複ファイルの代表行)の選定ルールも、「先に見つかった方」という発見順に依存した基準から、「同じcontent_hashを持つ候補の中でfile_id(ハッシュ値)が最小の方」のような、**発見順に依存しない決定的な基準**へ変更する(複数人が独立に発見しても同じ結論になるようにするため)
 
 **既存に蓄積済みのDBの扱い**: この変更のために**再スキャン(全画像の再読込・GPU推論・ハッシュ再計算)は不要**である。サムネイルは元から`content_hash`キーで無関係。CLIP埋め込みベクトルの値そのものは変わらず、IDの付け替えのみで済む(既存の`index migrate`(詳細設計書8.5章)と同様に、全ベクトルを読み出して新しいIDで入れ直す処理を再利用する)。metadata.db側もID列と外部キー参照(`canonical_file_id`、`files.drive_id`等)の付け替えのみで済む。この付け替えを行う1回限りの移行ツール(`imgdb maintenance migrate-ids`)を新設する(詳細設計書8.7章)。**`"collaborative"`モードで使うにはこの移行が前提条件となる**(未移行のDBを`"collaborative"`として使おうとした場合はConfigErrorで拒否する)。`"owner"`・`"readonly"`モードでは移行は必須ではない(マージが起きないため、ローカル連番のままでも問題ない)。
@@ -604,7 +647,7 @@ open_clip_torch等を素のpip installで追加する過程で、依存解決に
 ### 21.5 既知の限界(対象外とする範囲とリスク)
 
 - **複数ファイルをまたいだ公開の原子性**: `share publish`は1ファイルずつはアトミックに置き換えるが、スナップショットの複数ファイル全体としては一瞬だけ新旧が混在する可能性がある。致命的な破損にはならないが、クラウド同期フォルダはファイル単位で非同期に同期されるため、同期の途中で開くと一時的に新旧データが混在して見える場合がある。運用上の注意(同期完了を確認してから開く)で対応する(コードでは解決しない)
-- **ハッシュ衝突はゼロではない**: `file_id`/`drive_id`を64bitへ切り詰める都合上、理論上の衝突確率はごくわずかだが存在する(数百万〜1000万件規模で数十万分の1程度の目安)。衝突検出時はソルトを変えて再計算するフォールバックは、移行ツールだけの特別処理ではなく、移行後の通常のファイル追加時(ローカル内の衝突)・公開時(他者との衝突)にも恒常的に適用する仕組みとして実装する(21.3章)
+- **ハッシュ衝突はゼロではない**: `file_id`/`drive_id`を63bit相当(符号ビットを0に固定)へ切り詰める都合上、理論上の衝突確率はごくわずかだが存在する(数百万〜1000万件規模で数十万分の1程度の目安)。衝突検出時はソルトを変えて再計算するフォールバックは、移行ツールだけの特別処理ではなく、移行後の通常のファイル追加時(ローカル内の衝突)・公開時(他者との衝突)にも恒常的に適用する仕組みとして実装する(21.3章)
 - **競合時は衝突した分だけが破棄される**: 21.4章の見直しにより、「重なれば更新を全部破棄」ではなく「重なった`content_hash`だけを除外し、残りはマージして公開する」方式に改めた。これにより無関係な大量の更新作業が1件の競合で丸ごと無駄になることは避けられるが、除外された個々のファイルについては再度の更新作業(再スキャン等)が必要になる点は変わらない。運用としては、更新する人同士で軽く声をかけ合うことを推奨する(本機構はそれを強制しないための安全網であり、調整自体を代替するものではない)
 - **版番号確定の競合は、NAS/SMB等の本物の共有ファイルシステムでは排他的な新規作成によりほぼ確実に排除できるが、クラウド同期フォルダでは結果整合の性質上完全には排除できない**(21.4章3項)。残存するタイブレークは発行者IDに基づく決定的な基準で機械的に行われるため、PCの時計のずれや改ざんの影響を受けない。低頻度利用では実害は小さいと判断する
 - **元画像(フルサイズ)そのものの共有は対象外**。共有されるのはサムネイル・メタデータ・ベクトルインデックスのみ
@@ -650,6 +693,8 @@ Web調査の結果(2026年時点の情報。日本語キャプション生成に
 
 **確定方針**: 既定モデルは汎用性とエコシステムの成熟度から`Qwen/Qwen3-VL-8B-Instruct`とする。モデル名は`config.yaml`の`model.vlm.name`だけで切り替えられる設計とし、日本語の自然さを優先したい場合はSarashina2-Visionへそのまま切り替えて試せるようにする(コード側は特定モデルに強く依存しない、`transformers`の`AutoProcessor`/`AutoModelForImageTextToText`相当のAPIで動かす)。想定GPU VRAMは12〜16GB程度のため、既定で`quantization: "int8"`(`transformers`の`BitsAndBytesConfig`経由)にして8B級モデルを載せる。VRAMがさらに厳しい場合は`model.vlm.name`を`Qwen/Qwen3-VL-4B-Instruct`に変更するだけで小さいモデルへ切替できる。
 
+**Rev.13での拡張(22.7章)**: 「CLIPと相性の良いVLMをいくつか選んでダウンロードできるようにしてほしい」という要望を受け、Qwen3-VL系の軽量/重量バリエーション(2B/4B/8B)に加え、CLIPのビジョンエンコーダを直接採用した代表的なVLMである`llava-hf/llava-1.5-7b-hf`・`llava-hf/llava-v1.6-mistral-7b-hf`(いずれもOpenAI CLIP ViT-L/14-336px)を候補一覧(`VLM_MODEL_PRESETS`)に加えた。LLaVA系はLLMが英語中心のため、`model.vlm.prompt`の日本語指示に対する説明文の精度・流暢さはQwen3-VL系に劣る可能性があるが、「CLIPそのものをビジョンエンコーダに使うVLMを試したい」という需要に応えるため候補に含めた。各候補の推定ディスク使用量・quantization別の推定VRAM使用量は、ダウンロード前にCLI(`model list`)・GUI(設定画面)の双方で提示する。
+
 ### 22.3 スコープ: 単発生成のみ(バッチ生成は対象外)
 
 今回の機能は「GUIの詳細パネルで選んだ1枚を都度生成する」ことに限定する。検索結果やDB全体に対して一括で説明文を生成するバッチ処理(スキャン時の常駐ワーカープロセス化等)は、本リビジョンのスコープ外とする。これにより、VLMモデルは呼び出しごとにロードする単純な実装で済む(既存の`search text/image/similar`コマンドと同じ流儀)。将来、一括生成の需要が明確になった場合は、`pipeline/embedding.py`(8.4章)と同様の常駐ワーカー・バッチ推論への拡張を別途検討する。
@@ -666,9 +711,13 @@ VLMへの入力は、サムネイル(長辺256px、6章)ではなく元ファイ
 
 詳細はImageDB_DetailedDesign.md 8.1章(VlmConfig・load_vlm_model)・8.2章(caption列・update_caption・resolve_original_file)・8.6章(caption_likeフィルタ)・8.8章(caption/describe.py)・10.1章(describeサブコマンド)・11章(設定スキーマ)を参照。GUIラッパー側はImageDB_GUI_Design.mdを参照。
 
-### 22.7 モデルファイルのオンデマンドダウンロード・削除
+### 22.7 モデルの選択・オンデマンドダウンロード・削除
 
-VLMモデルの重みファイルは数GB〜十数GBと巨大で、かつ説明文生成機能自体を使わない利用者もいるため、describe実行時に初回自動ダウンロードされる挙動(22.2章)とは別に、CLI(`imgdb model status`/`download`/`remove`)とGUI(設定画面の「ダウンロード」「削除」ボタン)の両方から、使う時だけ明示的にダウンロードし、不要になったら削除できるようにする。モデルのロード(GPU/VRAM使用)は行わず、`huggingface_hub`のキャッシュ走査・ダウンロード・削除APIのみを使う軽い処理のため、GPU無し環境でも実行できる。詳細はImageDB_DetailedDesign.md 8.1章(vlm_cache_info・download_vlm_model・remove_vlm_model)・10.1章(modelサブコマンド)を参照。
+VLMモデルの重みファイルは数GB〜十数GBと巨大で、かつ説明文生成機能自体を使わない利用者もいるため、describe実行時に初回自動ダウンロードされる挙動(22.2章)とは別に、CLI(`imgdb model status`/`download`/`remove`)とGUI(設定画面のカード)の両方から、使う時だけ明示的にダウンロードし、不要になったら削除できるようにする。モデルのロード(GPU/VRAM使用)は行わず、`huggingface_hub`のキャッシュ走査・ダウンロード・削除APIのみを使う軽い処理のため、GPU無し環境でも実行できる。
+
+さらに、22.2章で確定したQwen3-VL系に加え、CLIPと相性の良い(CLIP/SigLIP系ビジョンエンコーダを採用した)モデルを含む候補一覧(`VLM_MODEL_PRESETS`)から任意に選んでダウンロード・使用モデルの切替ができるようにする。CLI(`imgdb model list`)・GUI(設定画面のドロップダウン)のいずれも、ダウンロードを始める前に各候補の推定ディスク使用量・推定VRAM使用量(`model.vlm.quantization`別)・ビジョンエンコーダの種類を提示する(ストレージ・VRAMの要件を把握してから選べるようにするため)。使用モデルの切替自体(`imgdb model use`)はconfig.yamlの`model.vlm.name`を書き換えるだけで、モデルのダウンロードは行わない(未ダウンロードのまま切り替えた場合、次回の説明文生成時に自動的にダウンロードされる、22.2章の既存動作をそのまま使う)。
+
+詳細はImageDB_DetailedDesign.md 8.1章(VlmModelPreset・VLM_MODEL_PRESETS・find_vlm_preset・vlm_cache_info・download_vlm_model・remove_vlm_model・set_vlm_model)・10.1章(modelサブコマンド)を参照。
 
 ## 変更履歴
 
@@ -687,3 +736,5 @@ VLMモデルの重みファイルは数GB〜十数GBと巨大で、かつ説明�
 - **Rev.10**: GUIラッパー設計書12章が記述するプロファイル管理・共有UIを実装した。`~/.imgdb/profiles.yaml`の読み書き、プロファイル切替/追加/削除API、サイドバーのプロファイルバー・追加ウィザード、読み取り専用/共同編集での画面出し分け、バックアップ画面の公開/同期カード、メンテナンス画面のグローバルID移行ボタンを追加し、`share checkout`/`share publish`に`--format json`を追加してGUIがジョブ結果を構造化して取得できるようにした。これにより21章の方針はCLI本体・GUIラッパーの両面で実装済みとなった。詳細はGUIラッパー設計書Rev.26を参照。
 - **Rev.11**: 「構築した画像特徴量のDBを利用して、選んだ画像の説明文を日本語で生成したい」という要望を受け、新設の22章(Phase6)として要件・VLM選定方針・スコープを追加し、実装した。CLIP検索とは独立した新しいモデル種別としてVLM(既定`Qwen/Qwen3-VL-8B-Instruct`)を追加し、スコープは「選んだ1枚を都度生成」のみとしてバッチ生成は対象外とした。詳細は詳細設計書Rev.27・GUIラッパー設計書Rev.28を参照。
 - **Rev.12**: 実機検証で、VLMモデルの重みファイルが数GB〜十数GBと大きく、説明文生成機能を使わない時はディスクを占有するだけという問題が見つかった。22.7章を新設し、describe実行時の自動ダウンロードとは別に、CLI(`imgdb model status`/`download`/`remove`)とGUI設定画面からオンデマンドでダウンロード・削除できるようにした。詳細は詳細設計書Rev.28を参照。
+- **Rev.13**: 「CLIPと相性の良いVLMをいくつか選んでダウンロードできるようにし、選択時にストレージ・VRAM使用量を提示してほしい」という要望を受け、22.2章・22.7章を更新した。Qwen3-VL系の軽量/重量バリエーション(2B/4B/8B)に加え、CLIPのビジョンエンコーダを直接採用した`llava-hf/llava-1.5-7b-hf`・`llava-hf/llava-v1.6-mistral-7b-hf`を候補一覧に加え、CLI(`imgdb model list`/`use`)・GUI(設定画面のドロップダウン)から任意に選んでダウンロード・使用モデルの切替ができるようにした。各候補の推定ディスク使用量・quantization別の推定VRAM使用量をダウンロード前に提示する。詳細は詳細設計書Rev.30・GUIラッパー設計書Rev.30を参照。
+- **Rev.14**: 「ドキュメントをコードに合わせて最新化してほしい。古い仕様やコードに依拠した記述が残っていないか、各ドキュメント間の一貫性も含めて再点検してほしい」という依頼を受け、実装・他ドキュメントとの再照合を行った。6章のDBスキーマが実装から取り残されていたため、`files`テーブルに`caption_ja`/`caption_model`/`caption_generated_at`列と`files_caption_fts`(22章、Phase6)を追加し、`schema_meta`/`sync_state`/`checkout_baseline_files`/`checkout_baseline_drives`(21章、Phase5)の4テーブルを追加した(いずれも`imgdb/db/schema_metadata.sql`には既に存在していたがDDLに未反映だった)。16章のPhase5デリバリー図のノードラベルが「(計画)」のまま残っていたのを「(実装済み)」に修正した(隣接するPhase6ノード・21章見出し自体とは既に矛盾していた)。5章のモジュール構成に、実装には存在するが記載の無かった`ops/share.py`・`ops/idmigrate.py`(Phase5)・`caption/describe.py`(Phase6)を追加した。21.3章・21.5章の「64bitへの切り詰め」という記述が、実装(符号ビットを0に固定した63bit相当)および変更履歴Rev.9の「63bit」という記述と矛盾していたため63bit相当の記述に修正した。20章「次のステップ」がPhase5にのみ言及しPhase6に触れていなかったため追記した。あわせて`README.md`/`README_EN.md`のRev番号表記・プロジェクトステータス(Phase6実装完了の記載漏れ)を修正した。

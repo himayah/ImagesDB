@@ -1,8 +1,8 @@
-# 外付けHDD画像管理・類似検索システム 詳細設計書(Rev.29)
+# 外付けHDD画像管理・類似検索システム 詳細設計書(Rev.31)
 
 [English version](./ImageDB_DetailedDesign_EN.md)
 
-基本設計書([ImageDB_BasicDesign.md](./ImageDB_BasicDesign.md) Rev.10)で確定した仕様に基づく詳細設計書。Phase1(imgdbパッケージ、CLI本体)・imgdb_gui(GUIラッパー)ともに実装済みで、試運転可能な段階にある。Phase5(マルチプロファイル管理・複数人での共有、8.7章等)もimgdbパッケージ側・imgdb_gui側(プロファイル管理・共有UI)ともに実装済み。過去の検討経緯・各決定の背景は巻末の「変更履歴」を参照。
+基本設計書([ImageDB_BasicDesign.md](./ImageDB_BasicDesign.md) Rev.14)で確定した仕様に基づく詳細設計書。Phase1(imgdbパッケージ、CLI本体)・imgdb_gui(GUIラッパー)ともに実装済みで、試運転可能な段階にある。Phase5(マルチプロファイル管理・複数人での共有、8.7章等)もimgdbパッケージ側・imgdb_gui側(プロファイル管理・共有UI)ともに実装済み。過去の検討経緯・各決定の背景は巻末の「変更履歴」を参照。
 
 ---
 
@@ -139,6 +139,45 @@ CREATE TABLE scan_sessions (
     started_at       TEXT NOT NULL,
     finished_at      TEXT,
     error_message    TEXT
+);
+
+-- faiss/HNSW/IVF-PQ各バックエンドの永続化状態(8.5章)。index_name単位で1行。
+CREATE TABLE vector_index_state (
+    index_name            TEXT PRIMARY KEY,
+    index_type            TEXT NOT NULL,
+    vector_count          INTEGER NOT NULL DEFAULT 0,
+    dim                   INTEGER NOT NULL,
+    last_synced_vector_id INTEGER NOT NULL DEFAULT 0,
+    index_file_path       TEXT NOT NULL,
+    updated_at            TEXT NOT NULL
+);
+
+-- DB単位の単一行キー値ストア(21.3章のグローバルID移行済みフラグ等、8.2章)。
+CREATE TABLE schema_meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
+-- sharing.mode=="collaborative"のチェックアウト/公開状態(1行限り、21.4章・8.1章・8.7章)。
+CREATE TABLE sync_state (
+    shared_dest  TEXT,
+    base_seq     INTEGER NOT NULL DEFAULT 0,
+    publisher_id TEXT
+);
+
+-- チェックアウト/公開成功時点のfiles/drivesの軽量な基準(21.4章・8.1章・8.7章のcheck_and_merge)。
+-- 1世代のみ保持(常にDELETE全行→INSERTで置き換える)。thumbnails.dbは複製しない。
+CREATE TABLE checkout_baseline_files (
+    file_id           INTEGER PRIMARY KEY,
+    content_hash      TEXT NOT NULL,
+    status            TEXT NOT NULL,
+    canonical_file_id INTEGER
+);
+
+CREATE TABLE checkout_baseline_drives (
+    drive_id    INTEGER PRIMARY KEY,
+    volume_guid TEXT NOT NULL,
+    subpath     TEXT NOT NULL
 );
 ```
 
@@ -351,26 +390,64 @@ def load_vlm_model(cfg: VlmConfig) -> tuple:
     caption/describe.py(8.8章)からのみ呼ばれ、CLIP検索コマンドの起動速度には影響しない
     (transformersのimportはこの関数内でのみ行う遅延import)。"""
 
-def vlm_cache_info(cfg: VlmConfig) -> dict:
-    """[基本設計書22.7章、Phase6] CLI `model status`・GUI設定画面用。VLMモデルの
+@dataclass(frozen=True)
+class VlmModelPreset:
+    """[基本設計書22.7章、Phase6拡張] CLI `model list`・GUI設定画面のVLM選択UIで
+    提示する既知モデル1件。repo_id, label, params_b, vision_encoder, note,
+    disk_gb, vram_gb(dict、キーは"none"/"int8"/"int4")。disk_gb/vram_gbは
+    Hugging Faceのモデルカード・公開済み量子化版のファイルサイズから得た概算値
+    (実際の値はtransformers/bitsandbytesのバージョン・実行環境により変動する、
+    ダウンロード前の判断材料としての目安)。"""
+
+VLM_MODEL_PRESETS: tuple[VlmModelPreset, ...]  # モジュール定数。CLIPと相性の良い
+    # (CLIP/SigLIP系ビジョンエンコーダを採用した)モデルを含む候補一覧
+    # (Qwen3-VL-2B/4B/8B-Instruct、llava-hf/llava-1.5-7b-hf、
+    # llava-hf/llava-v1.6-mistral-7b-hf)。describe.py・load_vlm_model()が前提とする
+    # transformersのAutoModelForImageTextToText/AutoProcessor + chat_template方式で
+    # trust_remote_code無しに動作するもののみを収録する。
+
+def find_vlm_preset(name: str) -> VlmModelPreset | None:
+    """[Phase6拡張] nameがVLM_MODEL_PRESETSのいずれかのrepo_idと一致すれば、その
+    プリセットを返す。一致しない場合(任意のHugging Face repo idを直接指定した
+    場合)はNoneを返す。"""
+
+def vlm_cache_info(name: str) -> dict:
+    """[基本設計書22.7章、Phase6・Phase6拡張] CLI `model status`・GUI設定画面用。
+    指定したrepo id(VLM_MODEL_PRESETSの候補または任意のHugging Face repo id)の
     重みファイルがローカルのHF_HOMEキャッシュ(load_config()が設定済み)に
     ダウンロード済みかどうかと、そのディスク使用量を返す。モデル自体はロードしない
     (GPU/VRAMを使わず、huggingface_hub.scan_cache_dir()のみで判定する軽い処理)。
-    戻り値は{"downloaded": bool, "size_bytes": int}。"""
+    一度もダウンロードしていない環境ではscan_cache_dir()がCacheNotFoundを出すため、
+    それは未ダウンロード扱いに読み替える。戻り値は{"downloaded": bool, "size_bytes": int}。
+    [Phase6拡張] 引数をVlmConfig全体からrepo id(str)に変更し、cfg.vlm.name以外の
+    任意のモデルも問い合わせられるようにした。"""
 
-def download_vlm_model(cfg: VlmConfig) -> None:
-    """[基本設計書22.7章、Phase6] CLI `model download`・GUI設定画面用。VLMモデルの
-    重みファイルのみをダウンロードする(GPUへロードしない)。huggingface_hub.
-    snapshot_download()を使い、describe実行時の初回ダウンロードと同じキャッシュ先
-    (HF_HOME)を使うため、ここで取得したファイルはdescribeからもそのまま使われる。"""
+def download_vlm_model(name: str) -> None:
+    """[基本設計書22.7章、Phase6・Phase6拡張] CLI `model download`・GUI設定画面用。
+    指定したrepo idのVLMモデルの重みファイルのみをダウンロードする(GPUへロード
+    しない)。huggingface_hub.snapshot_download()を使い、describe実行時の初回
+    ダウンロードと同じキャッシュ先(HF_HOME)を使うため、ここで取得したファイルは
+    describeからもそのまま使われる。[Phase6拡張] 引数をVlmConfig全体からrepo id
+    (str)に変更した。"""
 
-def remove_vlm_model(cfg: VlmConfig) -> dict:
-    """[基本設計書22.7章、Phase6] CLI `model remove`・GUI設定画面用。ローカルに
-    ダウンロード済みのVLMモデルファイルを削除する。huggingface_hub.scan_cache_dir()で
-    対象リポジトリを見つけ、CacheInfo.delete_revisions()でblobs/snapshots/refsの
-    整合性を保ったまま削除する(手動でのフォルダ削除は壊れたキャッシュ状態を残す
-    おそれがあるため避ける)。戻り値は{"removed": bool, "size_bytes": int}
-    (removedは呼び出し時点でダウンロード済みだったかどうか)。"""
+def remove_vlm_model(name: str) -> dict:
+    """[基本設計書22.7章、Phase6・Phase6拡張] CLI `model remove`・GUI設定画面用。
+    ローカルにダウンロード済みの、指定したrepo idのVLMモデルファイルを削除する。
+    huggingface_hub.scan_cache_dir()で対象リポジトリを見つけ、
+    CacheInfo.delete_revisions()でblobs/snapshots/refsの整合性を保ったまま削除する
+    (手動でのフォルダ削除は壊れたキャッシュ状態を残すおそれがあるため避ける)。
+    vlm_cache_info()と同様、hubキャッシュが未存在の場合のCacheNotFoundは
+    「何も削除するものがない」に読み替える。戻り値は{"removed": bool, "size_bytes": int}
+    (removedは呼び出し時点でダウンロード済みだったかどうか)。[Phase6拡張] 引数を
+    VlmConfig全体からrepo id(str)に変更した。"""
+
+def set_vlm_model(path: Path, cfg: AppConfig, name: str) -> AppConfig:
+    """[基本設計書22.7章、Phase6拡張] CLI `model use`・GUI設定画面の「このモデルを
+    使用する」用。説明文生成に使うVLMのrepo idをconfig.yamlへ永続化する
+    (dataclasses.replace()でcfg.vlm.nameだけを差し替えたAppConfigをwrite_config()で
+    書き出す。モデル自体のダウンロードは行わない。未ダウンロードのまま使うと
+    describe実行時にそこで自動ダウンロードされる、既存の挙動に委ねる)。戻り値は
+    更新後のAppConfig。"""
 
 def load_and_warmup(cfg: ClipConfig) -> tuple:
     """load_clip_model(cfg)でモデルをロードし、cfg.warmup_batches回のダミー推論
@@ -392,10 +469,34 @@ class LifecycleConfig:
     missing_retention_days: int = 90   # 7章
 
 @dataclass
-class VectorIndexCheckpointConfig:
+class ThumbnailConfig:
+    long_edge: int = 256   # 6章
+    format: str = "jpeg"
+    quality: int = 85
+
+@dataclass
+class BackupConfig:
+    dest: Path | None = None   # CLIの--dest未指定時のみ参照する既定値(8.7章)
+
+@dataclass
+class VectorIndexThresholds:
+    flat_max_vectors: int = 1_000_000
+    hnsw_max_vectors: int = 5_000_000
+
+@dataclass
+class VectorIndexCheckpoint:
     every_n_vectors: int = 5000   # チェックポイント(索引の永続化)を行う件数の下限
-    every_seconds: float = 300.0  # 時間ベースのチェックポイント契機
+    every_seconds: int = 300      # 時間ベースのチェックポイント契機
     growth_ratio: float = 0.02    # 現在のベクトル数に対する比率で閾値を決める(下記参照)
+
+@dataclass
+class VectorIndexConfig:
+    backend: str = "faiss"
+    thresholds: VectorIndexThresholds = field(default_factory=VectorIndexThresholds)
+    migrate_chunk_size: int = 100_000
+    hnsw: dict = field(default_factory=lambda: {"M": 32, "ef_construction": 200, "ef_search": 64})
+    ivf_pq: dict = field(default_factory=lambda: {"nlist": 4096, "m": 64, "nbits": 8})
+    checkpoint: VectorIndexCheckpoint = field(default_factory=VectorIndexCheckpoint)
 
 @dataclass
 class SharingConfig:
@@ -420,11 +521,14 @@ class AppConfig:
     ssd_root: Path
     clip: ClipConfig          # name, pretrained, device, batch_size, max_wait_ms, warmup_batches
     vlm: VlmConfig            # name, device, dtype, quantization, max_new_tokens, prompt(22章)
-    vector_index: VectorIndexConfig  # backend, flat_max_vectors, hnsw_max_vectors,
-                                     # migrate_chunk_size, checkpoint: VectorIndexCheckpointConfig
-    pipeline: PipelineConfig  # reader_threads, feature_backend, feature_workers, queue_sizes
+    thumbnail: ThumbnailConfig  # long_edge, format, quality(6章)
+    vector_index: VectorIndexConfig  # backend, thresholds: VectorIndexThresholds(flat_max_vectors/
+                                     # hnsw_max_vectors), migrate_chunk_size, hnsw/ivf_pq(dict),
+                                     # checkpoint: VectorIndexCheckpoint
     hashing: HashingConfig    # content_hash_algo='blake3', phash_hash_size
     lifecycle: LifecycleConfig
+    backup: BackupConfig      # dest(CLIの--dest未指定時のみ参照する既定値、8.7章)
+    pipeline: PipelineConfig  # reader_threads, feature_backend, feature_workers, queue_sizes
     sharing: SharingConfig    # mode='owner'|'readonly'|'collaborative'(基本設計書21章)
     # 登録済みドライブはconfig.yamlでは持たず、metadata.dbのdrivesテーブルで管理する
     # (基本設計書10章)。AppConfigにdrivesフィールドは存在しない。
@@ -464,6 +568,12 @@ class MetadataDB:
         saltを変えて再計算する(ローカル内の衝突、移行ツールと同じ対策を恒常的に適用する、
         基本設計書21.5章)。未移行のDB(既定)では従来どおりAUTOINCREMENTに任せる。"""
     def resolve_drive_root(self, volume_guid: str, subpath: str) -> Path | None: ...
+    def resolve_full_path(self, drive_id: int, rel_path: str,
+                           cache: dict[int, Path | None] | None = None) -> str | None:
+        """検索結果でフルパスを表示するためのヘルパー(Rev.26)。該当ドライブ/フォルダが
+        接続されていなければNone(呼び出し側はrel_path+drive_labelで代替表示する)。cacheは
+        resolve_drive_root()の呼び出しを同一drive_idに対して検索1回あたり1度だけで済ませる
+        ための任意の辞書(search/query.py _to_resultのfull_path_cache)。"""
     def rename_drive(self, drive_id: int, new_label: str) -> None:
         """新しいラベルが別のdrive_idで既に使われている場合は呼び出し側
         (cli.py)でエラーにする。DBレベルのUNIQUE制約は使わない。"""
@@ -720,7 +830,7 @@ def embed_query_image(path: Path, cfg: ClipConfig) -> np.ndarray:
     search metaでは呼ばれない。"""
 ```
 
-### 8.7 ops/*(volume.py, maintenance.py, backup.py, lock.py, relocate.py, licenses.py)
+### 8.7 ops/*(volume.py, maintenance.py, backup.py, lock.py, relocate.py, share.py, idmigrate.py, licenses.py)
 
 「外部ツールを含めて一貫してCLIとして動作するか」という要件に基づくモジュール群。いずれも標準入力を読まず(対話的プロンプトなし)、スクリプト/タスクスケジューラからの無人実行と対話シェルからの実行が完全に同一の挙動になるようにする。
 
@@ -877,6 +987,18 @@ class MergeDecision:
     # 再度diffを取り直さずに済むようここへ乗せる。
     publish_file_ids: list[int] = field(default_factory=list)
     publish_drive_ids: list[int] = field(default_factory=list)
+
+@dataclass
+class ShareResult:
+    dest: Path
+    conflicting_hashes: list[str]   # partial_mergeで除外された分
+    nothing_published: bool         # partial_mergeでremaining_empty=Trueだった場合True
+    invalidated: bool               # claim_seq成功後の再確認で自分の書き込みが無効化された場合True
+
+@dataclass
+class CheckoutResult:
+    dest: Path
+    seq: int   # チェックアウトした時点のsync_state.base_seq
 
 def claim_seq(dest: Path, seq: int, entry: ShareHistoryEntry) -> bool:
     """`dest/history/<seq:07d>.json`を排他的に新規作成する。`os.open(path,
@@ -1223,7 +1345,9 @@ imgdb = "imgdb.cli:main"
 | scan --drive &lt;label&gt; または --drive-id &lt;id&gt; | --full(明示フルスキャン), --quiet(進捗1行表示を抑制) | 0=成功, 1=利用者によるCtrl+C中断, 2=--drive/--drive-idが未登録, 3=一部スキップあり, 4=ドライブ/フォルダ未接続, 5=GPU利用不可, 6=他の書込み操作が実行中, 7=sharing.mode=="readonly"のプロファイルで実行 |
 | search text/image/similar/dup/meta ◆ | --top-k, --after, --camera, --phash-threshold, --format table\|json(metaのみ追加で--name, --caption(基本設計書22章、Phase6), --before, --drive-label, --width/--height/--size(範囲式、例: ">=72"・">=72 and <=144"・"<=72 or >=144"、--size はバイト単位)) | 0, 1, 2=search imageで指定した画像が存在しない/読み込めない、または--width/--height/--sizeの式が不正(argparseのArgumentTypeError), 5=GPU利用不可(text/image/similarのみ。dup/metaはCLIP不使用のため対象外) |
 | describe --file-id &lt;id&gt;(基本設計書22章、Phase6) | --write-db(指定時のみDBのcaption_ja等を更新する。無指定なら生成結果の表示のみ), --format table\|json | 0=成功, 1=file_id未登録、該当ドライブ/フォルダ未接続、またはファイル実体が見つからない, 5=GPU利用不可, 7=--write-db指定時のみ、sharing.mode=="readonly"のプロファイルで実行 |
-| model status/download/remove(基本設計書22.7章、Phase6) | --format table\|json。VLMモデルの重みファイルの状態確認・取得・削除(モデルをロードしないため、どのサブコマンドもGPU無し環境・GPU利用不可時でも実行できる。readonlyプロファイルでも、ローカル専用キャッシュ(8.1章)にのみ作用するため7で拒否しない) | 0=成功, 1=download/removeでネットワークエラー等 |
+| model list(基本設計書22.7章、Phase6拡張) | --format table\|json。CLIPと相性の良いモデルを含むVLM_MODEL_PRESETS(8.1章)の一覧を、各候補の推定ディスク使用量・推定VRAM使用量(quantization別)・ビジョンエンコーダ種別・ダウンロード済みかどうか・現在使用中かどうかと共に返す(モデルをロードしないため、GPU無し環境・GPU利用不可時でも実行できる) | 0=成功 |
+| model status/download/remove(基本設計書22.7章、Phase6・Phase6拡張) | --name(省略時はconfig.yamlのmodel.vlm.name)、--format table\|json。VLMモデルの重みファイルの状態確認・取得・削除(モデルをロードしないため、どのサブコマンドもGPU無し環境・GPU利用不可時でも実行できる。downloadは実行前に、--nameがVLM_MODEL_PRESETSの候補に一致する場合その推定サイズ・VRAM使用量を表示する。readonlyプロファイルでも、ローカル専用キャッシュ(8.1章)にのみ作用するため7で拒否しない) | 0=成功, 1=download/removeでネットワークエラー等 |
+| model use --name &lt;repo id&gt;(基本設計書22.7章、Phase6拡張) | --format table\|json。指定したrepo idをconfig.yamlのmodel.vlm.nameへ永続化する(`set_vlm_model()`、8.1章。モデル自体のダウンロードは行わない。readonlyプロファイルでも、ローカル専用設定にのみ作用するため7で拒否しない) | 0=成功 |
 | export --query-id --out | (検索結果のHTML出力。生成されたHTMLをブラウザで開く行為自体は人間が行うものであり、CLI一貫性の対象外とする) | 0, 1 |
 | maintenance check-consistency ◆ | --format table\|json | 0=問題なし, 3=問題検出(ログ参照) |
 | maintenance review-missing ◆ | --retention-days(既定はlifecycle.missing_retention_days), --format table\|json。**読み取り専用**、何も変更しない | 0 |
@@ -1282,14 +1406,22 @@ imgdb = "imgdb.cli:main"
 {"file_id": 12345, "caption_ja": "海辺で犬が走っている写真です。",
  "model": "Qwen/Qwen3-VL-8B-Instruct", "written": true}
 
-# model status --format json(基本設計書22.7章、Phase6)
+# model list --format json(基本設計書22.7章、Phase6拡張。VLM_MODEL_PRESETSの各要素)
+[{"name": "Qwen/Qwen3-VL-8B-Instruct", "label": "Qwen3-VL-8B-Instruct(既定)", "current": true,
+  "downloaded": true, "disk_gb_estimate": 16.0, "vram_gb_estimate": {"none": 18.0, "int8": 9.5, "int4": 5.5},
+  "vision_encoder": "Qwen3-VL専用ビジョンエンコーダ", "note": "..."}, ...]
+
+# model status --format json(基本設計書22.7章、Phase6・Phase6拡張。--name省略時はconfig.yamlの現在値)
 {"name": "Qwen/Qwen3-VL-8B-Instruct", "downloaded": true, "size_bytes": 17757827072}
 
-# model download --format json(基本設計書22.7章、Phase6。ダウンロード後のstatusと同形式)
+# model download --format json(基本設計書22.7章、Phase6・Phase6拡張。ダウンロード後のstatusと同形式)
 {"name": "Qwen/Qwen3-VL-8B-Instruct", "downloaded": true, "size_bytes": 17757827072}
 
-# model remove --format json(基本設計書22.7章、Phase6。removedは呼び出し時点でダウンロード済みだったか)
+# model remove --format json(基本設計書22.7章、Phase6・Phase6拡張。removedは呼び出し時点でダウンロード済みだったか)
 {"name": "Qwen/Qwen3-VL-8B-Instruct", "removed": true, "size_bytes": 17757827072}
+
+# model use --name <repo id> --format json(基本設計書22.7章、Phase6拡張)
+{"name": "Qwen/Qwen3-VL-4B-Instruct", "downloaded": false}
 
 # drives list --format json
 {"drives": [{"drive_id": 1, "label": "HDD-01", "volume_guid": "{...}", "subpath": "",
@@ -1332,13 +1464,13 @@ imgdb = "imgdb.cli:main"
 - model.clip.device は `"cuda"` または `"cpu"` のいずれかであること(それ以外はConfigError)。実際のGPU利用可否チェックも同様にload_clip_model()が呼ばれた時点で判定する遅延チェック方式とする(9章参照)
 - model.vlm.device は `"cuda"` または `"cpu"` のいずれかであること(それ以外はConfigError。基本設計書22章、Phase6)。model.clip.deviceと同様、実際のGPU利用可否チェックはload_vlm_model()が呼ばれた時点で判定する遅延チェック方式とする
 - model.vlm.quantization は `"none"`・`"int8"`・`"int4"` のいずれかであること(それ以外はConfigError。既定`"int8"`)
-- vector_index.thresholds.flat_max_vectors < hnsw_max_vectors であること
+- vector_index.thresholds.flat_max_vectors < vector_index.thresholds.hnsw_max_vectors であること
 - vector_index.migrate_chunk_size は正の整数であること(既定100,000)
 - vector_index.checkpoint.growth_ratio は0より大きく1以下であること(既定0.02、8.1章)
 - pipeline.queue_sizes の各値は正の整数であること
 - lifecycle.missing_retention_days は正の整数であること(既定90)
 - thumbnail.format は `"jpeg"` であること(それ以外はConfigError)。imgdb_gui側のサムネイル配信が`image/jpeg`固定のため、ここで食い違いを検出する
-- drives[].volume_guid は `{xxxxxxxx-xxxx-...}` 形式の正規表現で検証
+- 登録済みドライブ(volume_guid等)はconfig.yamlでは持たず、metadata.dbのdrivesテーブルで管理する(8.1章末尾参照)ため、config.yaml自体の検証対象ではない
 - backup.dest はCLIの`--dest`未指定時のみ参照する既定値。指定されている場合はssd_rootと異なるドライブ(volume_guidが一致しない)であることを警告レベルで確認する(同一ドライブへのバックアップはSSD故障対策として無意味なため)
 - sharing.mode は `"owner"`・`"readonly"`・`"collaborative"` のいずれかであること(それ以外はConfigError、既定`"owner"`。基本設計書21章)
 - sharing.mode が `"collaborative"` の場合: sharing.shared_dest が設定されていること、かつローカルDBが21.3章のグローバルIDへ移行済みであること(metadata.dbの`schema_meta`相当の行で判定。いずれか不足時はConfigError。基本設計書21.3章)
@@ -1383,6 +1515,11 @@ imgdb = "imgdb.cli:main"
 - ops.relocate.relocate_ssd_root: destが空でなく、かつ`.imgdb_relocating`/`.imgdb_relocated_ok`マーカー以外のファイルを含む場合、destがssd_rootと同一パスの場合、またはdest側の空き容量が移行元合計サイズより小さい場合に`RelocationError`が発生し、移行元・destのいずれも変更されないこと
 - ops.relocate.relocate_ssd_root: コピー完了後、dest側で`PRAGMA integrity_check`またはvector_count不一致をモックして失敗させると`RelocationError`(終了コード1)になり、config.yamlが書き換わらないこと
 - config.write_config: 書き出し中に例外を注入しても、tmp側のみが不完全になり既存のconfig.yaml自体は変化しないこと(os.replaceのアトミック性)
+- caption.describe.generate_caption(基本設計書22章、Phase6): load_vlm_model()・processor.apply_chat_template()をモックし、入力トークン分を除いた生成部分のみが返り値になること
+- db.metadata.update_caption / _backfill_caption_fts(Phase6): update_caption後、files_caption_ftsのトリガー経由で`search meta --caption`相当のMATCH検索結果に反映されること。既存行がある状態からfiles_caption_ftsを追加した場合でも、_backfill_caption_fts()が一度だけ全件を索引へ反映し、以後のUPDATEでdatabase disk image is malformedにならないこと(Rev.28)
+- config.find_vlm_preset / VLM_MODEL_PRESETS(Phase6拡張): VLM_MODEL_PRESETSに含まれるrepo_idではプリセットが返り、任意のHugging Face repo idではNoneが返ること
+- config.vlm_cache_info / download_vlm_model / remove_vlm_model(Phase6・Phase6拡張): 一度もモデルをダウンロードしていない環境(huggingface_hub.scan_cache_dir()がCacheNotFoundを出す状態)でも、downloaded=False・removed=Falseとして正常に扱われること(CacheNotFoundを未ダウンロード扱いに読み替える回帰確認)
+- config.set_vlm_model(Phase6拡張): 呼び出し後、config.yamlのmodel.vlm.nameのみが更新され、モデルのダウンロードは行われないこと
 
 ### 12.2 結合テスト
 
@@ -1481,3 +1618,5 @@ flowchart LR
 - **Rev.27**: 「構築した画像特徴量のDBを利用して、選んだ画像の説明文を日本語で生成したい」という要望(基本設計書22章・Phase6)を受け対応した。CLIP検索とは独立した新しいモデル種別(VLM)として`VlmConfig`(8.1章、既定`Qwen/Qwen3-VL-8B-Instruct`・`quantization: "int8"`)・`load_vlm_model()`を追加し、`caption/describe.py`(新設、8.8章)の`generate_caption()`が画像ファイルを直接読み込んで日本語の説明文を生成する(CLIPの埋め込みは再利用しない)。`files`テーブルに`caption_ja`/`caption_model`/`caption_generated_at`列と、trigramトークナイザによる専用FTS5テーブル`files_caption_fts`(3章)を追加し、`MetadataDB.update_caption()`・`resolve_original_file()`(8.2章、GUIの`_resolve_original_file()`から切り出し共通化)を新設した。CLIに`imgdb describe --file-id <id> [--write-db]`(10.1章)を追加し、`--write-db`指定時のみ書込み系コマンドとして`sharing.mode=="readonly"`で拒否する(終了コード7)。`search meta`に`--caption`を追加し、`run_meta_search()`(8.6章)は3文字以上ならFTS、未満ならLIKEへフォールバックする(trigramは3文字未満のMATCHで常に0件を返す仕様のため)。GUIラッパー側の詳細はGUIラッパー設計書Rev.28を参照。
 - **Rev.28**: 実機検証で、既に92,686件のファイルが登録済みの本番DBに対して`describe --write-db`を実行すると、ファイルを問わず`sqlite3.DatabaseError: database disk image is malformed`になる不具合が見つかった(実ディスクの物理破損ではない)。原因は、`files_caption_fts`(Rev.27で追加)を既存DBに対して`CREATE VIRTUAL TABLE IF NOT EXISTS`で追加しただけでは既存行が索引側(`files_caption_fts_data`等)へ反映されず、この状態で`files_caption_au`トリガーが未索引の行に対して`'delete'`コマンドを発行してFTS5が内部不整合を検出していたため。`MetadataDB.__init__()`に`_backfill_caption_fts()`(8.2章)を追加し、`schema_meta`のフラグで一度だけ既存行を索引へ反映するようにした。既存行がある状態からの移行を再現する回帰テスト(`tests/test_metadata_db.py::test_migration_backfills_caption_fts_for_preexisting_rows`)を追加した。
 - **Rev.29**: 「VLMモデルファイルは常用しないこともあるので、必要な時にGUI/CLIからダウンロード・削除できるようにしたい」という要望(基本設計書22.7章)を受け対応した。`imgdb/config.py`に`vlm_cache_info()`・`download_vlm_model()`・`remove_vlm_model()`(8.1章、いずれも`huggingface_hub`のキャッシュAPIのみを使い、モデルをロードしない)を追加し、CLIに`imgdb model status/download/remove`(10.1章・10.3章)を新設した。GUIラッパー側の詳細はGUIラッパー設計書Rev.29を参照。
+- **Rev.30**: 「CLIPと相性の良いVLMをいくつか選んでダウンロードできるようにし、選択時にストレージ・VRAM使用量を提示してほしい」という要望(基本設計書22.7章)を受け対応した。`imgdb/config.py`に`VlmModelPreset`データクラスと、CLIPと相性の良い(CLIP/SigLIP系ビジョンエンコーダを採用した)モデルを含む5件の候補`VLM_MODEL_PRESETS`(Qwen3-VL-2B/4B/8B-Instruct、llava-hf/llava-1.5-7b-hf、llava-hf/llava-v1.6-mistral-7b-hf。各々の推定ディスク使用量・quantization別の推定VRAM使用量・ビジョンエンコーダ種別を保持)・`find_vlm_preset()`・`set_vlm_model()`(8.1章)を追加した。`vlm_cache_info()`・`download_vlm_model()`・`remove_vlm_model()`の引数を`VlmConfig`全体からrepo id(`str`)へ変更し、config.yamlの現在値以外の任意のモデルも問い合わせ・取得・削除できるようにした(8.1章)。この変更で、一度もモデルをダウンロードしていない環境では`huggingface_hub.scan_cache_dir()`が`CacheNotFound`を出して`model list`が失敗する既存の欠陥が判明したため、`CacheNotFound`を未ダウンロード扱いに読み替える修正も合わせて行った。CLIに`imgdb model list`(候補一覧・推定サイズ/VRAM表示)・`imgdb model use --name`(使用モデルの切替、config.yamlへ保存)を新設し、`model status/download/remove`に`--name`(省略時はconfig.yamlの現在値)を追加した(10.1章・10.3章)。GUIラッパー側の詳細はGUIラッパー設計書Rev.30を参照。
+- **Rev.31**: 「ドキュメントをコードに合わせて最新化してほしい。古い仕様やコードに依拠した記述が残っていないか、各ドキュメント間の一貫性も含めて再点検してほしい」という依頼を受け、実装(imgdb/config.py・db/metadata.py・db/schema_metadata.sql・search/*.py・ops/share.py等)との再照合を行った。3章のDDLに、実装には存在するが本書に記載が欠けていた`vector_index_state`・`schema_meta`・`sync_state`・`checkout_baseline_files`・`checkout_baseline_drives`の5テーブルを追加した。8.1章の`AppConfig`に欠落していた`thumbnail`/`backup`フィールドを追加し、`VectorIndexConfig`を実装の`thresholds: VectorIndexThresholds`(`flat_max_vectors`/`hnsw_max_vectors`)・`hnsw`/`ivf_pq`(dict)・`checkpoint: VectorIndexCheckpoint`という入れ子構造に合わせて修正した(誤って`VectorIndexCheckpointConfig`としていたクラス名・`every_seconds`の型も修正)。8.2章に欠落していた`resolve_full_path()`(Rev.26で追加)を追記した。8.7章に欠落していた`ShareResult`・`CheckoutResult`データクラスの定義を追記した。11章の検証ルールが、8.1章末尾で「AppConfigに`drives`フィールドは存在しない」と明記した内容と矛盾していた`drives[].volume_guid`の検証項目を削除し、`vector_index.thresholds.flat_max_vectors < hnsw_max_vectors`の記述を完全なパス表記に修正した。12.1章にPhase6(VLMキャプション・`model`サブコマンド)関連のテスト項目が1件も無かったため追加した。本文1行目の基本設計書参照Rev番号(Rev.10のまま)をRev.14へ更新した。8.7章の見出しのファイル名一覧に、同じ章で解説しているのに記載が漏れていた`share.py`・`idmigrate.py`を追加した。

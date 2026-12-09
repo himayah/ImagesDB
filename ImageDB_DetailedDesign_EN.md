@@ -1,8 +1,8 @@
-# External HDD Image Management / Similarity Search System — Detailed Design Document (Rev.29)
+# External HDD Image Management / Similarity Search System — Detailed Design Document (Rev.31)
 
 [Japanese version](./ImageDB_DetailedDesign.md)
 
-Detailed design document based on the specification finalized in the Basic Design Document ([ImageDB_BasicDesign_EN.md](./ImageDB_BasicDesign_EN.md), Rev.10). Phase 1 (the imgdb package, the CLI itself) and imgdb_gui (the GUI wrapper) are both implemented and at the stage where a trial run can begin. Phase 5 (multi-profile management and multi-person sharing, ch. 8.7 and others) is implemented on both the imgdb package side and the imgdb_gui side (profile-management/sharing UI). Past deliberation history and the background of each decision are in the "Change Log" at the end of this document.
+Detailed design document based on the specification finalized in the Basic Design Document ([ImageDB_BasicDesign_EN.md](./ImageDB_BasicDesign_EN.md), Rev.14). Phase 1 (the imgdb package, the CLI itself) and imgdb_gui (the GUI wrapper) are both implemented and at the stage where a trial run can begin. Phase 5 (multi-profile management and multi-person sharing, ch. 8.7 and others) is implemented on both the imgdb package side and the imgdb_gui side (profile-management/sharing UI). Past deliberation history and the background of each decision are in the "Change Log" at the end of this document.
 
 ---
 
@@ -142,6 +142,46 @@ CREATE TABLE scan_sessions (
     started_at       TEXT NOT NULL,
     finished_at      TEXT,
     error_message    TEXT
+);
+
+-- Persisted state for each faiss/HNSW/IVF-PQ backend (ch. 8.5). One row per index_name.
+CREATE TABLE vector_index_state (
+    index_name            TEXT PRIMARY KEY,
+    index_type            TEXT NOT NULL,
+    vector_count          INTEGER NOT NULL DEFAULT 0,
+    dim                   INTEGER NOT NULL,
+    last_synced_vector_id INTEGER NOT NULL DEFAULT 0,
+    index_file_path       TEXT NOT NULL,
+    updated_at            TEXT NOT NULL
+);
+
+-- Per-DB single key-value store (e.g. the ch. 21.3 global-ID migration flag, ch. 8.2).
+CREATE TABLE schema_meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
+-- Checkout/publish state for sharing.mode=="collaborative" (single row, ch. 21.4, 8.1, 8.7).
+CREATE TABLE sync_state (
+    shared_dest  TEXT,
+    base_seq     INTEGER NOT NULL DEFAULT 0,
+    publisher_id TEXT
+);
+
+-- Lightweight baseline of files/drives as of the last successful checkout/publish
+-- (ch. 21.4, 8.1, 8.7's check_and_merge). Keeps only one generation (always replaced
+-- via DELETE all rows -> INSERT). thumbnails.db is not duplicated.
+CREATE TABLE checkout_baseline_files (
+    file_id           INTEGER PRIMARY KEY,
+    content_hash      TEXT NOT NULL,
+    status            TEXT NOT NULL,
+    canonical_file_id INTEGER
+);
+
+CREATE TABLE checkout_baseline_drives (
+    drive_id    INTEGER PRIMARY KEY,
+    volume_guid TEXT NOT NULL,
+    subpath     TEXT NOT NULL
 );
 ```
 
@@ -365,30 +405,73 @@ def load_vlm_model(cfg: VlmConfig) -> tuple:
     affects the startup speed of CLIP search commands (transformers is
     imported only inside this function, as a deferred import)."""
 
-def vlm_cache_info(cfg: VlmConfig) -> dict:
-    """[Basic Design ch. 22.7, Phase6] For the CLI `model status` and the GUI
-    settings screen. Returns whether the VLM model's weight files are already
-    downloaded into the local HF_HOME cache (set up by load_config()), and how
-    much disk space they use. Never loads the model (no GPU/VRAM use; a light
-    check using only huggingface_hub.scan_cache_dir()). Returns
-    {"downloaded": bool, "size_bytes": int}."""
+@dataclass(frozen=True)
+class VlmModelPreset:
+    """[Basic Design ch. 22.7, Phase6 extension] One known-model entry
+    presented by the CLI `model list` / the GUI settings screen's VLM
+    selection UI: repo_id, label, params_b, vision_encoder, note, disk_gb,
+    vram_gb (dict keyed "none"/"int8"/"int4"). disk_gb/vram_gb are rough
+    estimates derived from Hugging Face model cards and published quantized
+    builds' file sizes (actual values vary by transformers/bitsandbytes
+    version and runtime environment; intended as a pre-download guide)."""
 
-def download_vlm_model(cfg: VlmConfig) -> None:
-    """[Basic Design ch. 22.7, Phase6] For the CLI `model download` and the
-    GUI settings screen. Downloads only the VLM model's weight files (does not
-    load them onto the GPU). Uses huggingface_hub.snapshot_download(), which
-    writes to the same cache location (HF_HOME) as the automatic first-use
-    download on `describe`, so the files fetched here are reused by describe
-    as-is."""
+VLM_MODEL_PRESETS: tuple[VlmModelPreset, ...]  # Module constant. A list of
+    # candidates including models well-suited to pairing with CLIP
+    # (CLIP/SigLIP-family vision encoders): Qwen3-VL-2B/4B/8B-Instruct,
+    # llava-hf/llava-1.5-7b-hf, llava-hf/llava-v1.6-mistral-7b-hf. Limited to
+    # models that work without trust_remote_code, through the
+    # AutoModelForImageTextToText/AutoProcessor + chat_template approach that
+    # describe.py/load_vlm_model() assume.
 
-def remove_vlm_model(cfg: VlmConfig) -> dict:
-    """[Basic Design ch. 22.7, Phase6] For the CLI `model remove` and the GUI
-    settings screen. Deletes the locally downloaded VLM model files. Finds the
-    target repo via huggingface_hub.scan_cache_dir() and deletes it with
+def find_vlm_preset(name: str) -> VlmModelPreset | None:
+    """[Phase6 extension] Returns the preset whose repo_id matches name, if
+    any entry in VLM_MODEL_PRESETS matches. Returns None otherwise (e.g. when
+    an arbitrary Hugging Face repo id outside the list is given)."""
+
+def vlm_cache_info(name: str) -> dict:
+    """[Basic Design ch. 22.7, Phase6 / Phase6 extension] For the CLI `model
+    status` and the GUI settings screen. Returns whether the given repo id's
+    (one of VLM_MODEL_PRESETS' candidates, or any Hugging Face repo id)
+    weight files are already downloaded into the local HF_HOME cache (set up
+    by load_config()), and how much disk space they use. Never loads the
+    model (no GPU/VRAM use; a light check using only
+    huggingface_hub.scan_cache_dir()). On an environment where nothing has
+    ever been downloaded, scan_cache_dir() raises CacheNotFound; that is
+    treated as "not downloaded." Returns {"downloaded": bool, "size_bytes":
+    int}. [Phase6 extension] Changed the argument from the whole VlmConfig to
+    a repo id (str), so models other than cfg.vlm.name can also be queried."""
+
+def download_vlm_model(name: str) -> None:
+    """[Basic Design ch. 22.7, Phase6 / Phase6 extension] For the CLI `model
+    download` and the GUI settings screen. Downloads only the given repo id's
+    VLM model weight files (does not load them onto the GPU). Uses
+    huggingface_hub.snapshot_download(), which writes to the same cache
+    location (HF_HOME) as the automatic first-use download on `describe`, so
+    the files fetched here are reused by describe as-is. [Phase6 extension]
+    Changed the argument from the whole VlmConfig to a repo id (str)."""
+
+def remove_vlm_model(name: str) -> dict:
+    """[Basic Design ch. 22.7, Phase6 / Phase6 extension] For the CLI `model
+    remove` and the GUI settings screen. Deletes the locally downloaded VLM
+    model files for the given repo id. Finds the target repo via
+    huggingface_hub.scan_cache_dir() and deletes it with
     CacheInfo.delete_revisions(), which keeps blobs/snapshots/refs consistent
     (manually deleting the folder could leave a broken cache state, so that is
-    avoided). Returns {"removed": bool, "size_bytes": int} (removed indicates
-    whether it was already downloaded at call time)."""
+    avoided). As with vlm_cache_info(), a CacheNotFound from a not-yet-existing
+    hub cache is treated as "nothing to remove." Returns {"removed": bool,
+    "size_bytes": int} (removed indicates whether it was already downloaded
+    at call time). [Phase6 extension] Changed the argument from the whole
+    VlmConfig to a repo id (str)."""
+
+def set_vlm_model(path: Path, cfg: AppConfig, name: str) -> AppConfig:
+    """[Basic Design ch. 22.7, Phase6 extension] For the CLI `model use` and
+    the GUI settings screen's "Use this model" button. Persists the repo id
+    of the VLM used for captioning into config.yaml (replaces only
+    cfg.vlm.name via dataclasses.replace(), then writes the resulting
+    AppConfig out with write_config(); does not download the model itself —
+    if it is not yet downloaded, it is left to the existing behavior of being
+    auto-downloaded on the next `describe` run). Returns the updated
+    AppConfig."""
 
 def load_and_warmup(cfg: ClipConfig) -> tuple:
     """Loads the model via load_clip_model(cfg), then warms it up with
@@ -412,10 +495,34 @@ class LifecycleConfig:
     missing_retention_days: int = 90   # ch. 7
 
 @dataclass
-class VectorIndexCheckpointConfig:
+class ThumbnailConfig:
+    long_edge: int = 256   # ch. 6
+    format: str = "jpeg"
+    quality: int = 85
+
+@dataclass
+class BackupConfig:
+    dest: Path | None = None   # default used only when the CLI's --dest is omitted (ch. 8.7)
+
+@dataclass
+class VectorIndexThresholds:
+    flat_max_vectors: int = 1_000_000
+    hnsw_max_vectors: int = 5_000_000
+
+@dataclass
+class VectorIndexCheckpoint:
     every_n_vectors: int = 5000   # lower bound on the vector count between checkpoints (index persistence)
-    every_seconds: float = 300.0  # time-based checkpoint trigger
+    every_seconds: int = 300      # time-based checkpoint trigger
     growth_ratio: float = 0.02    # scales the threshold with the current vector count (see below)
+
+@dataclass
+class VectorIndexConfig:
+    backend: str = "faiss"
+    thresholds: VectorIndexThresholds = field(default_factory=VectorIndexThresholds)
+    migrate_chunk_size: int = 100_000
+    hnsw: dict = field(default_factory=lambda: {"M": 32, "ef_construction": 200, "ef_search": 64})
+    ivf_pq: dict = field(default_factory=lambda: {"nlist": 4096, "m": 64, "nbits": 8})
+    checkpoint: VectorIndexCheckpoint = field(default_factory=VectorIndexCheckpoint)
 
 @dataclass
 class SharingConfig:
@@ -441,11 +548,14 @@ class AppConfig:
     ssd_root: Path
     clip: ClipConfig          # name, pretrained, device, batch_size, max_wait_ms, warmup_batches
     vlm: VlmConfig            # name, device, dtype, quantization, max_new_tokens, prompt (ch. 22)
-    vector_index: VectorIndexConfig  # backend, flat_max_vectors, hnsw_max_vectors,
-                                     # migrate_chunk_size, checkpoint: VectorIndexCheckpointConfig
-    pipeline: PipelineConfig  # reader_threads, feature_backend, feature_workers, queue_sizes
+    thumbnail: ThumbnailConfig  # long_edge, format, quality (ch. 6)
+    vector_index: VectorIndexConfig  # backend, thresholds: VectorIndexThresholds (flat_max_vectors/
+                                     # hnsw_max_vectors), migrate_chunk_size, hnsw/ivf_pq (dict),
+                                     # checkpoint: VectorIndexCheckpoint
     hashing: HashingConfig    # content_hash_algo='blake3', phash_hash_size
     lifecycle: LifecycleConfig
+    backup: BackupConfig      # dest (default used only when the CLI's --dest is omitted, ch. 8.7)
+    pipeline: PipelineConfig  # reader_threads, feature_backend, feature_workers, queue_sizes
     sharing: SharingConfig    # mode='owner'|'readonly'|'collaborative' (Basic Design ch. 21)
     # Registered drives are not kept in config.yaml; they are managed in
     # metadata.db's drives table (Basic Design ch. 10). AppConfig has no
@@ -494,6 +604,14 @@ class MetadataDB:
         Basic Design ch. 21.5). On an unmigrated DB (the default), AUTOINCREMENT
         is still used as before."""
     def resolve_drive_root(self, volume_guid: str, subpath: str) -> Path | None: ...
+    def resolve_full_path(self, drive_id: int, rel_path: str,
+                           cache: dict[int, Path | None] | None = None) -> str | None:
+        """Helper for showing the full path in search results (Rev.26). Returns
+        None if the drive/folder is not currently connected (the caller falls
+        back to showing rel_path + drive_label). cache is an optional dict the
+        caller passes so that resolve_drive_root() is called at most once per
+        drive_id for a single search call (search/query.py _to_result's
+        full_path_cache)."""
     def rename_drive(self, drive_id: int, new_label: str) -> None:
         """The caller (cli.py) is responsible for raising an error if the new
         label is already used by a different drive_id. No DB-level UNIQUE
@@ -778,7 +896,7 @@ def embed_query_image(path: Path, cfg: ClipConfig) -> np.ndarray:
     search meta."""
 ```
 
-### 8.7 ops/* (volume.py, maintenance.py, backup.py, lock.py, relocate.py, licenses.py)
+### 8.7 ops/* (volume.py, maintenance.py, backup.py, lock.py, relocate.py, share.py, idmigrate.py, licenses.py)
 
 This group of modules exists to satisfy the requirement that "the system, including external tools, behaves consistently as a CLI." None of them read standard input (no interactive prompts), so unattended execution from a script/Task Scheduler and execution from an interactive shell behave completely identically.
 
@@ -959,6 +1077,18 @@ class MergeDecision:
     # (publish_share) doesn't need to recompute the diff itself.
     publish_file_ids: list[int] = field(default_factory=list)
     publish_drive_ids: list[int] = field(default_factory=list)
+
+@dataclass
+class ShareResult:
+    dest: Path
+    conflicting_hashes: list[str]   # excluded by a partial_merge
+    nothing_published: bool         # True if partial_merge had remaining_empty=True
+    invalidated: bool               # True if a post-claim_seq re-check invalidated our write
+
+@dataclass
+class CheckoutResult:
+    dest: Path
+    seq: int   # sync_state.base_seq as of the checkout
 
 def claim_seq(dest: Path, seq: int, entry: ShareHistoryEntry) -> bool:
     """Exclusively creates `dest/history/<seq:07d>.json`, using a direct
@@ -1358,7 +1488,9 @@ No interactive prompt (such as a y/n confirmation) is ever used. Operations that
 | scan --drive &lt;label&gt; or --drive-id &lt;id&gt; | --full (explicit full scan), --quiet (suppresses the one-line progress display) | 0=success, 1=aborted by the user via Ctrl+C, 2=--drive/--drive-id not registered, 3=some items were skipped, 4=drive/folder not connected, 5=GPU unavailable, 6=another write operation is in progress, 7=run against a sharing.mode=="readonly" profile |
 | search text/image/similar/dup/meta ◆ | --top-k, --after, --camera, --phash-threshold, --format table\|json (meta also adds --name, --before, --drive-label, --width/--height/--size (a range expression, e.g. ">=72", ">=72 and <=144", "<=72 or >=144"; --size is in bytes)) | 0, 1, 2=the image given to search image does not exist/cannot be read, or a --width/--height/--size expression is malformed (argparse ArgumentTypeError), 5=GPU unavailable (text/image/similar only; dup/meta don't use CLIP so this is excluded) |
 | describe --file-id &lt;id&gt; (Basic Design ch. 22, Phase6) | --write-db (also saves the result to files.caption_ja; without it, display only), --format table\|json | 0=success, 1=file_id not registered, 4=drive/folder not connected or the original file is missing, 5=GPU unavailable, 7=(only with --write-db) run against a sharing.mode=="readonly" profile |
-| model status/download/remove (Basic Design ch. 22.7, Phase6) | --format table\|json. Checks/fetches/deletes the VLM model's weight files (never loads the model, so every subcommand works with no GPU or when the GPU is unavailable; not rejected with 7 even on a readonly profile, since it only touches the local-only cache (ch. 8.1)) | 0=success, 1=network error etc. on download/remove |
+| model list (Basic Design ch. 22.7, Phase6 extension) | --format table\|json. Returns the VLM_MODEL_PRESETS list (ch. 8.1), which includes models well-suited to pairing with CLIP, along with each candidate's estimated disk usage, estimated VRAM usage (by quantization), vision-encoder type, whether it is downloaded, and whether it is currently in use (never loads a model, so it works with no GPU or when the GPU is unavailable) | 0=success |
+| model status/download/remove (Basic Design ch. 22.7, Phase6 / Phase6 extension) | --name (defaults to config.yaml's model.vlm.name), --format table\|json. Checks/fetches/deletes the VLM model's weight files (never loads the model, so every subcommand works with no GPU or when the GPU is unavailable; download prints the estimated size/VRAM usage beforehand when --name matches a VLM_MODEL_PRESETS candidate; not rejected with 7 even on a readonly profile, since it only touches the local-only cache (ch. 8.1)) | 0=success, 1=network error etc. on download/remove |
+| model use --name &lt;repo id&gt; (Basic Design ch. 22.7, Phase6 extension) | --format table\|json. Persists the given repo id into config.yaml's model.vlm.name (`set_vlm_model()`, ch. 8.1; does not download the model itself; not rejected with 7 even on a readonly profile, since it only touches a local-only setting) | 0=success |
 | export --query-id --out | (exports search results as HTML; the act of opening the generated HTML in a browser is something a human does, and is outside the scope of CLI consistency) | 0, 1 |
 | maintenance check-consistency ◆ | --format table\|json | 0=no issues, 3=issues detected (see the log) |
 | maintenance review-missing ◆ | --retention-days (defaults to lifecycle.missing_retention_days), --format table\|json. **Read-only**, changes nothing | 0 |
@@ -1417,14 +1549,22 @@ Defines the JSON format written to standard output when a ◆-marked command fro
 {"file_id": 12345, "caption_ja": "海辺で犬が走っている写真です。",
  "model": "Qwen/Qwen3-VL-8B-Instruct", "written": true}
 
-# model status --format json (Basic Design ch. 22.7, Phase6)
+# model list --format json (Basic Design ch. 22.7, Phase6 extension; one element per VLM_MODEL_PRESETS entry)
+[{"name": "Qwen/Qwen3-VL-8B-Instruct", "label": "Qwen3-VL-8B-Instruct(既定)", "current": true,
+  "downloaded": true, "disk_gb_estimate": 16.0, "vram_gb_estimate": {"none": 18.0, "int8": 9.5, "int4": 5.5},
+  "vision_encoder": "Qwen3-VL専用ビジョンエンコーダ", "note": "..."}, ...]
+
+# model status --format json (Basic Design ch. 22.7, Phase6 / Phase6 extension; --name defaults to config.yaml's current value)
 {"name": "Qwen/Qwen3-VL-8B-Instruct", "downloaded": true, "size_bytes": 17757827072}
 
-# model download --format json (Basic Design ch. 22.7, Phase6; same shape as status afterward)
+# model download --format json (Basic Design ch. 22.7, Phase6 / Phase6 extension; same shape as status afterward)
 {"name": "Qwen/Qwen3-VL-8B-Instruct", "downloaded": true, "size_bytes": 17757827072}
 
-# model remove --format json (Basic Design ch. 22.7, Phase6; removed means "was downloaded at call time")
+# model remove --format json (Basic Design ch. 22.7, Phase6 / Phase6 extension; removed means "was downloaded at call time")
 {"name": "Qwen/Qwen3-VL-8B-Instruct", "removed": true, "size_bytes": 17757827072}
+
+# model use --name <repo id> --format json (Basic Design ch. 22.7, Phase6 extension)
+{"name": "Qwen/Qwen3-VL-4B-Instruct", "downloaded": false}
 
 # drives list --format json
 {"drives": [{"drive_id": 1, "label": "HDD-01", "volume_guid": "{...}", "subpath": "",
@@ -1465,13 +1605,13 @@ Defines the JSON format written to standard output when a ◆-marked command fro
 - paths.ssd_root: must be an existing directory. If missing, the first run prompts the user to create it
 - model.clip.name / pretrained: must be a combination included in open_clip.list_pretrained(). This validation is NOT performed in load_config(); it happens right before load_clip_model() actually loads the model (ch. 8.1 — so as not to force an open_clip/torch import on commands that don't use CLIP)
 - model.clip.device must be either `"cuda"` or `"cpu"` (anything else is a ConfigError). The actual check of GPU availability is likewise a deferred check, performed at the point load_clip_model() is called (see ch. 9)
-- vector_index.thresholds.flat_max_vectors must be < hnsw_max_vectors
+- vector_index.thresholds.flat_max_vectors must be < vector_index.thresholds.hnsw_max_vectors
 - vector_index.migrate_chunk_size must be a positive integer (default 100,000)
 - vector_index.checkpoint.growth_ratio must be greater than 0 and at most 1 (default 0.02, ch. 8.1)
 - Each value in pipeline.queue_sizes must be a positive integer
 - lifecycle.missing_retention_days must be a positive integer (default 90)
 - thumbnail.format must be `"jpeg"` (anything else is a ConfigError). This catches a mismatch early, since imgdb_gui's thumbnail-serving endpoint is fixed to `image/jpeg`
-- drives[].volume_guid is validated against the regular expression for the `{xxxxxxxx-xxxx-...}` form
+- Registered drives (volume_guid, etc.) are not kept in config.yaml; they are managed in metadata.db's drives table (see the end of ch. 8.1), so they are not part of config.yaml's own validation
 - backup.dest is a default that is only consulted when the CLI's `--dest` is not given. If it is set, a warning-level check confirms it is on a different drive from ssd_root (volume_guid doesn't match), since backing up to the same drive is pointless as a safeguard against SSD failure
 - sharing.mode must be one of `"owner"`, `"readonly"`, or `"collaborative"` (anything else is a ConfigError; default `"owner"`. Basic Design ch. 21)
 - When sharing.mode is `"collaborative"`: sharing.shared_dest must be set, and the local DB must already be migrated to the global IDs of ch. 21.3 (judged from a `schema_meta`-equivalent row in metadata.db; a ConfigError if either is missing. Basic Design ch. 21.3)
@@ -1518,6 +1658,11 @@ Defines the JSON format written to standard output when a ◆-marked command fro
 - ops.relocate.relocate_ssd_root: `RelocationError` is raised, and neither the source nor dest is modified, when dest is non-empty and contains a file other than the `.imgdb_relocating`/`.imgdb_relocated_ok` markers, when dest is the same path as ssd_root, or when dest's free space is smaller than the source's total size
 - ops.relocate.relocate_ssd_root: mocking a failure of either `PRAGMA integrity_check` or a vector_count mismatch on the dest side after the copy finishes results in `RelocationError` (exit code 1), and config.yaml is not rewritten
 - config.write_config: injecting an exception mid-write leaves only the tmp side incomplete; the existing config.yaml itself is unchanged (os.replace's atomicity)
+- caption.describe.generate_caption (Basic Design ch. 22, Phase6): with load_vlm_model()/processor.apply_chat_template() mocked, the return value is only the generated portion with the input tokens stripped off
+- db.metadata.update_caption / _backfill_caption_fts (Phase6): after update_caption, the files_caption_fts trigger reflects the change in a MATCH search equivalent to `search meta --caption`. When files_caption_fts is added to a DB that already has existing rows, _backfill_caption_fts() backfills all rows into the index exactly once, after which further UPDATEs no longer raise "database disk image is malformed" (Rev.28)
+- config.find_vlm_preset / VLM_MODEL_PRESETS (Phase6 extension): a repo_id present in VLM_MODEL_PRESETS returns its preset; an arbitrary Hugging Face repo id returns None
+- config.vlm_cache_info / download_vlm_model / remove_vlm_model (Phase6 / Phase6 extension): even in an environment where no model has ever been downloaded (huggingface_hub.scan_cache_dir() raises CacheNotFound), these are correctly treated as downloaded=False / removed=False (regression check for CacheNotFound being read as "not downloaded")
+- config.set_vlm_model (Phase6 extension): after calling it, only config.yaml's model.vlm.name is updated; no model download is triggered
 
 ### 12.2 Integration Tests
 
@@ -1616,3 +1761,5 @@ This chapter records what changed in each revision and why; the current specific
 - **Rev.27**: Addressed a request to "use the already-built image feature DB to generate a Japanese caption for a selected image" (Basic Design ch. 22, Phase6). Added a VLM as a new model kind independent of CLIP search: `VlmConfig` (ch. 8.1, default `Qwen/Qwen3-VL-8B-Instruct`, `quantization: "int8"`) and `load_vlm_model()`; `generate_caption()` in the new `caption/describe.py` (ch. 8.8) reads the image file directly and generates a Japanese caption (it does not reuse CLIP's embedding). Added `caption_ja`/`caption_model`/`caption_generated_at` columns to the `files` table and a dedicated FTS5 table `files_caption_fts` using the trigram tokenizer (ch. 3), and added `MetadataDB.update_caption()` and `resolve_original_file()` (ch. 8.2, factored out of the GUI's `_resolve_original_file()` for reuse). Added `imgdb describe --file-id <id> [--write-db]` to the CLI (ch. 10.1); it is treated as a write command, rejected under `sharing.mode=="readonly"` (exit code 7), only when `--write-db` is given. Added `--caption` to `search meta`; `run_meta_search()` (ch. 8.6) uses FTS for queries of 3+ characters and falls back to LIKE below that (trigram always returns zero rows for MATCH queries under 3 characters, by design). See GUI Wrapper Design Rev.28 for the GUI-side details.
 - **Rev.28**: Real-world verification found that running `describe --write-db` against a production DB that already had 92,686 registered files always failed with `sqlite3.DatabaseError: database disk image is malformed`, regardless of which file (not actual physical disk corruption). The cause: adding `files_caption_fts` (added in Rev.27) to an existing DB via `CREATE VIRTUAL TABLE IF NOT EXISTS` alone never reflects pre-existing rows into the index side (`files_caption_fts_data` etc.); in that state, the `files_caption_au` trigger issuing a `'delete'` command for an unindexed row made FTS5 detect an internal inconsistency. Added `_backfill_caption_fts()` to `MetadataDB.__init__()` (ch. 8.2) to backfill existing rows into the index exactly once, using a flag in `schema_meta`. Added a regression test reproducing migration from a pre-existing-rows state (`tests/test_metadata_db.py::test_migration_backfills_caption_fts_for_preexisting_rows`).
 - **Rev.29**: Addressed a request that "the VLM model file isn't always used, so let me download/delete it on demand from the GUI/CLI" (Basic Design ch. 22.7). Added `vlm_cache_info()`, `download_vlm_model()`, and `remove_vlm_model()` to `imgdb/config.py` (ch. 8.1; all use only `huggingface_hub`'s cache APIs and never load the model), and added `imgdb model status/download/remove` to the CLI (ch. 10.1, 10.3). See GUI Wrapper Design Rev.29 for the GUI-side details.
+- **Rev.30**: Addressed a request to "let me pick from several VLMs well-suited to pairing with CLIP and download one, showing its storage and VRAM requirements at selection time" (Basic Design ch. 22.7). Added a `VlmModelPreset` dataclass and a 5-entry candidate list `VLM_MODEL_PRESETS` to `imgdb/config.py` (ch. 8.1) that includes models well-suited to pairing with CLIP (CLIP/SigLIP-family vision encoders) — Qwen3-VL-2B/4B/8B-Instruct, llava-hf/llava-1.5-7b-hf, llava-hf/llava-v1.6-mistral-7b-hf, each holding its estimated disk usage, per-quantization estimated VRAM usage, and vision-encoder type — along with `find_vlm_preset()` and `set_vlm_model()`. Changed the arguments of `vlm_cache_info()`, `download_vlm_model()`, and `remove_vlm_model()` from the whole `VlmConfig` to a repo id (`str`), so models other than config.yaml's current value can also be queried/fetched/deleted (ch. 8.1). This change surfaced a pre-existing defect where `huggingface_hub.scan_cache_dir()` raises `CacheNotFound` and `model list` fails on an environment where no model has ever been downloaded; fixed alongside by treating `CacheNotFound` as "not downloaded." Added `imgdb model list` (lists candidates with estimated size/VRAM) and `imgdb model use --name` (switches the model in use, saved to config.yaml) to the CLI, and added `--name` (defaulting to config.yaml's current value) to `model status/download/remove` (ch. 10.1, 10.3). See GUI Wrapper Design Rev.30 for the GUI-side details.
+- **Rev.31**: Re-checked this document against the implementation (imgdb/config.py, db/metadata.py, db/schema_metadata.sql, search/*.py, ops/share.py, etc.) in response to a request to bring the documentation up to date with the code and re-check consistency across documents, including any remaining references to outdated specs. Added the 5 tables that exist in the implementation but were missing from ch. 3's DDL: `vector_index_state`, `schema_meta`, `sync_state`, `checkout_baseline_files`, and `checkout_baseline_drives`. Added the `thumbnail`/`backup` fields that were missing from `AppConfig` in ch. 8.1, and fixed `VectorIndexConfig` to match the implementation's nested structure — `thresholds: VectorIndexThresholds` (`flat_max_vectors`/`hnsw_max_vectors`), `hnsw`/`ivf_pq` (dict), and `checkpoint: VectorIndexCheckpoint` (also fixing the mistakenly named `VectorIndexCheckpointConfig` class and the type of `every_seconds`). Added the missing `resolve_full_path()` (added in Rev.26) to ch. 8.2. Added the missing `ShareResult`/`CheckoutResult` dataclass definitions to ch. 8.7. Removed ch. 11's `drives[].volume_guid` validation rule, which contradicted the ch. 8.1 note that `AppConfig` has no `drives` field, and spelled out the full path in `vector_index.thresholds.flat_max_vectors < hnsw_max_vectors`. Added test items for Phase6 (VLM captioning and the `model` subcommand) to ch. 12.1, which previously had none. Updated the Basic Design reference version in the opening paragraph (still Rev.10) to Rev.14. Added `share.py` and `idmigrate.py`, discussed in the same chapter but missing from its heading's file list, to ch. 8.7's heading.
